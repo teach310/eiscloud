@@ -64,6 +64,8 @@ const lines = await cloud.items('notes', memo);
 - **送れなかった分**：オフラインで書いている間に、ほかの端末で共有が切り替わることがある。そのとき、書いた分はクラウドに入れず、端末に残す。`held()` で件数と中身を取り、本人に選んでもらう
   - `scope_changed`（「自分だけ」のつもりで書いたが、いまは「家族」）：`resendHeld(key, 'family')` か `discardHeld(key)`
   - `not_found`（まとまりが見えなくなった）：`saveHeldAsNew(key)` か `discardHeld(key)`
+- **取りやめた共有**：「家族にする」を押したとき、別の端末で書いた分がまだ画面に出ていなかったら、「自分だけ」のままにする。`blockedShares()` にそのまとまりの ID が入る。本人に中身を見せ、もう一度 `share` してもらう。オンラインだけの動きでは、`write` が `unseen` で失敗する
+- `forget()`：この端末に残っているものを全部消す。人が替わるときに使う
 - `history` / `trash` / `restore`：前の版と、消したもの。つながっているときだけ見られる。`ownerOnly` が付いた版は、家族には見えていない。家族のまとまりに戻すと見えるようになるので、戻す前に本人に伝える
 - 親を消した件の子が、別の端末の直しで残ることがある。親のない件を見つけたときの見せ方は、サービスが決める
 
@@ -76,6 +78,6 @@ npm ci
 npx playwright-core install chromium   # ブラウザのテストに使う
 npm run typecheck
 npm test                               # 30秒ほど
-npm run test:long -- --minutes 30      # 長いランダム試験
-npm run test:long -- --seed 123        # 同じ種でもう一度
+npm run test:long -- --minutes 30      # 長いランダム試験（--rewind で、控えから戻す場合だけ）
+npm run test:long -- --seed 123        # 同じ種なら、必ず同じ結果になる
 ```
