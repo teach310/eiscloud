@@ -9,6 +9,7 @@
 - 待ち受けの既定は 127.0.0.1
 - 依存パッケージ（npm もクレートも）は増やさない。要るときは PR に理由を書き、版を `=` で固定する
 - サーバーの JSON の読み書きは JavaScript と同じにする（`server/src/json.rs`、`test/json.test.ts`）。上限や ID の形を変えたら、`src/shared/protocol.ts` と `server/src/protocol.rs` の両方を直す
+- ファイルは、ディスクへ書き切ってから「預かった」と記録する。本文をメモリに丸ごと載せない。ディスクの読み書きを、データベースと HTTP のスレッドでしない
 - リクエストの処理で panic しない。`unsafe` は使わない
 - 試験のための入口は `testkit/` にだけ足す。`server/` に、試験のときだけ動く道を作らない
 - `src/client/` は、http のページでも動くようにする（`crypto.randomUUID`、`navigator.locks` は使えない）
