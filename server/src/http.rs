@@ -1,63 +1,137 @@
-//! HTTP の窓口。本文は届いた分ずつ受け取れる作りにしてある（大きなファイルを、メモリに丸ごと載せずに流せるように）
+//! HTTP の窓口。ファイルの本文は、届いた分ずつディスクへ渡し、メモリに丸ごと載せない
 
 use std::convert::Infallible;
+use std::fs::File;
 use std::future::pending;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Body as _, Bytes, Incoming};
-use hyper::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderValue};
+use http_body_util::BodyExt;
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
+use hyper::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, HOST, HeaderMap, HeaderName, HeaderValue, IF_RANGE, RANGE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
+use tokio::runtime::Handle;
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+use tokio::task::spawn_blocking;
 use tokio::time::{interval, sleep, timeout};
 
-use crate::app::{App, REGISTER, ROUTES, Reply};
-use crate::db::Real;
+use crate::accounts::Caller;
+use crate::app::{App, FILE_FINISH, FILE_GET, FILE_PART, REGISTER, ROUTES, Reply, file_key, tidy};
+use crate::db::{Error, Real};
+use crate::disk::{Disk, Stopped, read_at};
+use crate::files::{Files, Key};
 use crate::log;
-use crate::protocol::BODY_BYTES;
+use crate::net::{Budget, Claim, Patient, counted};
+use crate::protocol::{BODY_BYTES, PART_BYTES, is_hash};
 use crate::worker::{Failed, Worker};
 
 const SWEEP: Duration = Duration::from_secs(60 * 60);
 const REGISTER_BYTES: usize = 4096;
-/// 見出しと本文が届くのを待つ長さ
+/// 見出しが届くのを待つ長さ
 const HEADERS: Duration = Duration::from_secs(10);
-const REQUEST: Duration = Duration::from_secs(60);
+/// 本文が、少しも届かない時間の上限。少しでも届けば、数え直す
+const SILENT: Duration = Duration::from_secs(30);
+/// 登録のない相手の本文は小さいので、全体の長さで切る
+const REGISTERING: Duration = Duration::from_secs(60);
 /// 止めるときに、途中の返事を待つ長さ
 const CLOSING: Duration = Duration::from_secs(5);
 /// 見出し全部の大きさの上限。1つの接続が使うメモリの上限にもなる
 const HEADER_BYTES: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 200;
+/// OS が持つ、送る前の分の大きさ。大きいと、遅い相手が読んでいるのに「少しも読まない」に見える
+const SEND_BUFFER: u32 = 256 * 1024;
+/// ディスクに1回で読み書きする量
+const WRITE_BYTES: usize = 256 * 1024;
+const READ_BYTES: i64 = 128 * 1024;
+/// 大きなファイルを渡している間も、これだけ渡すごとに、まだ見えるものかを見直す
+const RECHECK_BYTES: i64 = PART_BYTES;
+
+struct Server {
+    worker: Worker,
+    disk: Arc<Disk>,
+    budget: Budget,
+    /// 片づけは1つずつ。古い一覧で、消したあとに届き直した同じ名前のものを消さないように
+    tidying: Mutex<()>,
+}
+
+/// ディスクの読み書きなど、待たされる仕事を、別のスレッドでする
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, Failed> {
+    spawn_blocking(work).await.map_err(|_| Failed("panic".into()))
+}
+fn disk_failed(e: io::Error) -> Failed {
+    Failed(Error::from(e).kind())
+}
+/// 捨てるときにディスクを待つことがあるものを、別のスレッドで捨てる
+struct Aside<T: Send + 'static>(Option<T>);
+impl<T: Send + 'static> Drop for Aside<T> {
+    fn drop(&mut self) {
+        if let (Some(held), Ok(runtime)) = (self.0.take(), Handle::try_current()) {
+            runtime.spawn_blocking(move || drop(held));
+        }
+    }
+}
+
+impl Server {
+    async fn tidy(&self) -> Result<(), Failed> {
+        let _one = self.tidying.lock().await;
+        let (due, now) = self.worker.run(|app| Ok((app.due()?, app.now()))).await?;
+        if due.is_empty() {
+            return Ok(());
+        }
+        let disk = self.disk.clone();
+        let (gone, kept) = blocking(move || tidy(&disk, due, now)).await?;
+        self.worker.run(move |app| app.removed(&gone, &kept)).await
+    }
+}
 
 enum Unread {
     TooLarge,
     /// 途中で切れた
     Broken,
-    /// 時間がかかりすぎた
+    /// しばらく何も届かなかった
     Slow,
+    /// この端末か、全部の端末で、メモリに持つ量が多すぎる
+    Busy,
 }
 
-/// 小さい本文を、全部受け取る
-async fn read_all(body: &mut Incoming, declared: Option<u64>, limit: usize) -> Result<Vec<u8>, Unread> {
+/// 次に届いた分。終わりなら None
+async fn next(body: &mut Incoming) -> Result<Option<Bytes>, Unread> {
+    loop {
+        match timeout(SILENT, body.frame()).await {
+            Err(_) => return Err(Unread::Slow),
+            Ok(None) => return Ok(None),
+            Ok(Some(Err(_))) => return Err(Unread::Broken),
+            Ok(Some(Ok(frame))) => {
+                if let Ok(chunk) = frame.into_data() {
+                    return Ok(Some(chunk));
+                }
+            }
+        }
+    }
+}
+/// 小さい本文を、全部受け取る。claim があれば、持っている量を数える
+async fn read_all(body: &mut Incoming, declared: Option<u64>, limit: usize, mut claim: Option<&mut Claim>) -> Result<Vec<u8>, Unread> {
     if declared.is_some_and(|n| n > limit as u64) {
         return Err(Unread::TooLarge);
     }
-    let read = async {
-        let mut out = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let Ok(chunk) = frame.map_err(|_| Unread::Broken)?.into_data() else { continue };
-            if out.len() + chunk.len() > limit {
-                return Err(Unread::TooLarge);
-            }
-            out.extend_from_slice(&chunk);
+    let mut out = Vec::new();
+    while let Some(chunk) = next(body).await? {
+        if out.len() + chunk.len() > limit {
+            return Err(Unread::TooLarge);
         }
-        Ok(out)
-    };
-    timeout(REQUEST, read).await.unwrap_or(Err(Unread::Slow))
+        if claim.as_mut().is_some_and(|c| !c.grow(chunk.len())) {
+            return Err(Unread::Busy);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 /// 「http://…」の形で来たものや、? が付いたものは、知らない道として扱う
@@ -65,41 +139,331 @@ fn route(req: &Request<Incoming>) -> &str {
     let uri = req.uri();
     if uri.scheme().is_none() && uri.query().is_none() { uri.path() } else { "" }
 }
+fn text(headers: &HeaderMap, name: impl hyper::header::AsHeaderName) -> Option<String> {
+    headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
+}
+fn number(headers: &HeaderMap, name: impl hyper::header::AsHeaderName) -> Option<i64> {
+    text(headers, name).filter(|s| s.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()
+}
+/// ファイルを指す見出し。URL に入れないのは、途中の機械の記録に ID を残さないため
+fn file_headers(headers: &HeaderMap) -> Option<(Key, String)> {
+    let key = file_key(text(headers, "x-group"), text(headers, "x-file"))?;
+    Some((key, text(headers, "x-hash").filter(|h| is_hash(h))?))
+}
+
+enum Answer {
+    Json(Reply, Option<Claim>),
+    File { body: Outgoing, status: u16, headers: Vec<(&'static str, String)> },
+}
+impl From<Reply> for Answer {
+    fn from(reply: Reply) -> Answer {
+        Answer::Json(reply, None)
+    }
+}
 
 /// 本文を最後まで読んだら、read を true にする
-async fn respond(worker: &Worker, req: &mut Request<Incoming>, read: &mut bool) -> Result<Reply, Failed> {
+async fn respond(server: &Arc<Server>, req: &mut Request<Incoming>, read: &mut bool) -> Result<Answer, Failed> {
     if req.version() == Version::HTTP_11 && !req.headers().contains_key(HOST) {
-        return Ok(Reply { status: 400, body: String::new() });
+        return Ok(Reply::new(400, String::new()).into());
     }
     let route = route(req).to_owned();
-    let authorization = req.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let authorization = text(req.headers(), AUTHORIZATION);
     let declared = req.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
     let post = req.method() == Method::POST;
 
-    let registering = post && route == REGISTER;
-    if !registering {
-        let key = authorization.clone();
-        if worker.run(move |app| app.caller(key.as_deref())).await?.is_none() {
-            return Ok(Reply::unauthorized());
-        }
-        if !post {
-            return Ok(Reply::not_found());
-        }
+    if post && route == REGISTER {
+        let body = match timeout(REGISTERING, read_all(req.body_mut(), declared, REGISTER_BYTES, None)).await {
+            Ok(Ok(body)) => body,
+            Err(_) | Ok(Err(Unread::Slow)) => return Ok(Reply::new(408, String::new()).into()),
+            // 読めなかった登録は、番号が違うときと同じ返事にする
+            Ok(Err(_)) => return Ok(Reply::unauthorized().into()),
+        };
+        *read = true;
+        return Ok(server.worker.run(move |app| app.respond(&route, None, &body)).await?.into());
     }
-    let limit = if registering { REGISTER_BYTES } else { BODY_BYTES };
-    let body = match read_all(req.body_mut(), declared, limit).await {
+
+    let key = authorization.clone();
+    let Some(me) = server.worker.run(move |app| app.caller(key.as_deref())).await? else { return Ok(Reply::unauthorized().into()) };
+    if req.method() == Method::GET && route == FILE_GET {
+        return send_file(server, req.headers(), authorization).await;
+    }
+    if !post {
+        return Ok(Reply::not_found().into());
+    }
+    if route == FILE_PART {
+        return Ok(receive_part(server, req, read, &me, authorization).await?.into());
+    }
+    let mut claim = server.budget.claim(&me.device);
+    let body = match read_all(req.body_mut(), declared, BODY_BYTES, Some(&mut claim)).await {
         Ok(body) => {
             *read = true;
             body
         }
-        Err(Unread::Slow) => return Ok(Reply { status: 408, body: String::new() }),
-        // 読めなかった登録は、番号が違うときと同じ返事にする
-        Err(_) if registering => return Ok(Reply::unauthorized()),
-        Err(Unread::TooLarge) => return Ok(Reply::too_large()),
+        Err(Unread::Slow) => return Ok(Reply::new(408, String::new()).into()),
+        Err(Unread::TooLarge) => return Ok(Reply::too_large().into()),
+        Err(Unread::Busy) => return Ok(Reply::error(503, "busy").into()),
         Err(Unread::Broken) => Vec::new(),
     };
-    worker.run(move |app| app.respond(&route, authorization.as_deref(), &body)).await
+    let reply = if route == FILE_FINISH {
+        finish(server, authorization, body).await?
+    } else {
+        server.worker.run(move |app| app.respond(&route, authorization.as_deref(), &body)).await?
+    };
+    drop(claim);
+    if !reply.used.is_empty() {
+        let (disk, used) = (server.disk.clone(), reply.used.clone());
+        let now = server.worker.run(|app| Ok(app.now())).await?;
+        blocking(move || used.iter().try_for_each(|name| disk.touch(name, now))).await?.map_err(disk_failed)?;
+    }
+    if reply.tidy {
+        server.tidy().await?;
+    }
+    // 変更はもう入っている。返事だけを断っても、端末が同じものを送り直せば、同じ結果になる
+    let mut claim = server.budget.claim(&me.device);
+    if !claim.grow(reply.body.len()) {
+        return Ok(Reply::error(503, "busy").into());
+    }
+    Ok(Answer::Json(reply, Some(claim)))
 }
+
+// ---- ファイルを受け取る ----
+
+/// 1つの部分を受け取る。中身を確認し、ディスクへ書き切り、そのあとでデータベースに書いてから、返事をする
+async fn receive_part(
+    server: &Arc<Server>,
+    req: &mut Request<Incoming>,
+    read: &mut bool,
+    me: &Caller,
+    authorization: Option<String>,
+) -> Result<Reply, Failed> {
+    let headers = req.headers();
+    let (Some((key, hash)), Some(part), Some(len)) = (file_headers(headers), number(headers, "x-part"), number(headers, CONTENT_LENGTH))
+    else {
+        return Ok(Reply::bad_request());
+    };
+    let (disk, name) = (server.disk.clone(), format!("{}/{}/{}/{part}", me.person, key.group, key.id));
+    // 届いていないかを見る前に、順番を取る。逆だと、記録が済んだばかりの部分に上書きすることがある
+    let Some(turn) = blocking(move || disk.turn(name)).await? else { return Ok(Reply::busy()) };
+    let turn = Aside(Some(turn));
+    let expected = hash.clone();
+    let (n, name, offset) = match server.worker.run(move |app| app.part_start(authorization.as_deref(), &key, part, len, &expected)).await?
+    {
+        Ok(place) => place,
+        Err(reply) => return Ok(reply),
+    };
+
+    let stopped = |e: Stopped| match e {
+        Stopped::Taken => Ok(Reply::busy()),
+        Stopped::Differs => Ok(Reply::differs()),
+        Stopped::Disk(e) if matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) => Ok(Reply::full()),
+        Stopped::Disk(e) => Err(disk_failed(e)),
+    };
+    let mut writer = match blocking(move || {
+        let mut turn = turn;
+        turn.0.take().map(|turn| turn.start(&name, offset))
+    })
+    .await?
+    {
+        Some(Ok(writer)) => Aside(Some(writer)),
+        Some(Err(e)) => return stopped(Stopped::Disk(e)),
+        None => return Ok(Reply::busy()),
+    };
+    let mut buffer = Vec::with_capacity(WRITE_BYTES);
+    loop {
+        let chunk = match next(req.body_mut()).await {
+            Ok(chunk) => chunk,
+            Err(Unread::Slow) => return Ok(Reply::new(408, String::new())),
+            Err(_) => return Ok(Reply::bad_request()),
+        };
+        let last = chunk.is_none();
+        buffer.extend_from_slice(&chunk.unwrap_or_default());
+        if buffer.len() < WRITE_BYTES && !last {
+            continue;
+        }
+        let done = blocking(move || {
+            let mut writer = writer;
+            let done = writer.0.as_mut().map_or(Err(Stopped::Taken), |w| w.write(&buffer));
+            buffer.clear();
+            done.map(|()| (writer, buffer))
+        })
+        .await?;
+        (writer, buffer) = match done {
+            Ok(next) => next,
+            Err(e) => return stopped(e),
+        };
+        if last {
+            break;
+        }
+    }
+    *read = true;
+    let expected = hash.clone();
+    let sealed = blocking(move || {
+        let mut writer = writer;
+        writer.0.take().map_or(Err(Stopped::Taken), |w| w.seal(&expected))
+    });
+    let _sealed = match sealed.await? {
+        Ok(turn) => Aside(Some(turn)),
+        Err(e) => return stopped(e),
+    };
+    server.worker.run(move |app| app.part_done(n, part, &hash)).await
+}
+
+/// 全部届いたファイルを「預かった」にする
+async fn finish(server: &Arc<Server>, authorization: Option<String>, body: Vec<u8>) -> Result<Reply, Failed> {
+    let planned = server.worker.run(move |app| Ok(app.finish_start(authorization.as_deref(), &body)?.map(|plan| (plan, app.now()))));
+    let (plan, now) = match planned.await? {
+        Ok(planned) => planned,
+        Err(reply) => return Ok(reply),
+    };
+    let (disk, moving) = (server.disk.clone(), plan.clone());
+    let moved = blocking(move || disk.complete(&moving.from, &moving.to, moving.size, now)).await?.map_err(disk_failed)?;
+    server.worker.run(move |app| app.finish_done(&plan, moved)).await
+}
+
+// ---- ファイルを渡す ----
+
+/// Range の読み方。読めないものや、2つ以上のものは、ないことにして全部を返す（None）。範囲の外なら Err
+fn range(header: Option<&str>, size: i64) -> Result<Option<(i64, i64)>, ()> {
+    let read = || {
+        let (from, to) = header?.strip_prefix("bytes=")?.split_once('-')?;
+        let number = |s: &str| -> Option<Option<i64>> {
+            match s {
+                "" => Some(None),
+                // 桁が多すぎる数は、とても大きい数として扱う
+                _ if s.bytes().all(|b| b.is_ascii_digit()) => Some(Some(s.parse().unwrap_or(i64::MAX - 1))),
+                _ => None,
+            }
+        };
+        match (number(from)?, number(to)?) {
+            (Some(from), None) => Some((from, size)),
+            (Some(from), Some(to)) if from <= to => Some((from, size.min(to + 1))),
+            // 最後の n バイト
+            (None, Some(last)) => Some((if last == 0 { size } else { (size - last).max(0) }, size)),
+            _ => None,
+        }
+    };
+    match read() {
+        Some((from, _)) if from >= size => Err(()),
+        found => Ok(found),
+    }
+}
+
+async fn send_file(server: &Arc<Server>, headers: &HeaderMap, authorization: Option<String>) -> Result<Answer, Failed> {
+    let Some((key, hash)) = file_headers(headers) else { return Ok(Reply::not_found().into()) };
+    let look = Look { key, hash, authorization };
+    let found = match look.look(server).await? {
+        Ok(found) => found,
+        Err(reply) => return Ok(reply.into()),
+    };
+    let (disk, size) = (server.disk.clone(), found.size);
+    let file = match blocking(move || disk.read(&found.name)).await? {
+        Ok(file) => file,
+        // 見てから開くまでの間に、期限が来て消えた
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Reply::not_found().into()),
+        Err(e) => return Err(disk_failed(e)),
+    };
+
+    let tag = format!("\"{}\"", look.hash);
+    let ranged = text(headers, RANGE).filter(|_| text(headers, IF_RANGE).is_none_or(|t| t == tag));
+    let mut out = vec![
+        ("accept-ranges", "bytes".into()),
+        ("etag", tag),
+        // ブラウザが、ページやスクリプトとして開かないようにする
+        ("content-type", "application/octet-stream".into()),
+        ("content-disposition", "attachment".into()),
+        ("content-security-policy", "sandbox; default-src 'none'".into()),
+        ("cross-origin-resource-policy", "same-origin".into()),
+    ];
+    let (status, from, to) = match range(ranged.as_deref(), size) {
+        Ok(None) => (200, 0, size),
+        Ok(Some((from, to))) => {
+            out.push(("content-range", format!("bytes {from}-{}/{size}", to - 1)));
+            (206, from, to)
+        }
+        Err(()) => {
+            out.push(("content-range", format!("bytes */{size}")));
+            (416, 0, 0)
+        }
+    };
+    let (chunks, body) = mpsc::channel(1);
+    if from < to {
+        tokio::spawn(read_file(server.clone(), look, Arc::new(file), from, to, chunks));
+    }
+    Ok(Answer::File { body: Outgoing::File { chunks: body, left: (to - from).unsigned_abs() }, status, headers: out })
+}
+struct Look {
+    key: Key,
+    hash: String,
+    authorization: Option<String>,
+}
+impl Look {
+    async fn look(&self, server: &Server) -> Result<crate::app::Next<crate::files::Found>, Failed> {
+        let (key, hash, authorization) = (self.key.clone(), self.hash.clone(), self.authorization.clone());
+        server.worker.run(move |app| app.file(authorization.as_deref(), &key, &hash)).await
+    }
+}
+/// 相手が読む速さに合わせて、少しずつ読む。相手が切ると、送り先がなくなって終わる
+async fn read_file(server: Arc<Server>, look: Look, file: Arc<File>, from: i64, to: i64, chunks: mpsc::Sender<io::Result<Bytes>>) {
+    let mut at = from;
+    let mut checked = from;
+    while at < to {
+        if at - checked >= RECHECK_BYTES {
+            // 渡している間に「自分だけ」に戻したか、端末を外した
+            if !matches!(look.look(&server).await, Ok(Ok(_))) {
+                let _ = chunks.send(Err(io::ErrorKind::PermissionDenied.into())).await;
+                return;
+            }
+            checked = at;
+        }
+        let size = READ_BYTES.min(to - at);
+        let reading = file.clone();
+        let read = blocking(move || read_at(&reading, at, usize::try_from(size).unwrap_or(0))).await;
+        let chunk = read.unwrap_or_else(|_| Err(io::ErrorKind::Other.into()));
+        if let Err(e) = &chunk {
+            log::error(&Error::Disk(e.kind()).kind());
+        }
+        let failed = chunk.is_err();
+        if chunks.send(chunk.map(Bytes::from)).await.is_err() || failed {
+            return;
+        }
+        at += size;
+    }
+}
+
+/// 返事の本文
+enum Outgoing {
+    Whole(Option<Bytes>),
+    File { chunks: mpsc::Receiver<io::Result<Bytes>>, left: u64 },
+}
+impl Body for Outgoing {
+    type Data = Bytes;
+    type Error = io::Error;
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        match &mut *self {
+            Outgoing::Whole(body) => Poll::Ready(body.take().map(|b| Ok(Frame::data(b)))),
+            Outgoing::File { left: 0, .. } => Poll::Ready(None),
+            Outgoing::File { chunks, left } => chunks.poll_recv(cx).map(|chunk| {
+                // 途中で終わったら、短いファイルに見えないように、接続ごと失敗させる
+                let chunk = chunk.unwrap_or_else(|| Err(io::ErrorKind::UnexpectedEof.into()));
+                Some(chunk.map(|b| {
+                    *left = left.saturating_sub(b.len() as u64);
+                    Frame::data(b)
+                }))
+            }),
+        }
+    }
+    fn is_end_stream(&self) -> bool {
+        self.size_hint().exact() == Some(0)
+    }
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(match self {
+            Outgoing::Whole(body) => body.as_ref().map_or(0, |b| b.len() as u64),
+            Outgoing::File { left, .. } => *left,
+        })
+    }
+}
+
+// ---- 接続 ----
 
 /// 断った本文の残りを、少しの間だけ読み捨てる。すぐに切ると、送っている途中の相手に、断った返事が届かない
 async fn discard(mut body: Incoming) {
@@ -114,20 +478,35 @@ async fn discard(mut body: Incoming) {
     .await;
 }
 
-async fn serve(worker: Arc<Worker>, mut req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+async fn serve(server: Arc<Server>, mut req: Request<Incoming>) -> Result<Response<Outgoing>, Infallible> {
     let started = Instant::now();
     let mut read = req.body().is_end_stream();
-    let reply = respond(&worker, &mut req, &mut read).await.unwrap_or_else(|Failed(kind)| {
+    let answer = respond(&server, &mut req, &mut read).await.unwrap_or_else(|Failed(kind)| {
         log::error(&kind);
-        Reply::internal()
+        Reply::internal().into()
     });
     let known = ROUTES.into_iter().find(|known| *known == route(&req));
-    log::request(known.unwrap_or("other"), reply.status, (started.elapsed().as_micros() + 500) / 1000);
+    let (status, body, more) = match answer {
+        Answer::Json(reply, claim) => {
+            let body = reply.body.into_bytes();
+            let body = match claim {
+                Some(claim) => counted(body, claim),
+                None => Bytes::from(body),
+            };
+            (reply.status, Outgoing::Whole(Some(body)), vec![("content-type", "application/json; charset=utf-8".into())])
+        }
+        Answer::File { body, status, headers } => (status, body, headers),
+    };
+    log::request(known.unwrap_or("other"), status, (started.elapsed().as_micros() + 500) / 1000);
 
-    let mut res = Response::new(Full::new(Bytes::from(reply.body)));
-    *res.status_mut() = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut res = Response::new(body);
+    *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let headers = res.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    for (name, value) in more {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            headers.insert(HeaderName::from_static(name), value);
+        }
+    }
     headers.insert("cache-control", HeaderValue::from_static("no-store"));
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     // 本文を読み切らずに断ったときに、残りを次のリクエストと取り違えないようにする
@@ -138,16 +517,16 @@ async fn serve(worker: Arc<Worker>, mut req: Request<Incoming>) -> Result<Respon
     Ok(res)
 }
 
-async fn connection(stream: TcpStream, worker: Arc<Worker>, mut stop: watch::Receiver<bool>) {
+async fn connection(stream: TcpStream, server: Arc<Server>, mut stop: watch::Receiver<bool>) {
     let _ = stream.set_nodelay(true);
-    let service = service_fn(|req| serve(worker.clone(), req));
+    let service = service_fn(|req| serve(server.clone(), req));
     let conn = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADERS)
         .max_buf_size(HEADER_BYTES)
         // これだけを外さない。外すと、切れた接続の席が仕事の終わる前に返り、本文を持った仕事が待ち行列にたまり続ける
         .half_close(true)
-        .serve_connection(TokioIo::new(stream), service);
+        .serve_connection(TokioIo::new(Patient::new(stream)), service);
     tokio::pin!(conn);
     tokio::select! {
         _ = conn.as_mut() => return,
@@ -156,12 +535,35 @@ async fn connection(stream: TcpStream, worker: Arc<Worker>, mut stop: watch::Rec
     let _ = conn.await;
 }
 
+async fn listen(host: &str, port: u16) -> io::Result<TcpListener> {
+    let mut failed = io::Error::from(io::ErrorKind::AddrNotAvailable);
+    for at in lookup_host((host, port)).await? {
+        let open = || {
+            let socket = if at.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+            socket.set_reuseaddr(true)?;
+            // 受けた接続にも引き継がれる
+            socket.set_send_buffer_size(SEND_BUFFER)?;
+            socket.bind(at)?;
+            socket.listen(1024)
+        };
+        match open() {
+            Ok(listener) => return Ok(listener),
+            Err(e) => failed = e,
+        }
+    }
+    Err(failed)
+}
+
 /// stop が終わるまで動かす。待ち受けに成功してからデータベースを開くので、二重に起動しても、動いているほうの世代を変えない
-pub async fn run(db: String, host: &str, port: u16, stop: impl Future<Output = ()>) -> Result<(), String> {
-    let listener = TcpListener::bind((host, port)).await.map_err(|e| format!("待ち受けられません（{:?}）", e.kind()))?;
+pub async fn run(db: String, files: Files, host: &str, port: u16, stop: impl Future<Output = ()>) -> Result<(), String> {
+    let listener = listen(host, port).await.map_err(|e| format!("待ち受けられません（{:?}）", e.kind()))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let (worker, thread) = Worker::start(move || App::open(&db, Box::new(Real))).map_err(|e| e.to_string())?;
-    let worker = Arc::new(worker.map_err(|e| format!("データベースを開けません（{}）", e.kind()))?);
+    let (worker, thread) = Worker::start(move || App::open(&db, files, Box::new(Real))).map_err(|e| e.to_string())?;
+    let worker = worker.map_err(|e| format!("データベースを開けません（{}）", e.kind()))?;
+    let failed = |Failed(kind)| format!("データベースを使えません（{kind}）");
+    let disk = worker.run(|app| Ok(app.disk.clone())).await.map_err(failed)?;
+    let server = Arc::new(Server { worker, disk, budget: Budget::default(), tidying: Mutex::default() });
+    server.tidy().await.map_err(failed)?;
     log::listening(port);
 
     let (stopping, stopped) = watch::channel(false);
@@ -175,9 +577,9 @@ pub async fn run(db: String, host: &str, port: u16, stop: impl Future<Output = (
             };
             // 接続が終わると、panic した場合も、席が返る
             let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
-            let (worker, stopped) = (worker.clone(), stopped.clone());
+            let (server, stopped) = (server.clone(), stopped.clone());
             tokio::spawn(async move {
-                connection(stream, worker, stopped).await;
+                connection(stream, server, stopped).await;
                 drop(slot);
             });
         }
@@ -187,7 +589,11 @@ pub async fn run(db: String, host: &str, port: u16, stop: impl Future<Output = (
         every.tick().await; // はじめの1回は、すぐに来る。開いたときに済ませてある
         loop {
             every.tick().await;
-            if let Err(Failed(kind)) = worker.run(|app| app.sweep()).await {
+            let swept = async {
+                server.worker.run(|app| app.sweep()).await?;
+                server.tidy().await
+            };
+            if let Err(Failed(kind)) = swept.await {
                 log::error(&kind);
             }
         }
@@ -201,8 +607,8 @@ pub async fn run(db: String, host: &str, port: u16, stop: impl Future<Output = (
     drop(listener);
     let _ = stopping.send(true);
     let _ = timeout(CLOSING, slots.acquire_many(MAX_CONNECTIONS as u32)).await;
-    // 残った接続が worker を持っていなければ、データベースを閉じ終えるまで待つ
-    if Arc::into_inner(worker).is_some() {
+    // 残った接続が server を持っていなければ、データベースを閉じ終えるまで待つ
+    if Arc::into_inner(server).is_some() {
         let _ = thread.join();
     }
     Ok(())
@@ -218,5 +624,41 @@ pub async fn signal() {
     tokio::select! {
         () = wait(SignalKind::interrupt()) => {}
         () = wait(SignalKind::terminate()) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::range;
+
+    #[test]
+    fn 範囲の読み方() {
+        for (header, want) in [
+            ("bytes=0-", Ok(Some((0, 10)))),
+            ("bytes=3-5", Ok(Some((3, 6)))),
+            ("bytes=9-9", Ok(Some((9, 10)))),
+            ("bytes=5-99", Ok(Some((5, 10)))),
+            ("bytes=5-99999999999999999999999", Ok(Some((5, 10)))),
+            ("bytes=-3", Ok(Some((7, 10)))),
+            ("bytes=-99", Ok(Some((0, 10)))),
+            ("bytes=10-", Err(())),
+            ("bytes=99999999999999999999999-", Err(())),
+            ("bytes=-0", Err(())),
+            // 読めないものは、ないことにする
+            ("bytes=5-3", Ok(None)),
+            ("bytes=-", Ok(None)),
+            ("bytes=", Ok(None)),
+            ("bytes=0-1,3-4", Ok(None)),
+            ("bytes=--5", Ok(None)),
+            ("bytes=+1-2", Ok(None)),
+            ("bytes= 1-2", Ok(None)),
+            ("items=0-1", Ok(None)),
+            ("0-1", Ok(None)),
+        ] {
+            assert_eq!(range(Some(header), 10), want, "{header}");
+        }
+        assert_eq!(range(None, 10), Ok(None));
+        assert_eq!(range(None, 0), Ok(None));
+        assert_eq!(range(Some("bytes=0-"), 0), Err(()));
     }
 }

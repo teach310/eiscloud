@@ -55,11 +55,14 @@ impl Worker {
 mod tests {
     use super::*;
     use crate::db::Real;
+    use crate::files::Files;
 
     #[test]
     fn panic_した仕事だけが失敗し_途中の変更は戻る() {
         std::panic::set_hook(Box::new(|_| {}));
-        let (worker, thread) = Worker::start(|| App::open(":memory:", Box::new(Real))).unwrap();
+        let dir = std::env::temp_dir().join(format!("eiscloud-{}", std::process::id()));
+        let files = Files::new(dir.clone(), 0, 0);
+        let (worker, thread) = Worker::start(move || App::open(":memory:", files, Box::new(Real))).unwrap();
         let worker = worker.unwrap_or_else(|e| panic!("{}", e.kind()));
         tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
             let failed = worker
@@ -79,5 +82,6 @@ mod tests {
         });
         drop(worker);
         thread.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

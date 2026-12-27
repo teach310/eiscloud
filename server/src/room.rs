@@ -1,28 +1,29 @@
 //! データの部屋。1件ずつ預かり、変わった分だけ配る。決まりは docs/design.md にある
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use rusqlite::{Row, params};
 
 use crate::accounts::Caller;
 use crate::crypto::{base64url, same, sign};
-use crate::db::{Db, Error, Outside, Result};
+use crate::db::{Db, Error, Result};
+use crate::files::{Desk, Key, Use, save_uses, write_uses};
 use crate::json::{Object, Raw, length};
 use crate::protocol::{
-    CANCELS, DATA_BYTES, DATA_DEPTH, KEEP_MS, PAGE_BYTES, PAGE_ROWS, SHOWN, Scope, Status, is_group_id, is_item_id, is_service, owner_of,
+    CANCELS, DATA_BYTES, DATA_DEPTH, FILES, KEEP_MS, MAX_SAFE, PAGE_BYTES, PAGE_ROWS, SHOWN, Scope, Status, is_file_id, is_group_id,
+    is_hash, is_item_id, is_service, owner_of,
 };
 
 /// 受け取り済みの印を残す長さ。端末の最後の送信分は、これを過ぎても消さない
 const OPS_KEEP_MS: i64 = 400 * 24 * 60 * 60 * 1000;
 const HISTORY_ROWS: i64 = 100;
-/// JavaScript の `Number.MAX_SAFE_INTEGER`
-const MAX_SAFE: i64 = (1 << 53) - 1;
 
-struct Group {
+pub struct Group {
     id: String,
     service: String,
-    owner: String,
+    pub owner: String,
     scope: Scope,
     stamp: i64,
     seq: i64,
@@ -40,7 +41,7 @@ impl Group {
             device: r.get(6)?,
         })
     }
-    fn visible_to(&self, person: &str) -> bool {
+    pub fn visible_to(&self, person: &str) -> bool {
         self.owner == person || self.scope == Scope::Family
     }
     fn write(&self, out: &mut String) {
@@ -75,6 +76,8 @@ struct Item {
     recovered: bool,
     born: i64,
     was: Option<String>,
+    /// この版が使うファイルの数
+    files: i64,
 }
 impl Item {
     fn read(r: &Row<'_>) -> rusqlite::Result<Item> {
@@ -93,9 +96,10 @@ impl Item {
             recovered: r.get(11)?,
             born: r.get(12)?,
             was: r.get(13)?,
+            files: r.get(14)?,
         })
     }
-    fn write(&self, out: &mut String) {
+    fn write(&self, db: &Db, out: &mut String) -> Result<()> {
         let Item { group, id, deleted, ver, stamp, rev, seq, .. } = self;
         let data = self.data.as_deref().unwrap_or("null");
         let _ = write!(
@@ -103,9 +107,12 @@ impl Item {
             r#"{{"t":"item","group":"{group}","id":"{id}","deleted":{deleted},"data":{data},"ver":"{ver}","stamp":{stamp},"rev":{rev},"seq":{seq},"was":"#
         );
         match &self.was {
-            Some(was) => drop(write!(out, "\"{was}\"}}")),
-            None => out.push_str("null}"),
+            Some(was) => drop(write!(out, "\"{was}\"")),
+            None => out.push_str("null"),
         }
+        write_uses(db, self.files, (group, id, ver), out)?;
+        out.push('}');
+        Ok(())
     }
 }
 
@@ -121,8 +128,9 @@ struct Version {
     fam: bool,
     lost: bool,
     kept_at: i64,
+    files: i64,
 }
-const VERSION: &str = "v.n, v.group_id, v.id, v.data, v.ver, v.stamp, v.rev, v.person, v.fam, v.lost, v.kept_at";
+const VERSION: &str = "v.n, v.group_id, v.id, v.data, v.ver, v.stamp, v.rev, v.person, v.fam, v.lost, v.kept_at, v.files";
 impl Version {
     fn read(r: &Row<'_>) -> rusqlite::Result<Version> {
         Ok(Version {
@@ -137,16 +145,18 @@ impl Version {
             fam: r.get(8)?,
             lost: r.get(9)?,
             kept_at: r.get(10)?,
+            files: r.get(11)?,
         })
     }
     /// 最後の } は付けない
-    fn write_open(&self, scope: Scope, out: &mut String) {
+    fn write_open(&self, db: &Db, scope: Scope, out: &mut String) -> Result<()> {
         let Version { group, id, data, ver, stamp, rev, person, lost, .. } = self;
         let owner_only = scope == Scope::Family && !self.fam;
         let _ = write!(
             out,
             r#"{{"group":"{group}","id":"{id}","ver":"{ver}","data":{data},"stamp":{stamp},"rev":{rev},"person":"{person}","lost":{lost},"ownerOnly":{owner_only}"#
         );
+        write_uses(db, self.files, (group, id, ver), out)
     }
 }
 
@@ -200,6 +210,16 @@ fn lookup(v: Option<Raw<'_>>, first: bool) -> Result<Option<String>> {
     }
 }
 
+/// 端末の画面にあった版が使っていたファイル
+fn uses(v: Option<Raw<'_>>) -> Option<Vec<Use>> {
+    let Some(v) = v else { return Some(Vec::new()) };
+    let read = |v: Raw<'_>| {
+        let u = v.object()?;
+        Some(Use { id: id_like(u.get("id"), is_file_id)?, size: stamp(u.get("size"))?, hash: id_like(u.get("hash"), is_hash)?, file: None })
+    };
+    v.array(FILES)?.into_iter().map(read).collect()
+}
+
 /// 端末が送る変更1つ。形は、入れるときに調べる
 pub struct Op<'a> {
     pub uid: String,
@@ -213,7 +233,7 @@ struct Base {
 enum Change<'a> {
     Group { service: String },
     Share { scope: Scope, base: i64, seen: Option<String>, shown: Vec<String>, cancels: Vec<String> },
-    Put { id: String, data: Option<Raw<'a>>, scope: Scope, base: Base },
+    Put { id: String, data: Option<Raw<'a>>, scope: Scope, base: Base, files: Vec<String> },
     Delete { id: String, base: Base },
 }
 struct Valid<'a> {
@@ -243,7 +263,14 @@ fn validate<'a>(op: &Object<'a>) -> Option<Valid<'a>> {
             }
             "put" => {
                 let (id, base) = on()?;
-                Change::Put { id, data: op.get("data"), scope: scope_of(op.get("scope"))?, base }
+                let files: Vec<String> = match op.get("files") {
+                    None => Vec::new(),
+                    list => list?.array(FILES)?.into_iter().map(|v| id_like(Some(v), is_file_id)).collect::<Option<_>>()?,
+                };
+                if files.iter().collect::<HashSet<_>>().len() < files.len() {
+                    return None;
+                }
+                Change::Put { id, data: op.get("data"), scope: scope_of(op.get("scope"))?, base, files }
             }
             "delete" => {
                 let (id, base) = on()?;
@@ -254,6 +281,41 @@ fn validate<'a>(op: &Object<'a>) -> Option<Valid<'a>> {
     };
     Some(Valid { group, at, change })
 }
+
+/// 結果に付ける「いまの件」の大きさの見積もり。1件が何度も出れば、その分を数える。
+/// 小さなリクエストで、大きな件を何百回も返させ、読まずにメモリに残す、ということをさせない
+#[derive(Default)]
+struct Weights {
+    items: HashMap<(String, String), (i64, i64)>,
+    total: i64,
+}
+impl Weights {
+    /// この変更の結果まで入れた見積もり。返事が大きくなりすぎるなら None。はじめの1つは、いつも入れる
+    fn with(&self, w: &Work<'_>, op: &Object<'_>) -> Result<Option<Weight>> {
+        let (Some(group), Some(id)) = (text(op.get("group")), text(op.get("id"))) else { return Ok(Some(None)) };
+        let find = |sql: &str| w.db.get(sql, [&group, &id], |r| r.get::<_, Option<i64>>(0)).map(|n| n.flatten().unwrap_or(0));
+        let now = find("SELECT octet_length(data) FROM items WHERE group_id = ? AND id = ?")?;
+        let next = match op.get("data") {
+            Some(data) => i64::try_from(data.size()).unwrap_or(MAX_SAFE),
+            // 消そうとして、見ていない直しがいまの版になることがある
+            None => find("SELECT max(octet_length(data)) FROM versions WHERE group_id = ? AND id = ? AND lost = 1")?,
+        };
+        let at = (group, id);
+        let (count, known) = self.items.get(&at).copied().unwrap_or_default();
+        let next = (count + 1, now.max(next).max(known));
+        let total = self.total - count * known + next.0 * next.1;
+        Ok((self.items.is_empty() || total <= PAGE_BYTES).then_some(Some((at, next, total))))
+    }
+    /// 件を返さなかった変更（invalid）は、数えない
+    fn add(&mut self, weight: Weight) {
+        if let Some((at, next, total)) = weight {
+            self.items.insert(at, next);
+            self.total = total;
+        }
+    }
+}
+/// 件（まとまりと ID）、その件が出る回数と大きさ、全部の量。件のない変更なら None
+type Weight = Option<((String, String), (i64, i64), i64)>;
 
 pub struct Room {
     boot: String,
@@ -268,10 +330,20 @@ struct Work<'a> {
     db: &'a Db,
     now: i64,
     me: &'a Caller,
+    files: Desk<'a>,
+    /// この処理で、使われ始めたファイル（files の n）
+    used: RefCell<Vec<i64>>,
+}
+/// 処理の結果。used は「最後に使われた時」をディスクに残す、ファイルの名前
+pub struct Done {
+    /// 印が、このサーバーの渡したものでなければ None
+    pub body: Option<String>,
+    pub used: Vec<String>,
 }
 
 impl Room {
-    pub fn open(db: &Db, outside: &dyn Outside) -> Result<Room> {
+    pub fn open(files: &Desk<'_>) -> Result<Room> {
+        let Desk { db, outside, .. } = *files;
         let mut boot = [0; 9];
         outside.random(&mut boot);
         let boot = base64url(&boot);
@@ -294,27 +366,36 @@ impl Room {
             db.run("UPDATE meta SET value = ? WHERE key = 'seq'", [from])?;
             Ok(())
         })?;
-        sweep(db, outside.now())?;
         Ok(Room { boot, secret, page_rows: PAGE_ROWS })
     }
 
-    /// 印が、このサーバーの渡したものでなければ None
-    pub fn sync(&self, db: &Db, now: i64, me: &Caller, token: Option<&str>, device_now: f64, ops: &[Op<'_>]) -> Result<Option<String>> {
-        db.tx(|| Work { room: self, db, now, me }.sync(token, device_now, ops))
+    pub fn sync(&self, files: Desk<'_>, me: &Caller, token: Option<&str>, device_now: f64, ops: &[Op<'_>]) -> Result<Done> {
+        self.work(files, me, |w| w.sync(token, device_now, ops))
     }
     /// 端末の印が本当に「失われた時点」を指しているときだけ受け付ける。
     /// 推測で消したり見せたりしない。消すのは、端末が「消した」印を持ち、その印の消した版がいまの版のときだけ。
     /// 「自分だけ」から「家族」には切り替えない。
-    pub fn recover(
-        &self,
-        db: &Db,
-        now: i64,
-        me: &Caller,
-        token: &str,
-        groups: &[Object<'_>],
-        items: &[Object<'_>],
-    ) -> Result<Option<String>> {
-        db.tx(|| Work { room: self, db, now, me }.recover(token, groups, items))
+    pub fn recover(&self, files: Desk<'_>, me: &Caller, token: &str, groups: &[Object<'_>], items: &[Object<'_>]) -> Result<Done> {
+        self.work(files, me, |w| w.recover(token, groups, items))
+    }
+    /// この人に渡した、控えから戻して失われた時点の印か
+    pub fn is_lost(&self, files: Desk<'_>, me: &Caller, token: &str) -> Result<bool> {
+        let work = self.begin(files, me);
+        work.parse_token(token).map_or(Ok(false), |t| Ok(!work.is_intact(&t)?))
+    }
+    fn begin<'a>(&'a self, files: Desk<'a>, me: &'a Caller) -> Work<'a> {
+        Work { room: self, db: files.db, now: files.outside.now(), me, files, used: RefCell::default() }
+    }
+    fn work(&self, files: Desk<'_>, me: &Caller, run: impl FnOnce(&Work<'_>) -> Result<Option<String>>) -> Result<Done> {
+        files.db.tx(|| {
+            let work = self.begin(files, me);
+            let body = run(&work)?;
+            let mut used = Vec::new();
+            for n in work.used.take() {
+                used.extend(work.db.get("SELECT name FROM files WHERE n = ?", [n], |r| r.get(0))?);
+            }
+            Ok(Done { body, used })
+        })
     }
 }
 
@@ -324,12 +405,16 @@ fn seq(db: &Db) -> Result<i64> {
     db.get("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0))?.ok_or(Error::Version)
 }
 
+pub fn next(db: &Db) -> Result<i64> {
+    db.get("UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0))?.ok_or(Error::Version)
+}
+
 impl Work<'_> {
     fn seq(&self) -> Result<i64> {
         seq(self.db)
     }
     fn next(&self) -> Result<i64> {
-        self.db.get("UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0))?.ok_or(Error::Version)
+        next(self.db)
     }
     fn token(&self, seq: i64, floor: i64) -> Result<String> {
         let body = format!("{}:{seq}:{}:{floor}:{}:{}", self.room.boot, self.seq()?, self.me.device, self.me.person);
@@ -378,19 +463,42 @@ impl Work<'_> {
     }
     fn save(&self, i: &Item) -> Result<()> {
         self.db.run(
-            "INSERT OR REPLACE INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![i.group, i.id, i.data, i.deleted, i.ver, i.stamp, i.rev, i.seq, i.device, i.person, i.fam, i.recovered, i.born, i.was],
+            "INSERT OR REPLACE INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                i.group,
+                i.id,
+                i.data,
+                i.deleted,
+                i.ver,
+                i.stamp,
+                i.rev,
+                i.seq,
+                i.device,
+                i.person,
+                i.fam,
+                i.recovered,
+                i.born,
+                i.was,
+                i.files
+            ],
         )?;
         Ok(())
     }
     fn keep(&self, i: &Item, lost: bool, trash: bool) -> Result<()> {
         if i.data.is_some() {
             self.db.run(
-                "INSERT INTO versions (group_id, id, data, ver, stamp, rev, device, person, fam, lost, trash, kept_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![i.group, i.id, i.data, i.ver, i.stamp, i.rev, i.device, i.person, i.fam, lost, trash, self.now],
+                "INSERT INTO versions (group_id, id, data, ver, stamp, rev, device, person, fam, lost, trash, kept_at, files)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![i.group, i.id, i.data, i.ver, i.stamp, i.rev, i.device, i.person, i.fam, lost, trash, self.now, i.files],
             )?;
         }
+        Ok(())
+    }
+    /// 版が使うファイルを記録する。版を入れる前に呼ぶ
+    fn uses(&self, i: &mut Item, uses: &[Use]) -> Result<()> {
+        i.files = i64::try_from(uses.len()).unwrap_or(MAX_SAFE);
+        save_uses(self.db, (&i.group, &i.id, &i.ver), uses)?;
+        self.used.borrow_mut().extend(uses.iter().filter_map(|u| u.file));
         Ok(())
     }
     /// 負けた版を履歴に入れる。件の番号も進めて、「この負けをまだ知らない端末」を見分けられるようにする
@@ -455,7 +563,7 @@ impl Work<'_> {
         match &op.change {
             Change::Group { .. } => Ok(Status::Ok),
             Change::Share { scope, base, seen, shown, .. } => self.share(&g, *scope, *base, seen.as_deref(), shown, wrote),
-            Change::Put { id, data, scope, base } => self.put(&g, uid, id, *data, *scope, base, wrote),
+            Change::Put { id, data, scope, base, files } => self.put(&g, uid, id, *data, *scope, base, files, wrote),
             Change::Delete { id, base } => self.delete(&g, uid, id, base, wrote),
         }
     }
@@ -493,7 +601,17 @@ impl Work<'_> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "変更1つの中身を、そのまま渡している")]
-    fn put(&self, g: &Group, uid: &str, id: &str, data: Option<Raw<'_>>, scope: Scope, base: &Base, wrote: i64) -> Result<Status> {
+    fn put(
+        &self,
+        g: &Group,
+        uid: &str,
+        id: &str,
+        data: Option<Raw<'_>>,
+        scope: Scope,
+        base: &Base,
+        files: &[String],
+        wrote: i64,
+    ) -> Result<Status> {
         let Some(data) = encode(data) else { return Ok(Status::Invalid) };
         let cur = self.item(&g.id, id)?;
         if let Some(cur) = &cur {
@@ -510,6 +628,7 @@ impl Work<'_> {
         if scope == Scope::Private && g.scope == Scope::Family {
             return Ok(Status::ScopeChanged);
         }
+        let Some(files) = self.files.usable(self.me, &g.id, files)? else { return Ok(Status::NoFile) };
         let mut mine = Item {
             group: g.id.clone(),
             id: id.into(),
@@ -525,7 +644,9 @@ impl Work<'_> {
             recovered: false,
             born: 0,
             was: None,
+            files: 0,
         };
+        self.uses(&mut mine, &files)?;
         if let Some(cur) = cur {
             let saw = self.saw_current(&cur, base);
             // 消した件への書き込みは、消した時刻に関係なく残す
@@ -568,6 +689,7 @@ impl Work<'_> {
                 person: rival.person,
                 fam: rival.fam,
                 recovered: false,
+                files: rival.files,
                 stamp,
                 rev: n,
                 seq: n,
@@ -595,6 +717,7 @@ impl Work<'_> {
             recovered,
             born,
             was: Some(cur.ver),
+            files: 0,
             group: cur.group,
             id: cur.id,
         })
@@ -625,7 +748,7 @@ impl Work<'_> {
         let Some(id) = lookup(op.get("id"), false)? else { return Ok(()) };
         if let Some(i) = self.item(&g.id, &id)?.filter(|i| mine || !i.deleted || i.fam) {
             out.push_str(r#","item":"#);
-            i.write(out);
+            i.write(self.db, out)?;
         }
         Ok(())
     }
@@ -673,12 +796,16 @@ impl Work<'_> {
             .get("UPDATE devices SET batch = batch + 1 WHERE id = ? RETURNING batch", [device], |r| r.get(0))?
             .ok_or(Error::Unbindable)?;
         let mut out = Vec::with_capacity(ops.len());
+        let mut weights = Weights::default();
         for op in ops {
+            // 返事が大きくなりすぎるなら、ここまでの結果だけを返す。残りは、端末がもう一度送る
+            let Some(weight) = weights.with(self, &op.body)? else { break };
             let done: Option<String> =
                 self.db.get("SELECT status FROM ops WHERE device = ? AND uid = ?", [device, &op.uid], |r| r.get(0))?;
             if let Some(done) = done {
                 self.db.run("UPDATE ops SET batch = ? WHERE device = ? AND uid = ?", params![batch, device, op.uid])?;
                 out.push(Status::parse(&done).ok_or(Error::Version)?);
+                weights.add(weight);
                 continue;
             }
             let valid = validate(&op.body);
@@ -691,7 +818,14 @@ impl Work<'_> {
                     self.db.run("INSERT OR IGNORE INTO ops VALUES (?, ?, ?, ?, 'ok')", params![device, uid, batch, self.now])?;
                 }
             }
-            self.db.run("INSERT OR REPLACE INTO ops VALUES (?, ?, ?, ?, ?)", params![device, op.uid, batch, self.now, status.as_str()])?;
+            if status != Status::Invalid {
+                weights.add(weight);
+            }
+            // ファイルが届けば受け取れるので、断ったことを覚えない
+            if status != Status::NoFile {
+                self.db
+                    .run("INSERT OR REPLACE INTO ops VALUES (?, ?, ?, ?, ?)", params![device, op.uid, batch, self.now, status.as_str()])?;
+            }
             out.push(status);
         }
         Ok(out)
@@ -714,7 +848,7 @@ impl Work<'_> {
         let mut found: Vec<(i64, i64, Found)> = groups.into_iter().map(|g| (g.seq, 200, Found::Group(g))).collect();
         // 中身は大きいので、入れると決まった分だけを読む
         found.extend(self.db.all(
-            "SELECT i.seq, i.group_id, i.id, coalesce(length(i.data), 0)
+            "SELECT i.seq, i.group_id, i.id, coalesce(length(i.data), 0) + 160 * i.files
              FROM items i JOIN groups g ON g.id = i.group_id
              WHERE i.seq > ?1 AND (g.owner = ?2 OR (g.scope = 'family' AND (i.deleted = 0 OR i.fam = 1)))
                AND (i.deleted = 0 OR i.seq > ?3)
@@ -735,7 +869,7 @@ impl Work<'_> {
             }
             match what {
                 Found::Group(g) => self.write_group_row(&g, out)?,
-                Found::Item { group, id } => self.item(&group, &id)?.ok_or(Error::Version)?.write(out),
+                Found::Item { group, id } => self.item(&group, &id)?.ok_or(Error::Version)?.write(self.db, out)?,
             }
             bytes += size;
             last = seq;
@@ -836,11 +970,13 @@ impl Work<'_> {
                     recovered: true,
                     born: stamp(r.get("rev"))?,
                     was,
+                    files: 0,
                 },
                 scope_of(r.get("scope"))?,
+                if deleted { Vec::new() } else { uses(r.get("files"))? },
             ))
         };
-        let Some((mut next, scope)) = read() else { return Ok(Status::Invalid) };
+        let Some((mut next, scope, mut files)) = read() else { return Ok(Status::Invalid) };
         let Some(g) = self.group(&next.group)? else { return Ok(Status::NotFound) };
         let visible = g.visible_to(&self.me.person);
         let mine = g.owner == self.me.person;
@@ -868,12 +1004,16 @@ impl Work<'_> {
             return Ok(Status::Ok);
         }
 
+        for u in &mut files {
+            u.file = self.files.recall(&Key { group: next.group.clone(), id: u.id.clone() }, u.size, &u.hash)?;
+        }
         let narrowed = mine && scope == Scope::Private && g.scope == Scope::Family;
         if let Some(cur) = cur {
             let waiting = self.has_version(&next.group, &next.id, &next.ver)?;
             if cur.deleted && cur.was.as_ref() == Some(&next.ver) {
                 // 消した印だけが先に戻っていた。中身はここで初めて届いたので、ほかの消した件と同じく、ゴミ箱から戻せるようにする
                 if !waiting {
+                    self.uses(&mut next, &files)?;
                     self.keep(&Item { fam: !mine, ..next }, false, true)?;
                 }
                 return Ok(Status::Ok);
@@ -890,6 +1030,7 @@ impl Work<'_> {
             }
             // 見えないまとまりには、いまの版を動かさず、持ち主の履歴に入れるだけにする
             if !visible || (!cur.deleted && !newer) {
+                self.uses(&mut next, &files)?;
                 self.keep_loser(cur, next)?;
                 return Ok(Status::Ok);
             }
@@ -901,13 +1042,14 @@ impl Work<'_> {
         } else if narrowed {
             return Ok(Status::ScopeChanged);
         }
+        self.uses(&mut next, &files)?;
         let n = self.next()?;
         self.save(&Item { rev: n, seq: n, ..next })?;
         Ok(Status::Ok)
     }
 }
 
-fn group(db: &Db, id: &str) -> Result<Option<Group>> {
+pub fn group(db: &Db, id: &str) -> Result<Option<Group>> {
     db.get("SELECT * FROM groups WHERE id = ?", [id], Group::read)
 }
 
@@ -928,7 +1070,7 @@ pub fn history(db: &Db, now: i64, me: &Caller, id: (&str, &str), before: Option<
             if n > 0 {
                 out.push(',');
             }
-            v.write_open(g.scope, &mut out);
+            v.write_open(db, g.scope, &mut out)?;
             out.push('}');
         }
     }
@@ -948,7 +1090,7 @@ pub fn trash(db: &Db, now: i64, me: &Caller, before: Option<i64>) -> Result<Stri
              ORDER BY v.n DESC LIMIT ?4"
         ),
         params![now - KEEP_MS, before.unwrap_or(MAX_SAFE), me.person, HISTORY_ROWS],
-        |r| Ok((Version::read(r)?, r.get::<_, String>(11)?, scope(r, 12)?)),
+        |r| Ok((Version::read(r)?, r.get::<_, String>(12)?, scope(r, 13)?)),
     )?;
     let mut next = None;
     let count = cut(&rows, |(v, ..)| v, &mut next);
@@ -957,7 +1099,7 @@ pub fn trash(db: &Db, now: i64, me: &Caller, before: Option<i64>) -> Result<Stri
         if n > 0 {
             out.push(',');
         }
-        v.write_open(*scope, &mut out);
+        v.write_open(db, *scope, &mut out)?;
         let _ = write!(out, r#","service":"{service}","deletedAt":{}}}"#, v.kept_at);
     }
     close_page(&mut out, next);
@@ -969,7 +1111,7 @@ fn cut<T>(rows: &[T], version: fn(&T) -> &Version, next: &mut Option<i64>) -> us
     let mut bytes = 0;
     let mut count = 0;
     for r in rows {
-        bytes += length(&version(r).data);
+        bytes += length(&version(r).data) + 160 * usize::try_from(version(r).files).unwrap_or(0);
         if count > 0 && i64::try_from(bytes).unwrap_or(i64::MAX) > PAGE_BYTES {
             break;
         }
@@ -990,8 +1132,10 @@ fn close_page(out: &mut String, next: Option<i64>) {
 // ---- 掃除 ----
 
 /// 30日を過ぎた中身を消す
-pub fn sweep(db: &Db, now: i64) -> Result<()> {
+pub fn sweep(files: &Desk<'_>) -> Result<()> {
+    let (db, now) = (files.db, files.outside.now());
     db.tx(|| {
+        files.sweep()?;
         db.run("DELETE FROM versions WHERE kept_at <= ?", [now - KEEP_MS])?;
         db.run("DELETE FROM codes WHERE expires_at <= ?", [now])?;
         db.run("DELETE FROM ops WHERE at <= ? AND batch < (SELECT batch FROM devices d WHERE d.id = ops.device)", [now - OPS_KEEP_MS])?;

@@ -2,6 +2,7 @@
 
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 
@@ -16,6 +17,13 @@ pub enum Error {
     Unbindable,
     /// 知らない形のデータベース
     Version,
+    /// ファイルの読み書き
+    Disk(std::io::ErrorKind),
+}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Error {
+        Error::Disk(e.kind())
+    }
 }
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Error {
@@ -29,15 +37,18 @@ impl Error {
             Error::Sqlite(_) => "sqlite".into(),
             Error::Unbindable => "unbindable".into(),
             Error::Version => "unsupported_database_version".into(),
+            Error::Disk(kind) => format!("disk:{kind:?}"),
         }
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// 時刻（ミリ秒）と乱数の出どころ。試験で、種から同じ ID と鍵を作るために差し替える
+/// 時刻（ミリ秒）、乱数、ディスクの空きの出どころ。試験で、種から同じ ID と鍵を作るためなどに差し替える
 pub trait Outside: Send {
     fn now(&self) -> i64;
     fn random(&self, out: &mut [u8]);
+    /// その場所に、あと何バイト書けるか。分からなければ 0
+    fn free(&self, dir: &Path) -> i64;
 }
 /// ふだん使う、本物の時計と乱数
 pub struct Real;
@@ -49,6 +60,9 @@ impl Outside for Real {
     fn random(&self, out: &mut [u8]) {
         // 乱数が取れないまま、弱い鍵を配らない。この1回だけが失敗になる
         getrandom::fill(out).expect("random");
+    }
+    fn free(&self, dir: &Path) -> i64 {
+        rustix::fs::statvfs(dir).map_or(0, |s| i64::try_from(s.f_bavail.saturating_mul(s.f_frsize)).unwrap_or(i64::MAX))
     }
 }
 

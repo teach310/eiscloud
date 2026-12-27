@@ -39,6 +39,10 @@ impl<'a> Raw<'a> {
     fn first(self) -> u8 {
         self.0.as_bytes()[0]
     }
+    /// 書いてあるとおりの長さ
+    pub fn size(self) -> usize {
+        self.0.len()
+    }
     pub fn is_null(self) -> bool {
         self.first() == b'n'
     }
