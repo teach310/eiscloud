@@ -165,15 +165,22 @@ class Simulation {
     const part = Math.floor(opts.steps / (opts.rewind ? 3 : 1));
     await this.go(part);
     if (opts.rewind) {
-      const [saved, again] = [this.backup(), this.backup()];
+      let [saved, again] = [this.backup(), this.backup()];
+      const still = r.chance(0.4);
+      if (still) this.mayForget = false;
       await this.go(part);
-      if (r.chance(0.5)) await this.settle();
+      // 途中の、持ち主が直してから消すまでの間に取った控えも使う
+      const middle = r.int(4);
+      if (still) for (let i = 0; i < 4; i++) await this.late(() => i === middle && ([saved, again] = [this.backup(), this.backup()]));
+      if (still || r.chance(0.5)) await this.settle();
       this.checkReplies();
       mustKeep = await this.onScreens();
+      const before = this.live();
       this.restore(saved);
       this.rewound = true;
       this.mayForget = false; // 残っているのがその端末だけかもしれないので、戻したあとは消さない
       this.faults(['none', 'none', 'drop_request', 'drop_reply']);
+      if (still) await this.checkStill(before, again);
       await this.go(part);
       if (r.chance(0.5)) {
         // 控えを選び直して、もう一度戻す。前と同じ控えのことも、1回目のあとの控えのこともある
@@ -190,6 +197,60 @@ class Simulation {
     await this.assertSettled(opts.rewind ? mustKeep : [...this.by.keys()].filter((k) => k.startsWith('tok')));
     for (const t of ['groups', 'items', 'versions', 'boots', 'files', 'uses']) this.summary.update(JSON.stringify(w.app.db.all(`SELECT * FROM ${t}`)));
     return this.summary.digest('hex');
+  }
+
+  live(): Map<string, string> {
+    return new Map(this.w.app.db.all<{ g: string; id: string; data: string }>('SELECT group_id AS g, id, data FROM items WHERE deleted = 0').map((i) => [`${i.g}/${i.id}`, i.data]));
+  }
+  /**
+   * 全員の画面をそろえてから戻し、だれも書かずに同期だけをする。戻す前のいまの版は、何回戻しても、いまの版のまま。
+   * （控えのあとに消した件が戻ることはあるので、増えるほうは見ない）
+   */
+  async checkStill(before: Map<string, string>, again: { db: string; files: string }): Promise<void> {
+    const { r, w } = this;
+    for (let times = r.pick([1, 2]); times > 0; times--) {
+      for (let i = 0; i < 20; i++) {
+        w.now += r.int(5 * MIN);
+        if (r.chance(0.1)) this.reopenServer(); // 戻したあとの再起動
+        await this.sync(r.pick(this.screens));
+      }
+      await this.settle();
+      const after = this.live();
+      for (const [at, data] of before) assert.equal(after.get(at), data, `${at} は、だれも書いていないのに、控えから戻すと変わった`);
+      if (times === 2) this.restore(again);
+    }
+  }
+  /** 家族がオフラインで書いたあと、持ち主が直して消し、「自分だけ」にしてから「家族」に戻す。家族の書き込みは、古い時刻で最後に届く */
+  async late(between: () => void): Promise<void> {
+    const { r, w } = this;
+    const d = r.pick(this.screens.filter((x) => !this.online.has(x)));
+    await this.sync(d);
+    const theirs = (await flat(SERVICES.map((s) => d.cloud.items(s)))).filter((i) => ownerOf(i.group) !== d.person);
+    if (theirs.length === 0) return;
+    const { group, id } = r.pick(theirs);
+    d.offline = true;
+    await this.put(d, group, id);
+    w.now += r.int(20 * MIN);
+    const o = r.pick(this.screens.filter((x) => ownerOf(group) === x.person && !this.online.has(x)));
+    await this.quietly(o, async () => {
+      const ready = async () => (await this.onScreen(o, group)).has(id);
+      await o.sync();
+      if (r.chance(0.7) && (await ready())) await this.put(o, group, id);
+      await o.sync();
+      between();
+      if (await ready()) await this.remove(o, group, id);
+      await this.share(o, group, 'private');
+      await o.sync();
+      await this.share(o, group, 'family');
+      await o.sync();
+    });
+    d.offline = false;
+    await this.sync(d);
+  }
+  async remove(d: Device, group: string, id: string): Promise<void> {
+    this.show(d, ...(await flat(SERVICES.map((x) => d.cloud.items(x, group)))).map((i) => `${i.group}/${i.id}/${String(i.data)}`));
+    for (const v of this.shown.get(d.store)!) if (v.startsWith(`${group}/${id}/`)) this.removed.add(v);
+    await d.remove(group, id);
   }
 
   /** 同じデータベースのまま、サーバーを起動し直す */
@@ -621,8 +682,7 @@ class Simulation {
       await this.put(d, i.group, i.id);
     } else if (roll < 54 && items.length > 0) {
       const i = r.pick(items);
-      for (const v of this.shown.get(d.store)!) if (v.startsWith(`${i.group}/${i.id}/`)) this.removed.add(v);
-      await d.remove(i.group, i.id);
+      await this.remove(d, i.group, i.id);
     } else if (roll < 64 && g.mine) {
       await this.share(d, g.group, g.scope === 'family' ? 'private' : 'family');
     } else if (roll < 66) {
