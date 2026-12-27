@@ -1,15 +1,17 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import {
-  type DeleteOp, type GroupRow, type HistoryResponse, type ItemRow, KEEP_MS, LIMITS, type Op, type OpResult,
+  type DeleteOp, type GroupRow, type HistoryResponse, type ItemRef, type ItemRow, KEEP_MS, LIMITS, type Op, type OpResult,
   type OpStatus, type PutOp, type RecoverGroup, type RecoverItem, type RecoverRequest, type RecoverResponse,
   type Row, type Scope, type ShareOp, type SyncRequest, type SyncResponse, type TrashResponse, type VersionRow, encodeData, isGroupId, isItemId,
   isScope, isService, ownerOf,
 } from '../shared/protocol.ts';
 import type { Caller } from './accounts.ts';
-import { type Db, randomId } from './db.ts';
+import { type Db, type RandomBytes, secureRandom } from './db.ts';
 
 /** 受け取り済みの印を残す長さ。端末の最後の送信分は、これを過ぎても消さない */
 const OPS_KEEP_MS = 400 * 24 * 60 * 60 * 1000;
 const HISTORY_ROWS = 100;
+const LIST_ROWS = 5000;
 
 interface GroupRec {
   id: string;
@@ -33,6 +35,9 @@ interface ItemRec {
   person: string;
   fam: number;
   recovered: number;
+  born: number;
+  landed: number;
+  said: Scope;
 }
 interface VersionRec {
   n: number;
@@ -57,6 +62,7 @@ interface Token {
   /** 端末が何も持たずに受け取り始めたときの番号。これより前に消えた件は、知らせなくてよい */
   floor: number;
   device: string;
+  person: string;
 }
 
 const canSee = (g: GroupRec, person: string): boolean => g.owner === person || g.scope === 'family';
@@ -72,9 +78,14 @@ function encode(data: unknown): string | null {
 
 function isValidOp(op: Op): boolean {
   if (!isGroupId(op.group) || !isTime(op.at)) return false;
-  if (op.kind === 'group') return isService(op.service) && isScope(op.scope);
+  if (op.kind === 'group') return isService(op.service);
   if (!isStamp(op.base)) return false;
-  if (op.kind === 'share') return isScope(op.scope);
+  if (op.kind === 'share') {
+    return (
+      isScope(op.scope) && (op.seen === null || typeof op.seen === 'string') &&
+      Array.isArray(op.cancels) && op.cancels.length <= LIMITS.cancels && op.cancels.every(isItemId)
+    );
+  }
   if (!isItemId(op.id) || (op.baseVer !== null && !isItemId(op.baseVer))) return false;
   return op.kind === 'delete' || (op.kind === 'put' && isScope(op.scope));
 }
@@ -83,11 +94,20 @@ function isValidOp(op: Op): boolean {
 export class Room {
   readonly #db: Db;
   readonly #now: () => number;
-  readonly #boot = randomId(9);
+  readonly #boot: string;
+  readonly #secret: string;
 
-  constructor(db: Db, now: () => number) {
+  constructor(db: Db, now: () => number, random: RandomBytes = secureRandom) {
     this.#db = db;
     this.#now = now;
+    this.#boot = random(9).toString('base64url');
+    this.#secret = db.tx(() => {
+      const kept = db.get<{ value: string }>('SELECT value FROM secret')?.value;
+      if (kept) return kept;
+      const made = random(32).toString('base64url');
+      db.run('INSERT INTO secret VALUES (?)', made);
+      return made;
+    });
     // 起動のたびに新しい世代にする。番号は時刻から始めるので、控えから戻す前に配った番号とは重ならない
     db.tx(() => {
       const last = this.#seq();
@@ -107,13 +127,18 @@ export class Room {
   #next(): number {
     return this.#db.get<{ value: number }>("UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value")!.value;
   }
-  #token(seq: number, floor: number, device: string): string {
-    return [this.#boot, seq, this.#seq(), floor, device].join(':');
+  #sign(body: string): string {
+    return createHmac('sha256', this.#secret).update(body).digest('base64url');
   }
-  #parseToken(raw: string): Token | null {
-    const m = /^([\w-]{1,40}):(\d{1,16}):(\d{1,16}):(\d{1,16}):([\w-]{1,40})$/.exec(raw);
-    if (!m) return null;
-    return { boot: m[1]!, seq: Number(m[2]), high: Number(m[3]), floor: Number(m[4]), device: m[5]! };
+  #token(seq: number, floor: number, me: Caller): string {
+    const body = [this.#boot, seq, this.#seq(), floor, me.device, me.person].join(':');
+    return `${body}:${this.#sign(body)}`;
+  }
+  /** このサーバー（控えから戻す前も含む）が、この人に渡した印だけを読む */
+  #parseToken(raw: string, me: Caller): Token | null {
+    const m = /^(([\w-]{1,40}):(\d{1,16}):(\d{1,16}):(\d{1,16}):([\w-]{1,40}):([\w-]{1,40})):([\w-]{43})$/.exec(raw);
+    if (!m || !timingSafeEqual(Buffer.from(m[8]!), Buffer.from(this.#sign(m[1]!))) || m[7] !== me.person) return null;
+    return { boot: m[2]!, seq: Number(m[3]), high: Number(m[4]), floor: Number(m[5]), device: m[6]!, person: m[7]! };
   }
   /** 印を渡したあとの変更が、このサーバーから失われていないか */
   #isIntact(t: Token): boolean {
@@ -138,8 +163,8 @@ export class Room {
   }
   #save(i: ItemRec): void {
     this.#db.run(
-      'INSERT OR REPLACE INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      i.group_id, i.id, i.data, i.deleted, i.ver, i.stamp, i.rev, i.seq, i.device, i.person, i.fam, i.recovered,
+      'INSERT OR REPLACE INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      i.group_id, i.id, i.data, i.deleted, i.ver, i.stamp, i.rev, i.seq, i.device, i.person, i.fam, i.recovered, i.born, i.landed, i.said,
     );
   }
   #keep(i: ItemRec, how: { lost?: boolean; trash?: boolean }): void {
@@ -152,9 +177,9 @@ export class Room {
     );
   }
   /** 負けた版を履歴に入れる。件の番号も進めて、「この負けをまだ知らない端末」を見分けられるようにする */
-  #keepLoser(cur: ItemRec, loser: Omit<ItemRec, 'rev' | 'seq'>): void {
+  #keepLoser(cur: ItemRec, loser: Omit<ItemRec, 'rev' | 'seq' | 'born' | 'landed'>): void {
     const n = this.#next();
-    this.#keep({ ...loser, rev: n, seq: n }, { lost: true });
+    this.#keep({ ...loser, rev: n, seq: n, born: n, landed: n }, { lost: true });
     this.#save({ ...cur, rev: n, seq: n });
   }
 
@@ -189,9 +214,27 @@ export class Room {
     }
   }
 
+  /**
+   * いま「家族」にすると、押した人の画面になかった中身が見えてしまうか。
+   * 別の端末が「自分だけ」のつもりで書き、押した時点ではまだ届いていなかったものが当たる。
+   * 自分の端末が書いたものは、残す動きなら必ず画面にある。残さない動きでは、返事が切れると
+   * 「書けていない」として画面から消えるので、いっしょに送ってきたもの（sent）だけを画面にあるとみなす。
+   */
+  #hasUnseen(g: GroupRec, seen: Token | null, me: Caller, sent: ReadonlySet<string>): boolean {
+    // 控えから戻したあとに送り直された件は、元の番号（born）と、このサーバーに入った番号（landed）が違う。
+    // いまのサーバーの印は入った番号と、失われた時点の印は元の番号と比べる
+    const at = seen && !this.#isIntact(seen) ? 'born' : 'landed';
+    return this.#db
+      .all<{ ver: string }>(
+        `SELECT ver FROM items WHERE group_id = ? AND deleted = 0 AND fam = 0 AND said = 'private' AND ${at} > ? AND device <> ?`,
+        g.id, seen?.seq ?? 0, me.screen === me.device ? me.device : '',
+      )
+      .some((i) => !sent.has(i.ver));
+  }
+
   // ---- 端末からの変更 ----
 
-  #apply(op: Op, me: Caller, skew: number): OpStatus {
+  #apply(op: Op, me: Caller, skew: number, sent: ReadonlySet<string>): OpStatus {
     if (!isValidOp(op)) return 'invalid';
     const now = this.#now();
     /** 端末の時計のずれを直した「書いた時刻」。未来にはならない */
@@ -200,27 +243,39 @@ export class Room {
 
     if (op.kind === 'group') {
       if (ownerOf(op.group) !== me.person) return 'not_found';
-      if (!g) this.#createGroup(op.group, op.service, op.scope, wrote, me.device);
+      if (!g) this.#createGroup(op.group, op.service, 'private', wrote, me.screen);
       return 'ok';
     }
     if (!g || !canSee(g, me.person)) return 'not_found';
-    if (op.kind === 'share') return this.#share(g, op, me, wrote);
-    if (op.kind === 'put') return this.#put(g, op, me, wrote);
-    return this.#delete(g, op, me, wrote);
+    if (op.kind === 'share') return this.#share(g, op, me, wrote, sent);
+    if (op.kind === 'put') return this.#put(g, op, me, wrote, sent);
+    return this.#delete(g, op, me, wrote, sent);
   }
 
-  #share(g: GroupRec, op: ShareOp, me: Caller, wrote: number): OpStatus {
+  #share(g: GroupRec, op: ShareOp, me: Caller, wrote: number, sent: ReadonlySet<string>): OpStatus {
     if (g.owner !== me.person) return 'forbidden';
-    const sawCurrent = g.seq <= op.base || g.device === me.device;
-    if (sawCurrent || wrote > g.stamp) this.#setScope(g, op.scope, Math.max(wrote, g.stamp + 1), me.device);
+    const sawCurrent = g.seq <= op.base || g.device === me.screen;
+    if (!sawCurrent && wrote <= g.stamp) return 'ok';
+    if (op.scope === 'family' && g.scope === 'private') {
+      const seen = op.seen === null ? null : this.#parseToken(op.seen, me);
+      if (this.#hasUnseen(g, seen, me, sent)) return 'unseen';
+    }
+    this.#setScope(g, op.scope, Math.max(wrote, g.stamp + 1), me.screen);
     return 'ok';
   }
 
-  #sawCurrent(cur: ItemRec, op: PutOp | DeleteOp, me: Caller): boolean {
-    return cur.rev <= op.base || cur.ver === op.baseVer || cur.device === me.device;
+  /** 書いた人の画面に、いまの版が出ていたか */
+  #sawCurrent(cur: ItemRec, op: PutOp | DeleteOp, me: Caller, sent: ReadonlySet<string>): boolean {
+    if (cur.rev <= op.base || cur.ver === op.baseVer || cur.device === me.screen) return true;
+    // 自分が書いた版を、控えから戻したあとに別の端末が先に送り直すと、device は別の端末になる。
+    // この変更より前に処理した自分の書き込みなら、画面に出ていた。残さない動きでは、いっしょに送ったものだけを見る
+    return (
+      (me.screen === me.device || sent.has(cur.ver)) &&
+      this.#db.get('SELECT 1 FROM ops WHERE device = ? AND uid = ?', me.device, cur.ver) !== undefined
+    );
   }
 
-  #put(g: GroupRec, op: PutOp, me: Caller, wrote: number): OpStatus {
+  #put(g: GroupRec, op: PutOp, me: Caller, wrote: number, sent: ReadonlySet<string>): OpStatus {
     const data = encode(op.data);
     if (data === null) return 'invalid';
     const cur = this.#item(g.id, op.id);
@@ -231,10 +286,12 @@ export class Room {
 
     const mine = {
       group_id: g.id, id: op.id, data, deleted: 0, ver: op.uid, stamp: wrote,
-      device: me.device, person: me.person, fam: g.scope === 'family' ? 1 : 0, recovered: 0,
+      device: me.screen, person: me.person, fam: g.scope === 'family' ? 1 : 0, recovered: 0,
+      // 「家族」のつもりでも、まだ「自分だけ」のまとまりに入ったものは、家族には見えていない
+      said: g.scope,
     };
     if (cur) {
-      const saw = this.#sawCurrent(cur, op, me);
+      const saw = this.#sawCurrent(cur, op, me, sent);
       // 消した件への書き込みは、消した時刻に関係なく残す
       if (!saw && !cur.deleted && wrote <= cur.stamp) {
         this.#keepLoser(cur, mine);
@@ -244,37 +301,41 @@ export class Room {
       mine.stamp = Math.max(wrote, cur.stamp + 1);
     }
     const n = this.#next();
-    this.#save({ ...mine, rev: n, seq: n });
+    this.#save({ ...mine, rev: n, seq: n, born: n, landed: n });
     return 'ok';
   }
 
-  #delete(g: GroupRec, op: DeleteOp, me: Caller, wrote: number): OpStatus {
+  #delete(g: GroupRec, op: DeleteOp, me: Caller, wrote: number, sent: ReadonlySet<string>): OpStatus {
     const cur = this.#item(g.id, op.id);
     if (!cur || cur.deleted) return 'ok';
-    if (!this.#sawCurrent(cur, op, me)) return 'ok'; // 知らない間に直されていた。消さずに残す
+    if (!this.#sawCurrent(cur, op, me, sent)) return 'ok'; // 知らない間に直されていた。消さずに残す
     const stamp = Math.max(wrote, cur.stamp + 1);
     // いまの版には負けたが、消した人がまだ見ていない直しがあれば、それを残す
     const rival = this.#db.get<VersionRec>(
       `SELECT * FROM versions WHERE group_id = ? AND id = ? AND lost = 1 AND rev > ? AND device <> ? AND kept_at > ?
          AND ver <> ? AND fam >= ? ORDER BY stamp DESC, n DESC LIMIT 1`,
-      g.id, op.id, op.base, me.device, this.#now() - KEEP_MS, op.baseVer ?? '', g.scope === 'family' ? 1 : 0,
+      g.id, op.id, op.base, me.screen, this.#now() - KEEP_MS, op.baseVer ?? '', g.scope === 'family' ? 1 : 0,
     );
     const n = this.#next();
     if (rival) {
       this.#db.run('DELETE FROM versions WHERE n = ?', rival.n);
       this.#keep(cur, {});
       this.#save({
-        ...cur, data: rival.data, ver: rival.ver, device: rival.device, person: rival.person, fam: rival.fam,
-        recovered: 0, stamp, rev: n, seq: n,
+        // 書いた端末の画面にも、負けたあとは別の版が出ている。まだ誰も見ていないものとして入れる
+        ...cur, data: rival.data, ver: rival.ver, device: '', person: rival.person, fam: rival.fam,
+        recovered: 0, stamp, rev: n, seq: n, born: n, landed: n, said: 'private',
       });
       return 'ok';
     }
+    this.#bury(g, cur, { ver: op.uid, stamp, recovered: 0, n, born: n }, me);
+    return 'ok';
+  }
+  #bury(g: GroupRec, cur: ItemRec, by: { ver: string; stamp: number; recovered: number; n: number; born: number }, me: Caller): void {
     this.#keep(cur, { trash: true });
     this.#save({
-      ...cur, data: null, deleted: 1, ver: op.uid, device: me.device, person: me.person,
-      fam: g.scope === 'family' ? 1 : 0, recovered: 0, stamp, rev: n, seq: n,
+      ...cur, data: null, deleted: 1, ver: by.ver, device: me.screen, person: me.person,
+      fam: g.scope === 'family' ? 1 : 0, recovered: by.recovered, stamp: by.stamp, rev: by.n, seq: by.n, born: by.born, landed: by.n,
     });
-    return 'ok';
   }
 
   #result(op: Op, status: OpStatus, me: Caller): OpResult {
@@ -294,13 +355,15 @@ export class Room {
     return g.owner === me.person || i.deleted === 0 || i.fam === 1;
   }
 
-  sync(me: Caller, req: SyncRequest): SyncResponse {
-    return this.#db.tx((): SyncResponse => {
+  /** 印が、このサーバーの渡したものでなければ null */
+  sync(me: Caller, req: SyncRequest): SyncResponse | null {
+    return this.#db.tx((): SyncResponse | null => {
       let from: Token | null = null;
       if (req.token !== null) {
-        from = this.#parseToken(req.token);
-        if (!from || !this.#isIntact(from)) return { status: 'rewound' };
-        if (from.device !== me.device) return { status: 'resync', token: this.#token(0, this.#seq(), me.device) };
+        from = this.#parseToken(req.token, me);
+        if (!from) return null;
+        if (!this.#isIntact(from)) return { status: 'rewound' };
+        if (from.device !== me.device) return { status: 'resync', token: this.#token(0, this.#seq(), me) };
       }
 
       const results: OpResult[] = [];
@@ -310,6 +373,7 @@ export class Room {
         const { batch } = this.#db.get<{ batch: number }>(
           'UPDATE devices SET batch = batch + 1 WHERE id = ? RETURNING batch', me.device,
         )!;
+        const sent = new Set(req.ops.map((o) => o.uid));
         for (const op of req.ops) {
           const done = this.#db.get<{ status: OpStatus }>('SELECT status FROM ops WHERE device = ? AND uid = ?', me.device, op.uid);
           let status: OpStatus;
@@ -317,8 +381,13 @@ export class Room {
             status = done.status;
             this.#db.run('UPDATE ops SET batch = ? WHERE device = ? AND uid = ?', batch, me.device, op.uid);
           } else {
-            status = this.#apply(op, me, skew);
-            this.#db.run('INSERT INTO ops VALUES (?, ?, ?, ?, ?)', me.device, op.uid, batch, now, status);
+            status = this.#apply(op, me, skew, sent);
+            if (op.kind === 'share' && status !== 'invalid') {
+              for (const uid of op.cancels) {
+                this.#db.run('INSERT OR IGNORE INTO ops VALUES (?, ?, ?, ?, ?)', me.device, uid, batch, now, 'ok');
+              }
+            }
+            this.#db.run('INSERT OR REPLACE INTO ops VALUES (?, ?, ?, ?, ?)', me.device, op.uid, batch, now, status);
           }
           results.push({ uid: op.uid, status });
         }
@@ -329,23 +398,13 @@ export class Room {
       const seq = from?.seq ?? 0;
       const floor = from?.floor ?? this.#seq();
       const page = this.#page(me, seq, floor);
-      return { status: 'ok', results, rows: page.rows, more: page.more, token: this.#token(page.seq, floor, me.device) };
+      return { status: 'ok', results, rows: page.rows, more: page.more, token: this.#token(page.seq, floor, me) };
     });
   }
 
   /** seq より後の変更を、番号の順に1ページ分 */
   #page(me: Caller, seq: number, floor: number): { rows: Row[]; seq: number; more: boolean } {
     const db = this.#db;
-    if (seq === 0) db.run('DELETE FROM seen WHERE device = ?', me.device);
-    else {
-      // 「見えなくなった」が届いたことを、端末の印が進んだことで確認できた分
-      db.run(
-        `DELETE FROM seen WHERE device = ?1 AND group_id IN (
-           SELECT g.id FROM seen s JOIN groups g ON g.id = s.group_id
-           WHERE s.device = ?1 AND g.owner <> ?2 AND g.scope <> 'family' AND g.seq <= ?3)`,
-        me.device, me.person, seq,
-      );
-    }
     const limit = LIMITS.pageRows + 1;
     const groups = db.all<GroupRec>(
       `SELECT g.* FROM groups g WHERE g.seq > ?1 AND (g.owner = ?2 OR g.scope = 'family'
@@ -398,15 +457,21 @@ export class Room {
   /** 端末の印が本当に「失われた時点」を指しているときだけ受け付ける */
   recover(me: Caller, req: RecoverRequest): RecoverResponse | null {
     return this.#db.tx(() => {
-      const from = this.#parseToken(req.token);
-      if (from && this.#isIntact(from)) return null;
-      const groups = req.groups.map((g) => this.#recoverGroup(g, me));
+      const from = this.#parseToken(req.token, me);
+      if (!from || this.#isIntact(from)) return null;
+      const groups = req.groups.map((g) => this.#recoverGroup(g, from, me));
       const items = req.items.map((i) => this.#recoverItem(i, me));
-      return { groups, items, token: this.#token(0, this.#seq(), me.device) };
+      for (const d of req.drop) this.#recoverDrop(d, from, me);
+      const page = req.list === null ? [] : this.#held(req.list, from, me);
+      return {
+        groups, items, ids: page.map(({ group, id }) => ({ group, id })),
+        next: page.length === LIST_ROWS ? page.at(-1)!.n : null,
+        token: this.#token(0, this.#seq(), me),
+      };
     });
   }
 
-  #recoverGroup(r: RecoverGroup, me: Caller): OpStatus {
+  #recoverGroup(r: RecoverGroup, from: Token, me: Caller): OpStatus {
     if (!isGroupId(r.group) || !isService(r.service) || !isScope(r.scope) || !isStamp(r.stamp) || !isStamp(r.rev)) return 'invalid';
     const owner = ownerOf(r.group);
     const stamp = Math.min(r.stamp, this.#now());
@@ -415,12 +480,41 @@ export class Room {
       // 家族の端末は、失われたまとまりを「家族」として作り直せるだけ。いまある共有の状態は変えられない。
       // まとまりが「自分だけ」に変わっていても、作り直せたときと同じ返事をする
       if (!this.#db.get('SELECT 1 FROM people WHERE id = ?', owner)) return 'not_found';
-      if (!g) this.#createGroup(r.group, r.service, 'family', stamp, me.device);
+      if (!g) this.#createGroup(r.group, r.service, 'family', stamp, me.screen);
       return 'ok';
     }
-    if (!g) this.#createGroup(r.group, r.service, r.scope, stamp, me.device);
-    else if (!this.#knows(r.rev) && stamp > g.stamp) this.#setScope(g, r.scope, stamp, me.device);
+    if (r.scope === 'private') {
+      if (!g) this.#createGroup(r.group, r.service, 'private', stamp, me.screen);
+      else if (!this.#knows(r.rev) && stamp > g.stamp) this.#setScope(g, 'private', stamp, me.screen);
+      return 'ok';
+    }
+    if (!g) this.#createGroup(r.group, r.service, 'private', 0, me.screen);
+    else if (r.open === true && !this.#knows(r.rev) && stamp > g.stamp) {
+      if (g.scope === 'private' && this.#hasUnseen(g, from, me, new Set())) return 'unseen';
+      this.#setScope(g, 'family', stamp, me.screen);
+    }
     return 'ok';
+  }
+
+  /** 自分のまとまりに生きている件のうち、この端末が前に受け取っていたはずのもの */
+  #held(after: number, from: Token, me: Caller): (ItemRef & { n: number })[] {
+    return this.#db.all(
+      `SELECT i.rowid AS n, i.group_id AS "group", i.id FROM items i JOIN groups g ON g.id = i.group_id
+       WHERE i.rowid > ? AND g.owner = ? AND i.deleted = 0 AND i.born <= ? ORDER BY i.rowid LIMIT ?`,
+      after, me.person, from.seq, LIST_ROWS,
+    );
+  }
+  /**
+   * 受け取っていたはずなのに端末にない件は、控えのあとに消されたもの。ゴミ箱へ入れ直す。
+   * 消したあとに登録した端末は「消した」という印を持たないので、ないことで判断する。
+   */
+  #recoverDrop(r: ItemRef, from: Token, me: Caller): void {
+    if (!isGroupId(r.group) || !isItemId(r.id) || ownerOf(r.group) !== me.person) return;
+    const g = this.#group(r.group);
+    const cur = this.#item(r.group, r.id);
+    if (!g || !cur || cur.deleted || cur.born > from.seq) return;
+    const n = this.#next();
+    this.#bury(g, cur, { ver: `gone-${n}`, stamp: cur.stamp + 1, recovered: 1, n, born: from.seq }, me);
   }
 
   #recoverItem(r: RecoverItem, me: Caller): OpStatus {
@@ -432,34 +526,43 @@ export class Room {
     const visible = canSee(g, me.person);
     const mine = g.owner === me.person;
     const cur = this.#item(r.group, r.id);
-    if (cur && (cur.ver === r.ver || this.#knows(r.rev) || this.#hasVersion(r.group, r.id, r.ver))) return 'ok';
+    if (cur && (cur.ver === r.ver || this.#knows(r.rev))) return 'ok';
+    const waiting = cur !== undefined && this.#hasVersion(r.group, r.id, r.ver);
+    // 送り直された版どうしは、失われる前の番号の順で比べる。stamp は、戻したあとの削除を越えるために進むことがある
+    const newer = !cur || (cur.recovered ? r.rev > cur.born : Math.min(r.stamp, this.#now()) > cur.stamp);
+    // 履歴にあるのに、いまの版より新しいのは、家族の端末が先に、見えないまとまりの履歴へ戻した版。
+    // まとまりが見える端末が同じ版を送ってきたら、いまの版にする
+    if (waiting && (!visible || !newer)) return 'ok';
 
     const next = {
       group_id: r.group, id: r.id, data, deleted: r.deleted ? 1 : 0, ver: r.ver, stamp: Math.min(r.stamp, this.#now()),
-      device: me.device, person: me.person, fam: g.scope === 'family' || !mine ? 1 : 0, recovered: 1,
+      device: me.screen, person: me.person, fam: g.scope === 'family' || !mine ? 1 : 0, recovered: 1,
+      born: r.rev, said: mine ? r.scope : ('family' as const),
     };
     if (r.deleted) {
       if (!visible || (!cur && !mine)) return 'ok';
       // 家族が知らない件の「消した」は、家族には渡さない
       if (!cur || cur.deleted) next.fam = cur?.fam ?? 0;
-      // 戻したあとに直された件は、消さずに残す
-      if (cur && !cur.deleted && ((cur.rev > r.rev && !cur.recovered) || cur.stamp >= next.stamp)) return 'ok';
+      // 戻したあとに直された件は、消さずに残す（rev は、負けた版が届いただけでも進むので使わない）
+      if (cur && !cur.deleted && ((cur.born > r.rev && !cur.recovered) || !newer)) return 'ok';
       if (cur?.deleted) return 'ok';
+      if (cur) next.stamp = Math.max(next.stamp, cur.stamp + 1);
     } else {
       if (mine && r.scope === 'private' && g.scope === 'family') return 'scope_changed';
       if (cur) {
         // 見えないまとまりには、いまの版を動かさず、持ち主の履歴に入れるだけにする
-        const reviveUnseen = cur.deleted === 1 && !cur.recovered && cur.rev > r.rev;
-        if (!visible || (!reviveUnseen && next.stamp <= cur.stamp)) {
+        const reviveUnseen = cur.deleted === 1 && !cur.recovered && cur.born > r.rev;
+        if (!visible || (!reviveUnseen && !newer)) {
           this.#keepLoser(cur, next);
           return 'ok';
         }
         next.stamp = Math.max(next.stamp, cur.stamp + 1);
       }
     }
+    if (waiting) this.#db.run('DELETE FROM versions WHERE group_id = ? AND id = ? AND ver = ?', r.group, r.id, r.ver);
     if (cur) this.#keep(cur, { trash: r.deleted });
     const n = this.#next();
-    this.#save({ ...next, rev: n, seq: n });
+    this.#save({ ...next, rev: n, seq: n, landed: n });
     return 'ok';
   }
 

@@ -1,6 +1,6 @@
 import { LIMITS, isGroupId, isItemId, isPersonId, type MeResponse, type RecoverRequest, type SyncRequest } from '../shared/protocol.ts';
 import { Accounts, type Caller } from './accounts.ts';
-import { Db } from './db.ts';
+import { Db, type RandomBytes, secureRandom } from './db.ts';
 import { Room } from './room.ts';
 
 export interface Reply {
@@ -31,10 +31,10 @@ export class App {
   readonly accounts: Accounts;
   readonly room: Room;
 
-  constructor(dbPath: string, now: () => number = Date.now) {
+  constructor(dbPath: string, now: () => number = Date.now, random: RandomBytes = secureRandom) {
     this.db = new Db(dbPath);
-    this.accounts = new Accounts(this.db, now);
-    this.room = new Room(this.db, now);
+    this.accounts = new Accounts(this.db, now, random);
+    this.room = new Room(this.db, now, random);
   }
 
   /** Authorization ヘッダーの鍵だけで決める。Tailscale などが付ける名乗りのヘッダーは見ない */
@@ -50,17 +50,21 @@ export class App {
     return r === 'bad_code' ? UNAUTHORIZED : { status: 200, body: r };
   }
 
-  handle(route: string, me: Caller, b: unknown): Reply {
+  handle(route: string, caller: Caller, b: unknown): Reply {
     if (!isObject(b)) return BAD_REQUEST;
+    const tab = b['tab'] ?? null;
+    if (tab !== null && !isItemId(tab)) return BAD_REQUEST;
+    const me = tab === null ? caller : { ...caller, screen: `${caller.device}/${tab}` };
     const ok = (body: unknown): Reply => ({ status: 200, body });
     switch (route) {
       case '/v1/sync': {
         const { token, now, ops } = b;
         if ((token !== null && typeof token !== 'string') || typeof now !== 'number' || !Number.isFinite(now) || !isOpList(ops)) return BAD_REQUEST;
-        return ok(this.room.sync(me, b as unknown as SyncRequest));
+        const r = this.room.sync(me, b as unknown as SyncRequest);
+        return r ? ok(r) : BAD_REQUEST;
       }
       case '/v1/recover': {
-        if (typeof b['token'] !== 'string' || !isObjectList(b['groups']) || !isObjectList(b['items'])) return BAD_REQUEST;
+        if (typeof b['token'] !== 'string' || !isObjectList(b['groups']) || !isObjectList(b['items']) || !isObjectList(b['drop']) || !isCursor(b['list'])) return BAD_REQUEST;
         const r = this.room.recover(me, b as unknown as RecoverRequest);
         return r ? ok(r) : { status: 409, body: { error: 'not_rewound' } };
       }

@@ -15,6 +15,8 @@ export const LIMITS = {
   /** 端末が1回に送る量の目安。bodyBytes より十分小さくする */
   sendBytes: 768 * 1024,
   opsPerRequest: 200,
+  /** 1つの共有の切り替えで取り消せる、前の共有の数 */
+  cancels: 100,
   /** 1回の返事に入れる行数と量の目安（最低1行は入れる） */
   pageRows: 500,
   pageBytes: 1024 * 1024,
@@ -50,15 +52,19 @@ interface OpBase {
   group: string;
   at: number;
 }
+/** まとまりはいつも「自分だけ」で作る。「家族」で作るのは、作ったあとの共有として送る */
 export interface GroupOp extends OpBase {
   kind: 'group';
   service: string;
-  scope: Scope;
 }
 export interface ShareOp extends OpBase {
   kind: 'share';
   scope: Scope;
   base: number;
+  /** 共有を押したとき、画面がどこまで届いていたか（そのときの同期の印）。まだ何も届いていなければ null */
+  seen: string | null;
+  /** 送ったかもしれないが取り消した共有の uid。サーバーは、あとから届いても無視する */
+  cancels: string[];
 }
 export interface PutOp extends OpBase {
   kind: 'put';
@@ -114,9 +120,10 @@ export type Row = GroupRow | GoneRow | ItemRow;
  * not_found    : そのまとまりが見えない（ない場合と区別しない）
  * forbidden    : 共有を切り替えられるのは持ち主だけ
  * scope_changed: 「自分だけ」のつもりで書いたが、いまは「家族」になっている
+ * unseen       : 「家族」にすると、押した人の画面になかった中身まで見えてしまう
  * invalid      : 形や大きさがおかしい
  */
-export type OpStatus = 'ok' | 'not_found' | 'forbidden' | 'scope_changed' | 'invalid';
+export type OpStatus = 'ok' | 'not_found' | 'forbidden' | 'scope_changed' | 'unseen' | 'invalid';
 
 export interface OpResult {
   uid: string;
@@ -125,7 +132,12 @@ export interface OpResult {
   group?: GroupRow;
 }
 
-export interface SyncRequest {
+interface FromTab {
+  /** 端末にデータを残さない動きでは、タブごとに画面の中身が違うので、タブを見分ける。残す動きでは null */
+  tab: string | null;
+}
+
+export interface SyncRequest extends FromTab {
   /** 前回の返事でもらった印。はじめてなら null */
   token: string | null;
   /** 送る瞬間の端末の時計。サーバーの時計とのずれを直すのに使う */
@@ -145,6 +157,8 @@ export interface RecoverGroup {
   scope: Scope;
   stamp: number;
   rev: number;
+  /** 中身を送り終えたので、「家族」にしてよい。これがない「家族」では、まだ見せない */
+  open: boolean;
 }
 export interface RecoverItem {
   group: string;
@@ -157,15 +171,30 @@ export interface RecoverItem {
   /** この端末が知っている共有の状態 */
   scope: Scope;
 }
-export interface RecoverRequest {
+/**
+ * 送り直しの順番：共有の状態（自分だけ）→ 中身 → この端末にない件を消す → 「家族」にする。
+ * 中身より先に「家族」にすると、控えに残っている、共有する前の中身が家族に見えてしまう。
+ */
+export interface RecoverRequest extends FromTab {
   token: string;
   groups: RecoverGroup[];
   items: RecoverItem[];
+  /** 自分のまとまりにある件の ID を尋ねる。前のページの next か、はじめは 0 */
+  list: number | null;
+  /** list で返ってきたが、この端末にはない件。控えのあとに消されたもの */
+  drop: ItemRef[];
+}
+export interface ItemRef {
+  group: string;
+  id: string;
 }
 export interface RecoverResponse {
   /** 送った順の結果 */
   groups: OpStatus[];
   items: OpStatus[];
+  /** list への返事。この端末が受け取っていたはずの件だけが入る */
+  ids: ItemRef[];
+  next: number | null;
   /** 送り終えたら、この印ではじめから受け取り直す */
   token: string;
 }

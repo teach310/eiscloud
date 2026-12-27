@@ -30,9 +30,13 @@ export interface Pending {
   since: number;
 }
 export type HeldReason = Exclude<OpStatus, 'ok'>;
-/** クラウドに入れられず、この端末だけに残っている、自分が書いた分 */
+/**
+ * クラウドに入れられず、この端末だけに残っているもの。
+ * put は自分が書いた分。share は「家族」への切り替えで、id と data は空
+ */
 export interface Held {
   k: string;
+  kind: 'put' | 'share';
   service: string;
   group: string;
   id: string;
@@ -43,7 +47,8 @@ export interface Held {
   wroteAt: number;
 }
 export interface MetaValue {
-  k: 'me' | 'token' | 'n' | 'mark' | 'sweep';
+  /** seen: 画面がどこまで届いているか。受け取り直している間は、前の印のまま */
+  k: 'me' | 'token' | 'seen' | 'n' | 'mark' | 'sweep';
   v: unknown;
 }
 

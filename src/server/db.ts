@@ -7,6 +7,9 @@ const SCHEMA = `
 CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
 INSERT INTO meta VALUES ('seq', 0);
 
+-- 印の署名に使う。控えにも入るので、戻したあとも前の印を確かめられる
+CREATE TABLE secret (value TEXT NOT NULL);
+
 -- 世代。サーバーが起動するたびに1行増える。to_seq は、その世代で配った最後の番号
 CREATE TABLE boots (id TEXT PRIMARY KEY, from_seq INTEGER NOT NULL, to_seq INTEGER) WITHOUT ROWID;
 
@@ -37,6 +40,9 @@ CREATE TABLE items (
   device TEXT NOT NULL, person TEXT NOT NULL,
   fam INTEGER NOT NULL,       -- この版が「家族」だった間に見えていたか
   recovered INTEGER NOT NULL, -- 控えから戻したあと、端末から送り直された版か
+  born INTEGER NOT NULL,      -- いまの中身になったときの rev。送り直された版では、失われる前の番号
+  landed INTEGER NOT NULL,    -- いまの中身が、このサーバーに入ったときの rev
+  said TEXT NOT NULL,         -- 書いた人の画面では、どちらの共有だったか
   UNIQUE (group_id, id)
 );
 CREATE INDEX items_seq ON items(seq);
@@ -63,7 +69,9 @@ CREATE TABLE ops (
 CREATE TABLE seen (device TEXT NOT NULL, group_id TEXT NOT NULL, PRIMARY KEY (device, group_id)) WITHOUT ROWID;
 `;
 
-export const randomId = (bytes = 16): string => randomBytes(bytes).toString('base64url');
+/** 乱数の出どころ。テストで、種から同じ ID と鍵を作るために差し替える。ふだんは必ず node:crypto */
+export type RandomBytes = (size: number) => Buffer;
+export const secureRandom: RandomBytes = (size) => randomBytes(size);
 
 /** node:sqlite の薄い包み。文の使い回しと、入れ子にしないトランザクションだけを足す */
 export class Db {

@@ -1,6 +1,6 @@
-import { createHash, randomBytes, randomInt } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { CodeResponse, DeviceInfo, Person, RegisterResponse } from '../shared/protocol.ts';
-import { type Db, randomId } from './db.ts';
+import { type Db, type RandomBytes, secureRandom } from './db.ts';
 
 export const CODE_TTL_MS = 10 * 60 * 1000;
 /** 登録番号の打ち間違いを、全体でこの回数まで許す（CODE_TTL_MS ごと） */
@@ -10,12 +10,12 @@ export const MAX_BAD_CODES = 20;
 const ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const CODE_LENGTH = 8;
 
-/** 人と端末の ID。コマンドの引数に使うので「-」で始まらない形にする */
-const newId = (): string => randomBytes(12).toString('hex');
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 
 export interface Caller {
   device: string;
+  /** 画面の単位。端末にデータを残さない動きではタブごとに違い、残す動きでは device と同じ */
+  screen: string;
   person: string;
   admin: boolean;
 }
@@ -24,11 +24,18 @@ export interface Caller {
 export class Accounts {
   readonly #db: Db;
   readonly #now: () => number;
+  readonly #random: RandomBytes;
   #bad: number[] = [];
 
-  constructor(db: Db, now: () => number) {
+  constructor(db: Db, now: () => number, random: RandomBytes = secureRandom) {
     this.#db = db;
     this.#now = now;
+    this.#random = random;
+  }
+
+  /** 人と端末の ID。コマンドの引数に使うので「-」で始まらない形にする */
+  #newId(): string {
+    return this.#random(12).toString('hex');
   }
 
   authenticate(key: string): Caller | null {
@@ -37,10 +44,10 @@ export class Accounts {
        WHERE d.key_hash = ?`,
       sha256(key),
     );
-    return row ? { device: row.device, person: row.person, admin: row.admin === 1 } : null;
+    return row ? { device: row.device, screen: row.device, person: row.person, admin: row.admin === 1 } : null;
   }
 
-  addPerson(name: string, admin: boolean, id = newId()): Person {
+  addPerson(name: string, admin: boolean, id = this.#newId()): Person {
     this.#db.run('INSERT INTO people VALUES (?, ?, ?, ?)', id, name, admin ? 1 : 0, this.#now());
     return { id, name };
   }
@@ -52,8 +59,8 @@ export class Accounts {
 
   /** 番号を発行する。同じ人の前の番号は使えなくなる。知らない人なら null */
   issueCode(person: string): CodeResponse | null {
-    let code = '';
-    for (let i = 0; i < CODE_LENGTH; i++) code += ALPHABET[randomInt(ALPHABET.length)];
+    // 文字が 32 種類なので、1バイトの余りを取っても偏らない
+    const code = Array.from(this.#random(CODE_LENGTH), (b) => ALPHABET[b % ALPHABET.length]).join('');
     const expiresAt = this.#now() + CODE_TTL_MS;
     return this.#db.tx(() => {
       if (!this.#db.get('SELECT 1 FROM people WHERE id = ?', person)) return null;
@@ -75,8 +82,8 @@ export class Accounts {
         now,
       );
       if (!hit) return null;
-      const key = randomId(32);
-      const device = newId();
+      const key = this.#random(32).toString('base64url');
+      const device = this.#newId();
       this.#db.run(
         'INSERT INTO devices (id, person, name, key_hash, created_at) VALUES (?, ?, ?, ?, ?)',
         device, hit.person, name, sha256(key), now,
