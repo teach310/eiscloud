@@ -192,7 +192,7 @@ fn encode(data: Option<Raw<'_>>) -> Option<String> {
 /// 文字列でなければ、どの行にも当たらない。SQL に渡せない値は失敗にする
 fn lookup(v: Option<Raw<'_>>, first: bool) -> Result<Option<String>> {
     let v = v.ok_or(Error::Unbindable)?;
-    let nothing = v.is_null() || v.number().is_some() || (first && v.is_empty());
+    let nothing = v.is_null() || v.is_bool() || v.number().is_some() || (first && v.is_empty());
     match v.string() {
         Some(s) => Ok(Some(s.into_owned())),
         None if nothing => Ok(None),
