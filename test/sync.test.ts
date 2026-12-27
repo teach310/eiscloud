@@ -1,0 +1,306 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { DAY, type Device, MIN, World } from './harness.ts';
+import type { CloudError } from '../src/client/index.ts';
+
+async function twoDevices(scope: 'private' | 'family' = 'private') {
+  const w = new World();
+  const p = w.person('one');
+  const a = await w.device(p);
+  const b = await w.device(p);
+  const g = await a.create('notes', scope);
+  await a.put(g, 'x', 'v0');
+  await a.sync();
+  await b.sync();
+  return { w, p, a, b, g };
+}
+const settle = async (...ds: Device[]) => {
+  for (let i = 0; i < 2; i++) for (const d of ds) await d.sync();
+};
+const same = async (want: Record<string, unknown>, ...ds: Device[]) => {
+  for (const d of ds) assert.deepEqual(await d.view(), want);
+};
+const history = async (d: Device, g: string, id: string) => (await d.cloud.history(g, id)).versions;
+
+test('別々の件をオフラインで直すと、両方残る', async () => {
+  const { w, a, b, g } = await twoDevices();
+  await a.put(g, 'y', 'from a');
+  await b.put(g, 'z', 'from b');
+  await settle(a, b);
+  await same({ [`${g}/x`]: 'v0', [`${g}/y`]: 'from a', [`${g}/z`]: 'from b' }, a, b);
+  w.end();
+});
+
+test('同じ件を2台で直すと、あとから書いた方が残り、負けた方は履歴に残る（届いた順には関係ない）', async () => {
+  for (const order of ['ab', 'ba']) {
+    const { w, a, b, g } = await twoDevices();
+    await a.put(g, 'x', 'first');
+    w.now += MIN;
+    await b.put(g, 'x', 'second');
+    await settle(...(order === 'ab' ? [a, b] : [b, a]));
+    await same({ [`${g}/x`]: 'second' }, a, b);
+    const lost = (await history(a, g, 'x')).filter((v) => v.lost);
+    assert.deepEqual(lost.map((v) => v.data), ['first']);
+    w.end();
+  }
+});
+
+test('時計が進んだ端末も、遅れた端末も、ずっと勝ち続けたり負け続けたりしない', async () => {
+  for (const skew of [400 * DAY, -400 * DAY]) {
+    const { w, a, b, g } = await twoDevices();
+    a.skew = skew;
+    for (let i = 0; i < 4; i++) {
+      const [first, second] = i % 2 ? [a, b] : [b, a];
+      await first.put(g, 'x', `early ${i}`);
+      w.now += MIN;
+      await second.put(g, 'x', `late ${i}`);
+      await settle(...(i < 2 ? [a, b] : [b, a]));
+      await same({ [`${g}/x`]: `late ${i}` }, a, b);
+    }
+    w.end();
+  }
+});
+
+test('相手の版を見てから直した方は、時刻に関係なく勝つ', async () => {
+  const { w, a, b, g } = await twoDevices();
+  await a.put(g, 'x', 'a1');
+  await settle(a, b);
+  b.skew = 0;
+  await b.put(g, 'x', 'b1');
+  b.skew = 30 * DAY; // 書いたあとに時計が進み、「30日前に書いた」ことになってしまう
+  await settle(b, a);
+  await same({ [`${g}/x`]: 'b1' }, a, b);
+  w.end();
+});
+
+test('片方が消し、片方が直したら、順番に関係なく残る', async () => {
+  for (const order of ['ab', 'ba']) for (const late of ['delete', 'edit']) {
+    const { w, a, b, g } = await twoDevices();
+    if (late === 'edit') await a.remove(g, 'x');
+    await b.put(g, 'x', 'edited');
+    if (late === 'delete') await a.remove(g, 'x');
+    await settle(...(order === 'ab' ? [a, b] : [b, a]));
+    await same({ [`${g}/x`]: 'edited' }, a, b);
+    w.end();
+  }
+});
+
+test('直してから消した端末と、別に直した端末があっても、別に直した方が残る', async () => {
+  for (const order of ['ab', 'ba']) for (const first of ['a', 'b']) {
+    const { w, a, b, g } = await twoDevices();
+    if (first === 'b') await b.put(g, 'x', 'keep me');
+    await a.put(g, 'x', 'typo');
+    if (first === 'a') await b.put(g, 'x', 'keep me');
+    await a.remove(g, 'x');
+    await settle(...(order === 'ab' ? [a, b] : [b, a]));
+    await same({ [`${g}/x`]: 'keep me' }, a, b);
+    w.end();
+  }
+});
+
+test('送っている最中に書き、まだ画面に出ていない直しが届いてから消しても、その直しは残る', async () => {
+  const { w, a, b, g } = await twoDevices();
+  await b.put(g, 'x', 'unseen by a');
+  await b.sync();
+  a.afterReply = async () => {
+    a.afterReply = null;
+    await a.put(g, 'x', 'typing'); // 画面には、この先もこれが出ている
+  };
+  await a.sync();
+  await a.put(g, 'x', 'typing');
+  a.offline = true;
+  await a.remove(g, 'x');
+  a.offline = false;
+  await settle(a, b);
+  await same({ [`${g}/x`]: 'unseen by a' }, a, b);
+  w.end();
+});
+
+test('消したものはゴミ箱から、前の版は履歴から戻せる。30日を過ぎると中身が消える', async () => {
+  const { w, a, b, g } = await twoDevices();
+  await a.put(g, 'x', 'v1');
+  await a.sync();
+  await a.remove(g, 'x');
+  await settle(a, b);
+  await same({}, a, b);
+
+  w.now += 29 * DAY;
+  w.app.room.sweep();
+  const [trashed] = (await b.cloud.trash()).items;
+  assert.equal(trashed!.data, 'v1');
+  await b.cloud.restore(trashed!, 'private');
+  await settle(b, a);
+  await same({ [`${g}/x`]: 'v1' }, a, b);
+  assert.deepEqual((await b.cloud.trash()).items, []);
+
+  const old = (await history(a, g, 'x')).find((v) => v.data === 'v0')!;
+  await a.cloud.restore(old, 'private');
+  await settle(a, b);
+  await same({ [`${g}/x`]: 'v0' }, a, b);
+
+  await a.remove(g, 'x');
+  await a.sync();
+  w.now += 30 * DAY + MIN;
+  assert.deepEqual((await a.cloud.trash()).items, []);
+  assert.deepEqual(await history(a, g, 'x'), []);
+  w.app.room.sweep();
+  assert.equal(w.app.db.get<{ n: number }>('SELECT count(*) AS n FROM versions')!.n, 0);
+  w.end();
+});
+
+test('長く直していなかった件も、直してから30日は前の版が残る', async () => {
+  const { w, a, g } = await twoDevices();
+  w.now += 300 * DAY;
+  await a.put(g, 'x', 'v1');
+  await a.sync();
+  w.now += 29 * DAY;
+  w.app.room.sweep();
+  assert.deepEqual((await history(a, g, 'x')).map((v) => v.data), ['v0']);
+  w.end();
+});
+
+test('30日より長くオフラインだった端末は、消えたものを生き返らせず、新しく書いたものは失わない', async () => {
+  const { w, a, b, g } = await twoDevices();
+  await a.put(g, 'gone', 'old');
+  await a.put(g, 'edited', 'old');
+  await settle(a, b);
+  await b.put(g, 'edited', 'written while away');
+  await b.put(g, 'new', 'also written while away');
+  await a.remove(g, 'gone');
+  await a.remove(g, 'edited');
+  await a.sync();
+  w.now += 90 * DAY;
+  w.app.room.sweep();
+  await settle(b, a);
+  await same({ [`${g}/edited`]: 'written while away', [`${g}/new`]: 'also written while away', [`${g}/x`]: 'v0' }, a, b);
+  w.end();
+});
+
+test('返事だけが届かず、長くたってから同じ変更を送り直しても、1回分になる', async () => {
+  for (const days of [0, 40, 500]) {
+    const { w, a, b, g } = await twoDevices();
+    a.fault = () => 'drop_reply';
+    await a.put(g, 'y', 'once');
+    await a.put(g, 'y', 'twice');
+    assert.equal(await a.cloud.sync(), 'offline');
+    assert.equal(await a.cloud.pendingCount(), 2);
+    await b.sync();
+    await b.remove(g, 'y');
+    await b.sync();
+    w.now += days * DAY;
+    w.app.room.sweep();
+    a.fault = () => 'none';
+    await a.reopen();
+    await settle(a, b);
+    await same({ [`${g}/x`]: 'v0' }, a, b);
+    assert.equal(await a.cloud.pendingCount(), 0);
+    w.end();
+  }
+});
+
+test('続けて書いた分はまとめて送るが、間にある共有の切り替えは追い越さない', async () => {
+  const w = new World();
+  const me = await w.device(w.person('one'), { mergeMs: MIN });
+  const family = await w.device(w.person('two'));
+  const g = await me.create('notes', 'family');
+  await me.put(g, 'x', 'open');
+  await me.share(g, 'private');
+  await me.put(g, 'x', 'typing');
+  await me.put(g, 'x', 'secret');
+  assert.equal(await me.cloud.pendingCount(), 3);
+  await me.sync();
+  await family.sync();
+  assert.deepEqual(await family.view(), {});
+  assert.deepEqual(await me.view(), { [`${g}/x`]: 'secret' });
+  w.end();
+});
+
+test('大きなデータも、何回かに分けて全部届く。大きすぎる件は、書いた時点で断る', async () => {
+  const { w, a, b, g } = await twoDevices();
+  const big = 'あ'.repeat(80_000);
+  for (let i = 0; i < 20; i++) await a.put(g, `big${i}`, big);
+  await a.cloud.write((x) => { for (let i = 0; i < 1200; i++) x.put(g, `s${i}`, i); });
+  await settle(a, b);
+  assert.equal(Object.keys(await b.view()).length, 1221);
+  await assert.rejects(a.put(g, 'x', 'あ'.repeat(90_000)), (e: CloudError) => e.code === 'too_large');
+  w.end();
+});
+
+test('はじめての端末が何ページも受け取っている途中で消えた件も、残らない', async () => {
+  const { w, p, a, g } = await twoDevices();
+  await a.cloud.write((x) => { for (let i = 0; i < 1200; i++) x.put(g, `s${i}`, i); });
+  await a.sync();
+  const late = await w.device(p);
+  late.afterReply = async () => {
+    late.afterReply = null; // 1ページ目を受け取ったところ
+    await a.remove(g, 's0');
+    await a.sync();
+  };
+  await late.sync();
+  assert.deepEqual(await late.view(), await a.view());
+  w.end();
+});
+
+test('知らないサービスの、好きな形の中身を、クラウドを直さずに預かれる', async () => {
+  const w = new World();
+  const p = w.person('one');
+  const a = await w.device(p);
+  const b = await w.device(p);
+  // メモ：本文が1件、行も1件ずつ。親と並び順は中身で表す
+  const memo = await a.cloud.write((x) => {
+    const g = x.createGroup('notes', 'private');
+    x.put(g, 'memo', { title: '買うもの' });
+    x.put(g, 'l1', { parent: 'memo', order: 'a', text: '牛乳', done: false });
+    x.put(g, 'l2', { parent: 'memo', order: 'b', text: 'たまご', done: true });
+    return g;
+  });
+  // まったく別の形：入れ子の配列、数、null
+  const stars = await b.cloud.write((x) => {
+    const g = x.createGroup('star-map-2', 'family');
+    x.put(g, 'p1', [[1.5, -2], [null, { mag: 0.03 }]]);
+    x.put(g, 'p2', null);
+    return g;
+  });
+  await settle(a, b);
+  for (const d of [a, b]) {
+    assert.equal((await d.cloud.items('notes', memo)).length, 3);
+    const got = await d.view('star-map-2');
+    assert.deepEqual(got, { [`${stars}/p1`]: [[1.5, -2], [null, { mag: 0.03 }]], [`${stars}/p2`]: null });
+  }
+  await a.cloud.write((x) => { x.remove(memo, 'l1'); x.put(stars, 'p2', 7); });
+  await settle(a, b);
+  assert.equal((await b.cloud.items('notes')).length, 2);
+  assert.equal((await b.view('star-map-2'))[`${stars}/p2`], 7);
+  w.end();
+});
+
+test('オンラインだけの動き：書けたら届いている。つながらなければ、書けていないとはっきり返す', async () => {
+  const w = new World();
+  const p = w.person('one');
+  let saved: never | null = null;
+  const keys = { load: () => saved, save: (v: unknown) => void (saved = v as never) };
+  const lan = await w.device(p, { mode: 'online', keys });
+  const phone = await w.device(p);
+  const g = await lan.create('notes', 'private');
+  await lan.put(g, 'x', 'one');
+  await phone.sync();
+  assert.deepEqual(await phone.view(), { [`${g}/x`]: 'one' });
+
+  lan.offline = true;
+  const failed = await lan.put(g, 'x', 'two').then(() => null, (e: unknown) => e as { code: string; maybeSaved: boolean; retry(): Promise<void> });
+  assert.equal(failed!.code, 'offline');
+  assert.deepEqual(await lan.view(), { [`${g}/x`]: 'one' });
+  assert.equal(await lan.cloud.pendingCount(), 0);
+
+  // 返事だけが届かなかったとき：もう一度送っても二重にならない
+  lan.offline = false;
+  lan.fault = () => 'drop_reply';
+  const unsure = await lan.put(g, 'x', 'three').then(() => null, (e: unknown) => e as typeof failed);
+  assert.equal(unsure!.maybeSaved, true);
+  lan.fault = () => 'none';
+  await unsure!.retry();
+  await phone.sync();
+  assert.deepEqual(await phone.view(), { [`${g}/x`]: 'three' });
+  assert.equal((await phone.cloud.history(g, 'x')).versions.length, 1);
+  w.end();
+});
