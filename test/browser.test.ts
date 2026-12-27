@@ -65,7 +65,7 @@ async function site(host: string) {
   });
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   return {
-    db: side(file), newCode: () => cli(file, 'code', person), url: `http://${host}:${(server.address() as AddressInfo).port}/`,
+    db: side(file), newCode: (who = person) => cli(file, 'code', who), addPerson: (name: string) => cli(file, 'person', 'add', name), url: `http://${host}:${(server.address() as AddressInfo).port}/`,
     parts, setCut: (v: boolean) => (cut = v),
     close: async () => {
       server.closeAllConnections();
@@ -218,6 +218,76 @@ test('Chromium：大きなファイルを送る途中で閉じ、開き直すと
     await ctx.close();
     await s.close();
     rmSync(profile, { recursive: true, force: true });
+  }
+});
+
+test('Chromium：「送れなかった分」を入れ直す間に、別のタブの同期と重なっても、ファイルは失われない', { timeout: 120_000 }, async () => {
+  const s = await site('127.0.0.1');
+  const two = s.addPerson('two');
+  const browser = await chromium.launch();
+  try {
+    const [mine, theirs] = [await browser.newContext(), await browser.newContext()];
+    const enter = async (ctx: typeof mine, code?: string): Promise<Page> => {
+      const page = await ctx.newPage();
+      await page.goto(s.url);
+      await ready(page);
+      if (code) await page.evaluate((code) => cloud.register(code, 'browser'), code);
+      return page;
+    };
+    const owner = await enter(mine, s.newCode());
+    const page = await enter(theirs, s.newCode(two));
+    const tab = await enter(theirs);
+    const count = 12;
+    const groups = await owner.evaluate(async (count) => {
+      const groups = await cloud.write((w) => Array.from({ length: count }, () => w.createGroup('notes', 'family')));
+      if ((await cloud.sync()) !== 'ok') throw new Error('sync');
+      return groups;
+    }, count);
+    await page.evaluate(async (groups) => {
+      await cloud.sync();
+      for (const [i, g] of groups.entries()) {
+        const id = await cloud.addFile(g, new Blob([`photo ${i}`]));
+        await cloud.write((w) => w.put(g, 'a', i, [id]));
+      }
+    }, groups);
+    await owner.evaluate(async (groups) => {
+      await cloud.write((w) => groups.forEach((g) => w.share(g, 'private')));
+      if ((await cloud.sync()) !== 'ok') throw new Error('sync');
+    }, groups);
+    await page.evaluate(async () => {
+      for (let i = 0; i < 3; i++) {
+        await cloud.sync();
+        await cloud.sendFiles();
+      }
+    });
+    assert.equal(await page.evaluate(async () => (await cloud.held()).length), count);
+    // 入れ直しと、2つのタブの同期を、いろいろな間隔で重ねる
+    const syncing = tab.evaluate(async () => {
+      for (let i = 0; i < 40; i++) await cloud.sync();
+    });
+    await page.evaluate(async () => {
+      for (const [i, h] of (await cloud.held()).entries()) {
+        const syncs = cloud.sync();
+        await new Promise((done) => setTimeout(done, i * 2));
+        await cloud.saveHeldAsNew(h.k, (_, ids) => [...ids.values()]);
+        await syncs;
+      }
+    });
+    await syncing;
+    const got = await page.evaluate(async () => {
+      while ((await cloud.pendingCount()) > 0) {
+        await cloud.sync();
+        await cloud.sendFiles();
+      }
+      const items = await cloud.items('notes');
+      const texts = await Promise.all(items.map(async (i) => (await cloud.openFile(i.group, i.files![0]!.id)).text()));
+      return { texts: texts.sort(), held: (await cloud.held()).length };
+    });
+    assert.deepEqual(got, { texts: Array.from({ length: count }, (_, i) => `photo ${i}`).sort(), held: 0 });
+    assert.equal(s.db.get<{ n: number }>('SELECT count(*) AS n FROM uses WHERE file IS NOT NULL')!.n, count);
+  } finally {
+    await browser.close();
+    await s.close();
   }
 });
 

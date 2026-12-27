@@ -67,6 +67,8 @@ pub enum Begin {
     Send {
         have: Vec<(i64, i64)>,
     },
+    /// 尋ねられただけで、待っている版がないので、始めない
+    Unwanted,
     NotFound,
     /// 前に始めたときと、大きさや中身が違う
     Differs,
@@ -164,10 +166,11 @@ impl Desk<'_> {
     /// lost は、控えから戻して失われた時点の印を、端末が持っているか。
     /// 持っていれば、見えないまとまりにも送れる。中身を持つのが、もう見えなくなった家族の端末だけかもしれないため。
     /// そのまとまりがあるか、ファイルが要るかは教えず、いつも同じように受け取る
-    pub fn begin(&self, me: &Caller, key: &Key, size: i64, hash: Option<&str>, lost: bool) -> Result<Begin> {
+    pub fn begin(&self, me: &Caller, key: &Key, size: i64, hash: Option<&str>, lost: bool, ask: bool) -> Result<Begin> {
         let owner = owner_of(&key.group);
         let g = group(self.db, &key.group)?.filter(|g| g.visible_to(&me.person));
-        let allowed = owner == me.person || g.is_some() || (lost && self.db.has("SELECT 1 FROM people WHERE id = ?", [owner])?);
+        let known = owner == me.person || g.is_some();
+        let allowed = known || (lost && self.db.has("SELECT 1 FROM people WHERE id = ?", [owner])?);
         if !allowed {
             return Ok(Begin::NotFound);
         }
@@ -194,6 +197,10 @@ impl Desk<'_> {
                 }
             }
             return Ok(Begin::Send { have });
+        }
+        // 見えるまとまりでだけ答える。見えないまとまりでは、要るかどうかを教えず、いつも受け取る
+        if ask && known && !self.visible_missing(me, key)?.is_some_and(|u| u.size == size && Some(u.hash.as_str()) == hash) {
+            return Ok(Begin::Unwanted);
         }
         // 足し算があふれないように、先に1つの大きさを見る
         if size > self.files.limit || self.used()? > self.files.limit - size || !self.fits(size)? {
@@ -358,14 +365,19 @@ impl Desk<'_> {
     /// ディスクにだけ残っていた、その人が送ったファイルを、記録に戻す
     fn adopt(&self, key: &Key, person: &str, size: i64, hash: &str) -> Result<Option<i64>> {
         let name = whole_name(key, person, size, hash);
+        let old: Option<(i64, bool)> =
+            self.db.get("SELECT n, done FROM files WHERE group_id = ? AND id = ? AND person = ?", [&key.group, &key.id, person], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        // 同じ ID で、違う中身をもう預かっている。いま使われているほうを残す
+        if old.is_some_and(|(_, done)| done) {
+            return Ok(None);
+        }
         if self.db.run("DELETE FROM strays WHERE name = ? AND whole = 1 AND size = ? AND due = 0", params![name, size])? == 0 {
             return Ok(None);
         }
         // 途中まで送り直していた分は、もう要らない
-        let old = self.db.get("SELECT n FROM files WHERE group_id = ? AND id = ? AND person = ?", [&key.group, &key.id, person], |r| {
-            r.get::<_, i64>(0)
-        })?;
-        if let Some(old) = old {
+        if let Some((old, _)) = old {
             self.drop_upload(old)?;
         }
         let n = self

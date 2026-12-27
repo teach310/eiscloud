@@ -305,11 +305,12 @@ impl App {
                 Some(token) => Some(token.string()?),
                 None => None,
             };
-            Some((file_key(id(b.get("group"), is_group_id), id(b.get("id"), is_file_id))?, size, hash, lost))
+            let ask = b.get("ask").is_some_and(|v| v.is_bool() && v.truthy());
+            Some((file_key(id(b.get("group"), is_group_id), id(b.get("id"), is_file_id))?, size, hash, lost, ask))
         };
-        let Some((key, size, hash, lost)) = read() else { return Ok(Reply::bad_request()) };
+        let Some((key, size, hash, lost, ask)) = read() else { return Ok(Reply::bad_request()) };
         let lost = lost.map_or(Ok(false), |t| self.room.is_lost(self.file_desk(), me, &t))?;
-        Ok(match self.db.tx(|| self.file_desk().begin(me, &key, size, hash.as_deref(), lost))? {
+        Ok(match self.db.tx(|| self.file_desk().begin(me, &key, size, hash.as_deref(), lost, ask))? {
             Begin::Done => Reply::ok(r#"{"done":true,"have":[]}"#.into()),
             Begin::Send { have } => {
                 let have = join(&have, |(from, to), out| {
@@ -317,6 +318,7 @@ impl App {
                 });
                 Reply::ok(format!(r#"{{"done":false,"have":[{have}]}}"#))
             }
+            Begin::Unwanted => Reply::ok(r#"{"done":false,"have":[],"wanted":false}"#.into()),
             Begin::NotFound => Reply::not_found(),
             Begin::Differs => Reply::differs(),
             Begin::Full => Reply::full(),

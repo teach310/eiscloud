@@ -281,9 +281,13 @@ export interface BeginRequest {
   hash: string | null;
   /** 控えから戻して失われた時点の印。もう見えなくなったまとまりにも、中身を送り直せる */
   lost: string | null;
+  /** サーバーになくても、その人に見える版が中身を待っているときだけ始める。見えないまとまりでは、付けても変わらない */
+  ask?: boolean;
 }
 export interface BeginResponse {
   done: boolean;
+  /** ask を付けたとき、待っている版がないので始めなかった */
+  wanted?: false;
   /** もう届いている部分の番号（はじめ、終わりの次） */
   have: [from: number, to: number][];
 }

@@ -563,6 +563,198 @@ test('共有をやめると、家族の端末からファイルも消える。�
   w.end();
 });
 
+test('足したばかりのファイルは、書く前に共有が切り替わっても、控えから戻しても、端末から消えない', async () => {
+  for (const what of ['入れ直す', '切ったまま', '控えに戻す'] as const) {
+    const { w, phone, other } = await family();
+    const g = await phone.create('things', 'family');
+    await phone.put(g, 'a', 1);
+    await phone.sync();
+    await other.sync();
+    const saved = w.backup();
+    await phone.put(g, 'a', 2);
+    await phone.sync();
+    await other.sync();
+    const id = await other.cloud.addFile(g, blob(TEXT));
+    if (what === '控えに戻す') w.restore(saved);
+    else {
+      await phone.share(g, 'private');
+      await phone.sync();
+      await other.sync();
+      if (what === '入れ直す') await phone.share(g, 'family');
+    }
+    for (let i = 0; i < 2; i++) for (const d of [phone, other]) await send(d);
+    assert.equal(await open(other, g, id), TEXT, what);
+    const put = (group: string, file: string) => other.cloud.write((x) => x.put(group, 'b', 'with photo', [file]));
+    let [group, file] = [g, id];
+    if (what === '切ったまま') {
+      // 書けないので、開いて、別のまとまりに足し直せる
+      await assert.rejects(put(g, id), code('not_found'));
+      group = await other.create('things', 'private');
+      file = await other.cloud.addFile(group, await other.cloud.openFile(g, id));
+    }
+    await put(group, file);
+    await send(other);
+    assert.deepEqual([await other.cloud.held(), await other.cloud.pendingCount()], [[], 0]);
+    assert.equal(w.getFile(other.key, { group, id: file, hash: hashOf(TEXT) }).status, 200);
+    // 使わないまま7日たてば、開いたときに片づける
+    w.now += 8 * DAY;
+    await other.reopen();
+    if (what === '切ったまま') await assert.rejects(open(other, g, id), code('no_file'));
+    assert.equal(await open(other, group, file), TEXT);
+    w.end();
+  }
+});
+
+test('見えなくなったまとまりに送れなかったファイルを、預けたことにしない。また見えたら、そのまま送れる', async () => {
+  const { w, phone, other } = await family();
+  const g = await phone.create('things', 'family');
+  await phone.sync();
+  await other.sync();
+  other.offline = true;
+  const id = await attach(other, g, 'a', TEXT);
+  await phone.share(g, 'private');
+  await phone.sync();
+  other.offline = false;
+  // まとまりが見えないと知る前に、ファイルから送る
+  assert.equal(await other.cloud.sendFiles(), 'ok');
+  await send(other);
+  const [h] = await other.cloud.held();
+  assert.equal(h!.reason, 'not_found');
+  const [f] = await other.store.tx('readonly', (tx) => tx.all('files'));
+  assert.deepEqual([f!.state, f!.denied], ['unsent', true]);
+  await phone.share(g, 'family');
+  await phone.sync();
+  await other.sync();
+  await other.cloud.write((x) => x.put(g, 'b', 'again', [id]));
+  await send(other);
+  await phone.sync();
+  assert.equal(await open(phone, g, id), TEXT);
+  w.end();
+});
+
+test('「送れなかった分」を新しいまとまりに入れ直す間に、同期の返事が届いても、ファイルは失われない', async () => {
+  for (let delay = 0; delay < 40; delay++) {
+    const { w, phone, other } = await family();
+    const g = await phone.create('things', 'family');
+    await phone.sync();
+    await other.sync();
+    other.offline = true;
+    await attach(other, g, 'b', TEXT);
+    await phone.share(g, 'private');
+    await phone.sync();
+    other.offline = false;
+    await send(other);
+    const [h] = await other.cloud.held();
+    const syncing = other.cloud.sync();
+    for (let i = 0; i < delay; i++) await null;
+    const fresh = await other.cloud.saveHeldAsNew(h!.k, (_, ids) => [...ids.values()]);
+    await syncing;
+    await send(other);
+    const [item] = await other.cloud.items('things', fresh);
+    assert.equal(await open(other, fresh, item!.files![0]!.id), TEXT, `${delay}`);
+    assert.deepEqual([await other.cloud.held(), (await other.cloud.files()).length], [[], 1]);
+    w.end();
+  }
+});
+
+test('まとめて送る前に、ファイルを外して付け直しても、別の件に移しても、一緒のファイルを取りやめても、消えない', async () => {
+  const w = new World();
+  const phone = await w.device(w.person('one'), { mergeMs: 60_000 });
+  const g = await phone.create('things', 'private');
+  await phone.sync();
+  phone.offline = true;
+  const [first, second] = [await phone.cloud.addFile(g, blob(TEXT)), await phone.cloud.addFile(g, blob('second'))];
+  const put = async (item: string, files: string[]) => {
+    w.now += 2000;
+    await phone.cloud.write((x) => x.put(g, item, files.length, files));
+  };
+  await put('a', [first]);
+  await put('a', []);
+  await put('b', [first]);
+  await put('b', []);
+  await put('a', [first, second]);
+  assert.equal(await phone.cloud.stopFile(g, second), true);
+  await put('a', [first]);
+  phone.offline = false;
+  await send(phone);
+  await phone.sync();
+  assert.deepEqual([await phone.cloud.held(), await phone.cloud.pendingCount()], [[], 0]);
+  assert.equal(w.getFile(phone.key, { group: g, id: first, hash: hashOf(TEXT) }).status, 200);
+  await assert.rejects(open(phone, g, second), code('no_file'));
+  w.end();
+});
+
+test('控えから戻したあと、手元の中身が残っているかを全部尋ねる。履歴だけが使うものも送り直し、どの版も使わないものは送らない', async () => {
+  const { w, phone, mac, other } = await family();
+  const g = await phone.create('things', 'family');
+  const past = await attach(phone, g, 'a', 'in history');
+  await send(phone);
+  const now = await attach(phone, g, 'a', 'current');
+  const gone = await attach(phone, g, 'c', 'not used');
+  await send(phone);
+  await phone.sync();
+  await other.sync();
+  for (const id of [now, gone]) await open(other, g, id);
+  await phone.put(g, 'c', 'no file');
+  await phone.sync();
+  await other.sync();
+  w.now += 31 * DAY;
+  // 履歴に残る版だけが使っている
+  await phone.put(g, 'a', 'newer');
+  await phone.sync();
+  w.app.room.sweep();
+  const saved = w.backup();
+  await phone.put(g, 'later', 1);
+  await phone.sync();
+  w.filesDir = `${w.dir}/empty`;
+  w.restore(saved);
+  await phone.sync();
+  // 残りを尋ねている間に取りやめようとしても、最後の1つかもしれないので消さない
+  assert.equal(await phone.cloud.stopFile(g, now), false);
+  await send(phone);
+  await phone.sync();
+  await send(other);
+  await mac.sync();
+  const whole = readdirSync(join(w.dir, 'empty/whole')).length;
+  assert.equal(whole, 1);
+  assert.equal(await open(mac, g, now, (await mac.cloud.history(g, 'a')).versions[0]!.files![0]), 'current');
+  assert.equal(await open(phone, g, past), 'in history'); // 送らなくても、端末からは消さない
+  // 送らなかったものも、また使えば送る
+  await phone.cloud.write((x) => x.put(g, 'c', 'again', [gone]));
+  await send(phone);
+  await mac.sync();
+  assert.equal(await open(mac, g, gone), 'not used');
+  w.end();
+});
+
+test('控えの前後で、同じ ID に違う中身を送っても、いま使っているほうの記録は消えない', async () => {
+  const { w, phone, other } = await family();
+  const g = await phone.create('things', 'family');
+  await phone.sync();
+  await other.sync();
+  const at = { group: g, id: 'f'.repeat(32) };
+  const up = (text: string) => {
+    ask(w, other, 'begin', { ...at, size: text.length, hash: null, lost: null });
+    pieces(text).forEach((p, n) => w.part(other.key, { ...at, n, hash: sha(p) }, p));
+    return ask(w, other, 'finish', { ...at, hash: hashOf(text) }).status;
+  };
+  const saved = w.backup();
+  assert.equal(up('AAAA'), 200);
+  await phone.put(g, 'z', 1);
+  await phone.sync();
+  await other.sync();
+  const token = (await other.store.tx('readonly', (t) => t.get('meta', 'token')))!.v;
+  w.restore(saved);
+  assert.equal(up('BBBB'), 200);
+  const put = { kind: 'put', uid: 'u1', group: g, id: 'x', at: w.now, base: 0, baseVer: null, scope: 'family', data: 1, files: [at.id] };
+  w.call('/v1/sync', other.key, { token: null, tab: null, now: w.now, ops: [put] });
+  const old = { group: g, id: 'y', deleted: false, data: 1, ver: 'v1', was: null, stamp: w.now, rev: 9999, scope: 'family', files: [{ id: at.id, size: 4, hash: hashOf('AAAA') }] };
+  assert.equal(w.call('/v1/recover', other.key, { token, tab: null, groups: [], items: [old] }).status, 200);
+  assert.equal(w.getFile(phone.key, { ...at, hash: hashOf('BBBB') }).status, 200);
+  assert.deepEqual(w.app.db.all('SELECT item, file IS NULL AS missing FROM uses ORDER BY item'), [{ item: 'x', missing: 0 }, { item: 'y', missing: 1 }]);
+  w.end();
+});
+
 test('送っているファイルを取りやめると、それを使う書き込みも取り消され、場所も空く', async () => {
   const { w, phone, mac } = await family();
   const g = await phone.create('things', 'private');
@@ -702,5 +894,53 @@ test('置き場所に知らないファイルがあっても触らない。置�
   w.app.room.sweep();
   assert.equal(readFileSync(join(right, 'files/whole/README.txt'), 'utf8'), 'x');
   assert.equal(await open(phone, g, id), TEXT);
+  w.end();
+});
+
+test('足してから長くたって書いたファイルを、すぐ外しても、外した時から7日は残る', async () => {
+  const w = new World();
+  const phone = await w.device(w.person('one'), { mergeMs: 60_000 });
+  const g = await phone.create('things', 'private');
+  await phone.sync();
+  phone.offline = true;
+  const id = await phone.cloud.addFile(g, blob(TEXT));
+  w.now += 8 * DAY;
+  await phone.cloud.write((x) => x.put(g, 'a', 'with photo', [id]));
+  w.now += 2000;
+  await phone.put(g, 'a', 'no file');
+  await phone.reopen();
+  assert.equal(await open(phone, g, id), TEXT);
+  w.now += 8 * DAY;
+  await phone.reopen();
+  await assert.rejects(open(phone, g, id), code('no_file'));
+  w.end();
+});
+
+test('控えから戻したあと、どの版も使っていないと言われても、自分が足したファイルは捨てない。家族の端末は、送ってから消す', async () => {
+  const { w, phone, mac, other } = await family();
+  const g = await phone.create('things', 'family');
+  const id = await attach(phone, g, 'a', TEXT);
+  await send(phone);
+  for (const d of [mac, other]) {
+    await d.sync();
+    await open(d, g, id);
+  }
+  await phone.put(g, 'a', 'no file');
+  for (const d of [phone, mac, other]) await d.sync();
+  w.now += 31 * DAY;
+  w.app.room.sweep();
+  const saved = w.backup();
+  await phone.put(g, 'later', 1);
+  for (const d of [phone, mac, other]) await d.sync();
+  w.filesDir = `${w.dir}/empty`;
+  w.restore(saved);
+  const state = async (d: Device) => (await d.store.tx('readonly', (tx) => tx.all('files'))).map((f) => f.state);
+  const whole = () => readdirSync(join(w.dir, 'empty/whole')).length;
+  for (const d of [phone, mac]) await send(d);
+  assert.deepEqual([await state(phone), await state(mac), whole()], [['unsent'], ['here'], 0]);
+  assert.equal(await open(phone, g, id), TEXT);
+  // もう使っていないものを、家族の端末には残さない。まだ誰かが要るかもしれないので、先に預ける
+  await send(other);
+  assert.deepEqual([await state(other), whole()], [[], 1]);
   w.end();
 });

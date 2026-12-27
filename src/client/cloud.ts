@@ -5,7 +5,7 @@ import {
   type TrashResponse, type UsageResponse, type VersionRow, byteLength, encodeData, isFileId, isGroupId, isItemId, isScope, isService, ownerOf,
 } from '../shared/protocol.ts';
 import { CloudError, type CloudErrorCode, NotSavedError } from './errors.ts';
-import { FileRoom, type FileView, type OpenOptions, dropUnused, filesInUse } from './files.ts';
+import { FileRoom, type FileView, type OpenOptions, filesInUse, onlyHere, unlinked } from './files.ts';
 import { IdbStore } from './idb.ts';
 import {
   type Held, type MetaValue, MemoryStore, type Pending, type Store, type StoredFile, type StoredGroup, type StoredItem,
@@ -110,7 +110,7 @@ const outcomeOf = (e: unknown): SyncOutcome =>
  * 同じ件の変更の順番は変えない。「家族にする」は、そのまとまりの変更が全部出てから送る
  */
 async function sendable(tx: Tx, outbox: Pending[]): Promise<Pending[]> {
-  const unsent = new Set((await tx.all('files')).filter((f) => f.state === 'unsent' || f.state === 'adding').map((f) => f.k));
+  const unsent = new Set((await tx.all('files')).filter((f) => (f.state === 'unsent' && !f.denied) || f.state === 'adding').map((f) => f.k));
   if (unsent.size === 0) return outbox;
   const waiting = new Set<string>();
   return outbox.filter(({ op }) => {
@@ -358,15 +358,15 @@ export class Cloud {
       remove: (group, id) => void changes.push({ kind: 'delete', group, id }),
       share: (group, scope) => void changes.push({ kind: 'share', group, scope }),
     });
-    await this.#commit(me, changes);
+    await this.#commit(me, async () => changes);
     return out;
   }
 
   /**
-   * check は書く直前に、同じトランザクションで呼ぶ。used は、この書き込みで用が済む「送れなかった分」のキー。
+   * make は、書くものを、書くのと同じトランザクションの中で作る。used は、この書き込みで用が済む「送れなかった分」のキー。
    * online の動きでは、サーバーが受け取ってから消す。先に消すと、失敗したときに中身がなくなる
    */
-  async #commit(me: Me, changes: Change[], check?: (tx: Tx) => Promise<void>, used?: string): Promise<void> {
+  async #commit(me: Me, make: (tx: Tx) => Promise<Change[]>, used?: string): Promise<void> {
     if (this.#online) {
       const first = await this.#store.tx('readonly', (tx) => meta<string | null>(tx, 'token', null));
       if (first === null) this.#assertSynced(await this.sync());
@@ -375,7 +375,7 @@ export class Cloud {
       // 同じ人が別のタブで登録し直しただけなら、続けて書ける
       const now = await this.#registered(tx);
       if (now?.person !== me.person) throw new CloudError('unregistered');
-      await check?.(tx);
+      const changes = await make(tx);
       const old = used === undefined ? undefined : await tx.get('held', used);
       const added = await this.#enqueue(tx, changes);
       if (old && !this.#online) {
@@ -518,7 +518,7 @@ export class Cloud {
       moveToEnd(p);
     }
     tx.put('meta', { k: 'n', v: n });
-    for (const { op } of replaced) if (op.kind === 'put' && (await dropUnused(tx, op.group, op.files))) this.#dropped = true;
+    for (const { op } of replaced) if (op.kind === 'put') await unlinked(tx, op.group, op.files, at);
     return [...added];
   }
 
@@ -604,56 +604,50 @@ export class Cloud {
   async saveHeldAsNew(key: string, fix?: (data: unknown, ids: ReadonlyMap<string, string | null>) => unknown): Promise<string> {
     const me = this.#me;
     if (!me) throw new CloudError('unregistered');
-    const h = await this.#getHeld(key);
-    if (h.files && !fix) throw new CloudError('invalid');
     const group = `${me.person}.${this.#newId()}`;
-    const ids = new Map<string, string | null>();
-    await this.#writeAs(me, async (tx) => {
+    // ファイルの記録と件を1つのトランザクションで書く。間に同期の返事が入ると、まだどこにもないまとまりのものに見える
+    const make = async (tx: Tx): Promise<Change[]> => {
+      const h = await tx.get('held', key);
+      if (!h) throw new CloudError('not_found');
+      if (h.files && !fix) throw new CloudError('invalid');
+      const ids = new Map<string, string | null>();
       for (const id of h.files ?? []) {
         const f = await tx.get('files', fileKey(h.group, id));
-        const usable = f?.state === 'here' || f?.state === 'unsent';
-        ids.set(id, usable ? this.#newId() : null);
-        if (!usable) continue;
-        const fresh = ids.get(id)!;
+        const fresh = f?.state === 'here' || f?.state === 'unsent' ? this.#newId() : null;
+        ids.set(id, fresh);
+        if (!f || fresh === null) continue;
         tx.put('files', {
           ...f, k: fileKey(group, fresh), group, id: fresh, state: 'unsent', added: true, at: this.#now(), sent: 0,
-          resend: false, lost: null, gone: false, check: false, error: null,
+          resend: false, ask: false, denied: false, lost: null, gone: false, check: false, error: null,
         });
       }
-    });
-    const data = fix ? fix(h.data, ids) : h.data;
-    const files = [...ids.values()].filter((id) => id !== null);
-    await this.#commit(
-      me,
-      [
-        { kind: 'group', group, service: h.service },
-        { kind: 'put', group, id: h.id, data, files },
-      ],
-      undefined,
-      key,
-    );
-    await this.#cleanUp();
+      const data = fix ? fix(h.data, ids) : h.data;
+      const files = [...ids.values()].filter((id) => id !== null);
+      return [{ kind: 'group', group, service: h.service }, { kind: 'put', group, id: h.id, data, files }];
+    };
+    await this.#commit(me, make, key);
     return group;
   }
   async discardHeld(key: string): Promise<void> {
     await this.#store.tx('readwrite', async (tx) => {
       const h = await tx.get('held', key);
       tx.del('held', key);
-      if (h) await this.#release(tx, h);
+      if (h) await this.#release(tx, h, true);
     });
     await this.#cleanUp();
     this.#emit();
   }
-  /** 用が済んだ「送れなかった分」だけが使っていたファイルを、端末から消す */
-  async #release(tx: Tx, h: Held): Promise<void> {
-    if (await dropUnused(tx, h.group, h.files)) this.#dropped = true;
-    if (!h.files || (await tx.get('groups', h.group))) return;
-    // まとまりはもう見えないので、送り終えていた分も残さない
+  /** 「送れなかった分」の用が済んだ。まとまりがもう見えないか、本人が捨てたのなら、それだけが使っていたファイルも消す */
+  async #release(tx: Tx, h: Held, discarded = false): Promise<void> {
+    if (!h.files) return;
+    const visible = (await tx.get('groups', h.group)) !== undefined;
     const { all } = await filesInUse(tx);
     for (const id of h.files) {
       const f = await tx.get('files', fileKey(h.group, id));
-      if (f && !f.gone && !all.has(f.k)) this.#dropFile(tx, f);
+      if (!f || f.gone || all.has(f.k)) continue;
+      if (!visible || (discarded && f.state === 'unsent' && !f.resend)) this.#dropFile(tx, f);
     }
+    if (!discarded) await unlinked(tx, h.group, h.files, this.#now());
   }
   async #getHeld(key: string): Promise<Held> {
     const h = await this.#store.tx('readonly', (tx) => tx.get('held', key));
@@ -662,10 +656,11 @@ export class Cloud {
   }
   async #commitAs(group: string, id: string, data: unknown, scope: Scope, files?: readonly string[], used?: string): Promise<void> {
     if (!this.#me) throw new CloudError('unregistered');
-    await this.#commit(this.#me, [{ kind: 'put', group, id, data, approved: scope, ...(files && { files }) }], async (tx) => {
+    await this.#commit(this.#me, async (tx) => {
       const g = (await this.#view(tx)).get(group);
       if (!g) throw new CloudError('not_found');
       if (g.scope !== scope) throw new CloudError('scope');
+      return [{ kind: 'put', group, id, data, approved: scope, ...(files && { files }) }];
     }, used);
   }
 
@@ -699,8 +694,9 @@ export class Cloud {
     const me = this.#me;
     if (!me) throw new CloudError('unregistered');
     const ref = await this.#store.tx('readonly', async (tx): Promise<FileRef | undefined> => {
-      if (!(await this.#view(tx)).has(group)) return undefined;
       const f = await tx.get('files', fileKey(group, id));
+      // まだ送っていない自分のものは、まとまりが見えなくなっても開ける。別のまとまりに足し直せるように
+      if (!(await this.#view(tx)).has(group) && !(f?.state === 'unsent' && onlyHere(f))) return undefined;
       if (f && !f.gone && (f.state === 'here' || f.state === 'unsent')) return { id, size: f.size, hash: f.hash ?? '', missing: false };
       return o.ref ?? (await tx.itemsOf(group)).flatMap((i) => i.files ?? []).find((r) => r.id === id);
     });
@@ -714,14 +710,15 @@ export class Cloud {
   }
   /**
    * まだ送り終えていないファイルを取りやめる。そのファイルを使う、まだ送っていない書き込みも取り消し、件は前の版に戻る。
-   * もう預かられていれば、何もせずに false
+   * もう預かられていれば、何もせずに false。サーバーから失われた中身を送り直しているときも、最後の1つかもしれないので止めない
    */
   async stopFile(group: string, id: string): Promise<boolean> {
     const me = this.#me;
     if (!me) throw new CloudError('unregistered');
     const k = fileKey(group, id);
     const stopped = await this.#writeAs(me, async (tx) => {
-      if ((await tx.get('files', k))?.state !== 'unsent') return false;
+      const f = await tx.get('files', k);
+      if (f?.state !== 'unsent' || f.resend) return false;
       const outbox = await tx.all('outbox');
       const withdrawn = new Set<string>();
       for (const { k: n, op } of outbox) {
@@ -729,7 +726,7 @@ export class Cloud {
         tx.del('outbox', n);
         withdrawn.add(op.uid);
         this.#stopped.add(op.uid);
-        await dropUnused(tx, group, op.files.filter((f) => f !== id));
+        await unlinked(tx, group, op.files.filter((f) => f !== id), this.#now());
       }
       // 取り消した版は、「家族にする」に付けた、押した画面の版からも抜く
       for (const p of outbox) if (p.shown && p.op.group === group) tx.put('outbox', { ...p, shown: p.shown.filter(([, ver]) => !withdrawn.has(ver)) });
@@ -940,8 +937,6 @@ export class Cloud {
     if (sweep) {
       for (const i of await tx.all('items')) if (i.mark !== mark) tx.del('items', i.k);
       tx.put('meta', { k: 'sweep', v: false });
-      // まだ見えるまとまりなら、サーバーに中身がないものは、件の missing で分かる
-      for (const f of await tx.all('files')) if (f.lost !== null && !f.gone) tx.put('files', { ...f, lost: null });
     }
     return true;
   }
@@ -951,14 +946,15 @@ export class Cloud {
     const files = (await tx.all('files')).filter((f) => !f.gone);
     if (files.length === 0) return;
     const { all } = await filesInUse(tx);
-    const groups = new Set((await tx.all('groups')).map((g) => g.k));
+    const visible = new Set((await tx.all('groups')).map((g) => g.k));
+    const groups = new Set(visible);
     // オフラインで作ったまとまりは、送り終えるまで groups にない
     for (const { op } of await tx.all('outbox')) groups.add(op.group);
     for (const f of files) {
       let keep = groups.has(f.group);
       if (keep && f.check) keep = (await tx.itemsOf(f.group)).some((i) => i.files?.some((r) => r.id === f.id && r.hash === f.hash));
-      if (!keep && !(f.added && all.has(f.k))) this.#dropFile(tx, f);
-      else if (f.check) tx.put('files', { ...f, check: false });
+      if (!keep && !onlyHere(f) && !(f.added && all.has(f.k))) this.#dropFile(tx, f);
+      else if (f.check || (f.denied && visible.has(f.group))) tx.put('files', { ...f, check: false, denied: f.denied && !visible.has(f.group) });
     }
   }
   /** ファイルがサーバーにないと断られた。端末に中身があれば、もう一度送ってから書く。なければ false */
@@ -967,7 +963,7 @@ export class Cloud {
     let found = false;
     for (const id of op.files ?? []) {
       const f = await tx.get('files', fileKey(op.group, id));
-      if (f?.state === 'here') tx.put('files', { ...f, state: 'unsent' });
+      if (f?.state === 'here' || f?.denied) tx.put('files', { ...f, state: 'unsent', denied: false, resend: f.resend || f.state === 'here' });
       if (f?.state === 'here' || f?.state === 'unsent') found = true;
     }
     if (found) tx.put('outbox', { ...p, misses: (p.misses ?? 0) + 1 });
@@ -1005,7 +1001,7 @@ export class Cloud {
     // 巻き戻りで、サーバーから中身が失われていた。この端末にあれば送り直す
     for (const ref of row.files ?? []) {
       const f = ref.missing ? await tx.get('files', fileKey(row.group, ref.id)) : undefined;
-      if (f?.state === 'here' && f.hash === ref.hash) tx.put('files', { ...f, state: 'unsent', resend: true });
+      if ((f?.state === 'here' || f?.state === 'unsent') && f.hash === ref.hash) tx.put('files', { ...f, state: 'unsent', resend: true, denied: false });
     }
   }
   /** again: 見えなくなったのではなく、受け取り直すだけ。ファイルは、受け取り終えてから、まだ使われているかを見る */
@@ -1017,7 +1013,7 @@ export class Cloud {
       if (f.group !== group || f.gone) continue;
       if (again) tx.put('files', { ...f, check: true });
       // まだ送っていない、自分が足したものだけは残す
-      else if (!(f.added && all.has(f.k))) this.#dropFile(tx, f);
+      else if (!onlyHere(f) && !(f.added && all.has(f.k))) this.#dropFile(tx, f);
     }
   }
 
@@ -1088,7 +1084,9 @@ export class Cloud {
         // 失われた時点の印を付けて、サーバーに断ってもらう。seen は受け取りの途中だと古く、失われていないことがある
         tx.put('meta', { k: 'seen', v: from });
         for (const f of await tx.all('files')) {
-          if (f.state === 'here' && !f.gone && ownerOf(f.group) !== me.person) tx.put('files', { ...f, lost: from });
+          // 預けたはずの中身も、失われたかもしれない。残っているかを、1つずつ尋ねる
+          if (f.gone || (f.state !== 'here' && !f.resend)) continue;
+          tx.put('files', { ...f, state: 'unsent', resend: true, ask: f.ask || !f.resend, denied: false, lost: ownerOf(f.group) === me.person ? null : from });
         }
         for (const p of await tx.all('outbox')) if (p.op.kind === 'share') tx.put('outbox', { ...p, op: { ...p.op, seen: from } });
       }

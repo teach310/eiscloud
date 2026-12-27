@@ -60,21 +60,17 @@ export async function filesInUse(tx: Tx): Promise<{ outbox: Set<string>; all: Se
   for (const h of await tx.all('held')) for (const id of h.files ?? []) all.add(fileKey(h.group, id));
   return { outbox, all };
 }
-/** もう何も使っていない、まだ送っていないファイルを、端末から消す。消したら true */
-export async function dropUnused(tx: Tx, group: string, ids: readonly string[] = []): Promise<boolean> {
-  if (ids.length === 0) return false;
-  let dropped = false;
-  const { all } = await filesInUse(tx);
-  for (const id of ids) {
-    const k = fileKey(group, id);
-    const f = await tx.get('files', k);
-    if (f && f.state === 'unsent' && !f.resend && !all.has(k)) {
-      tx.del('files', k);
-      dropped = true;
-    }
+/** 使う変更がなくなった、まだ送っていないファイル。すぐには消さず、ここから数えて 7 日残す。付け直すことがあるため */
+export async function unlinked(tx: Tx, group: string, ids: readonly string[] | undefined, now: number): Promise<void> {
+  for (const id of ids ?? []) {
+    const f = await tx.get('files', fileKey(group, id));
+    if (f?.state === 'unsent') tx.put('files', { ...f, at: now });
   }
-  return dropped;
 }
+/** 自分が足して、サーバーに預けたと分かっていないもの。中身はこの端末にしかないので、まとまりが見えなくなっても残す */
+export const onlyHere = (f: StoredFile): boolean => f.added && (f.state === 'adding' || (f.state === 'unsent' && !f.resend));
+/** 送っている間に、巻き戻りに気づいた。前のサーバーの返事かもしれないので、使わずに、もう一度尋ねる */
+const changed = (now: StoredFile, sent: StoredFile): boolean => now.resend !== sent.resend || now.lost !== sent.lost;
 
 export class FileRoom {
   readonly #host: Host;
@@ -98,7 +94,7 @@ export class FileRoom {
     const k = fileKey(group, id);
     const row: StoredFile = {
       k, group, id, size: blob.size, hash: null, state: 'adding', body: newId(), added: true, at: now(), sent: 0,
-      resend: false, lost: null, gone: false, check: false, error: null,
+      resend: false, ask: false, denied: false, lost: null, gone: false, check: false, error: null,
     };
     await this.#host.writeAs(key, async (tx) => tx.put('files', row));
     try {
@@ -217,9 +213,10 @@ export class FileRoom {
   #lease(key: string, failed: Set<string>): Promise<StoredFile | undefined> {
     return this.#host.writeAs(key, async (tx) => {
       const { outbox } = await filesInUse(tx);
-      const next = (await tx.all('files')).find((f) => f.state === 'unsent' && !failed.has(f.k) && (f.resend || outbox.has(f.k)));
-      if (next && !(await this.#hold(tx))) return undefined;
-      return next;
+      const next = (await tx.all('files')).find((f) => f.state === 'unsent' && !f.denied && !failed.has(f.k) && (f.resend || outbox.has(f.k)));
+      if (!next || !(await this.#hold(tx))) return undefined;
+      // 見えなくなったものは、もう捨てるだけなので、要るかを尋ねない。要る件を、ほかの端末がまだ送り直していないだけかもしれない
+      return { ...next, ask: next.ask && !next.gone && !outbox.has(next.k) };
     });
   }
   async #hold(tx: Tx): Promise<boolean> {
@@ -273,8 +270,8 @@ export class FileRoom {
       for (let tries = 0; tries < RETRIES; tries++) {
         await goOn();
         const known = f.hash ?? (hashes.length === count && !hashes.includes(undefined as never) ? await root() : null);
-        const begun = await call('/v1/files/begin', { ...at, size: f.size, hash: known, lost: f.lost }, key);
-        if (begun.status === 404) return void (await this.#sent(key, f, known)); // まとまりが見えない。使う変更も断られ、本人に伝わる
+        const begun = await call('/v1/files/begin', { ...at, size: f.size, hash: known, lost: f.lost, ask: f.ask }, key);
+        if (begun.status === 404) return void (await this.#refused(key, f));
         if (begun.status === 422) {
           // 前に送りかけたものと、中身が違う。はじめから送り直す
           hashes = [];
@@ -282,7 +279,8 @@ export class FileRoom {
           continue;
         }
         if (begun.status !== 200) throw statusError(begun.status);
-        const { done, have } = begun.body as BeginResponse;
+        const { done, have, wanted } = begun.body as BeginResponse;
+        if (wanted === false) return void (await this.#unwanted(key, f));
         if (done) return void (await this.#sent(key, f, known));
         const there = new Set(have.flatMap(([from, to]) => Array.from({ length: to - from }, (_, i) => from + i)));
         let again = false;
@@ -339,16 +337,38 @@ export class FileRoom {
   async #sent(key: string, f: StoredFile, hash: string | null): Promise<void> {
     const gone = await this.#host.writeAs(key, async (tx) => {
       const now = await tx.get('files', f.k);
-      if (!now) return false;
+      if (!now || changed(now, f)) return false;
       const { all } = await filesInUse(tx);
       if (now.gone && !all.has(now.k)) {
         tx.del('files', now.k);
         return true;
       }
-      tx.put('files', { ...now, state: 'here', hash: hash ?? now.hash, sent: now.size, resend: false, lost: null, error: null });
+      tx.put('files', { ...now, state: 'here', hash: hash ?? now.hash, sent: now.size, resend: false, ask: false, denied: false, lost: null, error: null });
       return false;
     });
     if (gone) await this.collect();
+  }
+
+  /** まとまりが見えない。使う変更を先に送ると断られて、本人に伝わる。中身は、預けていないので残す */
+  async #refused(key: string, f: StoredFile): Promise<void> {
+    await this.#host.writeAs(key, async (tx) => {
+      const now = await tx.get('files', f.k);
+      if (!now || changed(now, f)) return;
+      if (now.gone) tx.del('files', f.k);
+      else tx.put('files', { ...now, denied: true, sent: 0 });
+    });
+    await this.collect();
+  }
+  /**
+   * サーバーになく、使う版もない。自分が足したものは、書く前のことがあるので、まだ送っていないものとして 7 日残す。
+   * 受け取ったものは、ただの控えなので、置き場が足りなければ捨ててよい
+   */
+  async #unwanted(key: string, f: StoredFile): Promise<void> {
+    await this.#host.writeAs(key, async (tx) => {
+      const now = await tx.get('files', f.k);
+      if (!now || changed(now, f) || now.gone) return;
+      tx.put('files', { ...now, state: f.added ? 'unsent' : 'here', resend: false, ask: false, lost: null, sent: 0, at: this.#host.now() });
+    });
   }
 
   /** いまこのタブが送っているなら、止める。サーバーの分は、止まってから消す */
@@ -401,7 +421,7 @@ export class FileRoom {
     const body = `${k}/${ref.hash}`;
     const row: StoredFile = {
       k, group, id: ref.id, size: ref.size, hash: ref.hash, state: 'getting', body, added: false, at: now(), sent: ref.size,
-      resend: false, lost: null, gone: false, check: false, error: null,
+      resend: false, ask: false, denied: false, lost: null, gone: false, check: false, error: null,
     };
     const hashes = await writeAs(key, async (tx) => {
       const old = await tx.get('files', k);
@@ -497,7 +517,7 @@ export class FileRoom {
       out.push({
         group: f.group, id: f.id, size: f.size, error: f.error,
         done: receiving ? receiving.done : Math.min(f.size, f.sent + (active?.bytes ?? 0)),
-        state: receiving ? 'receiving' : f.state === 'here' ? 'here' : active ? 'sending' : 'waiting',
+        state: receiving ? 'receiving' : f.state === 'here' || f.ask ? 'here' : active ? 'sending' : 'waiting',
       });
     }
     return out;
