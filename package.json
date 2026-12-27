@@ -12,7 +12,7 @@
     "start": "node src/server/cli.ts serve",
     "cli": "node src/server/cli.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --test --test-force-exit --test-concurrency=2 \"test/*.test.ts\"",
+    "test": "node --test --test-concurrency=2 \"test/*.test.ts\"",
     "test:long": "node test/long.ts"
   },
   "devDependencies": {
