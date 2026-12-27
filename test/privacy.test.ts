@@ -816,10 +816,13 @@ async function repliesWith(size: number | null, recover = false): Promise<string
   await phone.sync();
   await other.sync();
   const token = (await other.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v;
+  let turn = 0;
   if (recover) for (const rev of [1, old.rev, w.app.db.get<{ n: number }>('SELECT max(seq) AS n FROM items')!.n, Number(String(token).split(':')[2]), 9e15]) for (const born of new Set([1, rev])) for (const ver of [old.ver, 'made-up']) for (const stamp of [1, w.now]) {
     for (const deleted of [false, true]) for (const group of [unseen, shared]) {
-      copyFileSync(saved, `${saved}-now`); // 控えのファイルは、戻すとそのまま使われる
-      w.restore(`${saved}-now`);
+      // 控えのファイルは、戻すとそのまま使われる。開いているファイルの上には写さない（前の回の続きが混ざる）
+      const now = `${saved}-${turn++ % 2}`;
+      copyFileSync(saved, now);
+      w.restore(now);
       const items = ['a', 'b', 'c', 'new', 'hidden', 'hidden2', 'nothing'].map((id) => ({
         group, id, deleted, data: deleted ? null : 1, ver: ver === old.ver ? ver : `${ver}-${id}`, was: deleted ? old.ver : null, stamp, rev, born, scope: 'family',
       }));

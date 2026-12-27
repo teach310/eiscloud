@@ -36,9 +36,13 @@ export class World implements Outside {
   }
   /** いま開いているデータベース。メモリの中なら '' */
   path = '';
+  /** いま使っている、ファイルの置き場所 */
+  get files(): string {
+    return this.filesDir ?? join(this.dir, 'files');
+  }
   #open(path: string): Server {
     this.path = path === ':memory:' ? '' : path;
-    return new Server(path, this, { files: this.filesDir ?? join(this.dir, 'files'), ...this.limits });
+    return new Server(path, this, { files: this.files, ...this.limits });
   }
   bytes(size: number): Buffer {
     return this.random ? this.random.bytes(size) : secureRandom(size);
@@ -88,7 +92,7 @@ export class World implements Outside {
   /** 控えのコマンドに渡す場所。to は、控えの置き場所 */
   places(to: string): { path: string; files: string; to: string; now: number } {
     if (!this.path) this.restore(this.backup()); // コマンドは、ファイルになったデータベースを読む
-    return { path: this.path, files: this.filesDir ?? join(this.dir, 'files'), to, now: this.now };
+    return { path: this.path, files: this.files, to, now: this.now };
   }
   /** 控えのコマンドで置き換えたあとに、開き直す */
   reopen(): void {
@@ -97,7 +101,7 @@ export class World implements Outside {
   /** 控えなしで作り直す。人も端末の登録も、ファイルもない */
   rebuild(): void {
     this.app.close();
-    rmSync(this.filesDir ?? join(this.dir, 'files'), { recursive: true, force: true });
+    rmSync(this.files, { recursive: true, force: true });
     this.app = this.#open(this.file());
   }
   async device(person: string, options: CloudOptions = {}): Promise<Device> {

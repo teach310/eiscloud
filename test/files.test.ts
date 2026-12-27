@@ -1043,3 +1043,42 @@ test('見えなくなったまとまりのファイルは、使う書き込み�
   assert.deepEqual(await other.store.bodies.keys(), []);
   w.end();
 });
+
+test('送り終えたら消すはずのファイルを、また見えるようになったまとまりで使ったら、端末に残す。また見えなくなれば消える', async () => {
+  const { w, phone, other } = await family();
+  const g = await phone.create('notes', 'family');
+  const id = await attach(phone, g, 'a', TEXT);
+  await send(phone);
+  await other.sync();
+  assert.equal(await open(other, g, id), TEXT);
+  const saved = w.backup();
+  await phone.put(g, 'later', 1);
+  await phone.sync();
+  await other.sync();
+  w.restore(saved);
+  await phone.share(g, 'private');
+  await phone.sync();
+  await other.sync(); // まだ送り直していないうちに、見えなくなる
+  const rows = async () => (await other.store.tx('readonly', (tx) => tx.all('files'))).map((f) => [f.gone, f.state]);
+  assert.deepEqual(await rows(), [[true, 'unsent']]);
+
+  await phone.share(g, 'family');
+  await phone.sync();
+  await other.sync();
+  await other.cloud.write((x) => x.put(g, 'b', 'uses it', [id]));
+  assert.deepEqual((await rows()).map(([gone]) => gone), [false]);
+  await send(other);
+  await phone.sync();
+  assert.equal((await phone.view())[`${g}/b`], 'uses it');
+  assert.equal(await open(phone, g, id), TEXT);
+  other.offline = true;
+  assert.equal(await open(other, g, id), TEXT);
+  other.offline = false;
+
+  await phone.share(g, 'private');
+  await phone.sync();
+  await other.sync();
+  await other.cloud.sendFiles();
+  assert.deepEqual([await rows(), await other.store.bodies.keys()], [[], []]);
+  w.end();
+});

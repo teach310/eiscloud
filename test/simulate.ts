@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { cpSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { cpSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { CloudError, NotSavedError, type KeyStore } from '../src/client/index.ts';
 import { MemoryStore, type StoredFile } from '../src/client/store.ts';
 import { type HistoryResponse, LIMITS, type Op, type OpResult, type RecoverItem } from '../src/shared/protocol.ts';
 import { DAY, Device, type Fault, MIN, World, random } from './harness.ts';
+import { tool } from './testkit.ts';
 
 const SERVICES = ['notes', 'things'] as const;
 const TOKEN = /tok\d+x/g;
@@ -20,6 +21,8 @@ export interface SimOptions {
   longGaps?: boolean;
   /** 途中で、サーバーを控えの時点に戻す。半分は2回戻す */
   rewind?: boolean;
+  /** 途中で何度か、控えのコマンドで取った控えのどれかに戻すか、控えなしで作り直す。その前に、何十日か空くこともある */
+  backup?: boolean;
 }
 
 /**
@@ -34,7 +37,7 @@ export async function simulate(seed: number, opts: SimOptions): Promise<string> 
   try {
     return await new Simulation(seed, opts, w).run();
   } catch (e) {
-    const flags = `${opts.longGaps ? ' --gaps' : ''}${opts.rewind ? ' --rewind' : ''} --steps ${opts.steps}`;
+    const flags = `${opts.longGaps ? ' --gaps' : ''}${opts.rewind ? ' --rewind' : ''}${opts.backup ? ' --backup' : ''} --steps ${opts.steps}`;
     throw new Error(`種 ${seed} で失敗（再現: npm run test:long -- --seed ${seed}${flags}）`, { cause: e });
   } finally {
     limits.pageRows = pageRows;
@@ -164,8 +167,12 @@ class Simulation {
     this.faults(['none', 'none', 'none', 'drop_request', 'drop_reply']);
 
     let mustKeep: string[] = [];
-    const part = Math.floor(opts.steps / (opts.rewind ? 3 : 1));
+    const part = Math.floor(opts.steps / (opts.rewind ? 3 : opts.backup ? 4 : 1));
     await this.go(part);
+    for (let i = 0; opts.backup && i < 3; i++) {
+      mustKeep = await this.disaster();
+      await this.go(part);
+    }
     if (opts.rewind) {
       let [saved, again] = [this.backup(), this.backup()];
       const still = r.chance(0.4);
@@ -196,9 +203,104 @@ class Simulation {
     }
     await this.settle();
     await this.assertFiles();
-    await this.assertSettled(opts.rewind ? mustKeep : [...this.by.keys()].filter((k) => k.startsWith('tok')));
+    await this.assertSettled(opts.rewind || opts.backup ? mustKeep : [...this.by.keys()].filter((k) => k.startsWith('tok')));
     for (const t of ['groups', 'items', 'versions', 'boots', 'files', 'uses']) this.summary.update(JSON.stringify(w.app.db.all(`SELECT * FROM ${t}`)));
     return this.summary.digest('hex');
+  }
+
+  /** サーバーの目印ごとの、控えの置き場所。作り直したサーバーは、別の場所に控える */
+  readonly shelves = new Map<string, string>();
+  /** 控えのコマンドで控える。途中で止まることもある */
+  takeBackup(): void {
+    const { r, w } = this;
+    w.now += r.pick([MIN, DAY, DAY, 7 * DAY]);
+    const options = { days: r.pick([1, 3, 7]), weeks: r.pick([0, 4]) };
+    const to = this.shelves.get(w.app.id) ?? join(w.dir, `shelf${this.shelves.size}`);
+    if (!this.shelves.has(w.app.id)) mkdirSync(to);
+    this.shelves.set(w.app.id, to);
+    if (r.chance(0.3)) {
+      const cut = tool.backup(w.places(to), { ...options, new: true, die: 1 + r.int(60), onlyTo: r.chance(0.5) });
+      if (!cut.ok) assert.ok(cut.error, '失敗したのに、理由がない');
+    }
+    const done = tool.backup(w.places(to), { ...options, new: true });
+    assert.deepEqual([done.ok, done.saved, done.error, done.broken, done.damaged, done.repaired], [true, true, null, 0, 0, 0]);
+    // 一覧のとおりに、ファイルがある
+    const { names, damaged } = tool.list(w.places(to));
+    assert.equal(damaged, 0);
+    for (const name of names) {
+      const c = tool.check(w.places(to), { name });
+      assert.deepEqual([c.error, c.badDb, c.bad], [null, false, 0]);
+    }
+  }
+  /** 控えを何度か取ってから、機械が壊れる。戻す前に端末にあったものを返す */
+  async disaster(): Promise<string[]> {
+    const { r, w } = this;
+    for (let i = r.int(4); i > 0; i--) {
+      this.takeBackup();
+      if (r.chance(0.7)) await this.go(r.int(15));
+    }
+    if (r.chance(0.3)) {
+      // 控えが、消した印や履歴の期限より古くなる
+      w.now += r.int(60) * DAY;
+      w.app.room.sweep();
+      if (r.chance(0.5)) await this.go(r.int(15));
+    }
+    const still = r.chance(0.3);
+    if (still) await this.settle();
+    this.checkReplies();
+    const kept = await this.onScreens();
+    const [before, groups] = [this.live(), this.scopes()];
+    if (r.chance(0.2)) {
+      // 次の機械の時計は遅れている。端末の時計は、そのまま
+      const late = r.int(r.pick([MIN, DAY, 20 * DAY]));
+      w.now -= late;
+      for (const d of this.screens) d.skew += late;
+    }
+    const generations = [...this.shelves.values()].flatMap((to) => tool.list(w.places(to)).names.map((name) => ({ to, name })));
+    if (generations.length > 0 && r.chance(0.75)) this.restoreFrom(r.pick(r.chance(0.5) ? generations : generations.slice(-1)));
+    else {
+      w.rebuild();
+      this.lostDisk = true;
+    }
+    this.rewound = true;
+    this.mayForget = false;
+    this.faults(['none', 'none', 'drop_request', 'drop_reply']);
+    if (still) {
+      const now = this.scopes();
+      for (let i = 0; i < 20; i++) await this.sync(r.pick(this.screens));
+      await this.settle();
+      const after = this.live();
+      for (const [at, data] of before) {
+        // 作り直されて「自分だけ」のまま、控えの「家族」に戻った分は、「送れなかった分」に入る（docs/design.md）
+        const g = at.split('/')[0]!;
+        if (groups.get(g) === 'private 0' && now.get(g)?.startsWith('family')) continue;
+        assert.equal(after.get(at), data, `${at} は、だれも書いていないのに、戻すと変わった`);
+      }
+    }
+    return kept;
+  }
+  scopes(): Map<string, string> {
+    return new Map(this.w.app.db.all<{ id: string; scope: string; stamp: number }>('SELECT id, scope, stamp FROM groups').map((g) => [g.id, `${g.scope} ${g.stamp}`]));
+  }
+  /** 控えのコマンドで戻す。別の機械の、空の場所に戻すこともある */
+  restoreFrom({ to, name }: { to: string; name: string }): void {
+    const { r, w } = this;
+    w.app.close();
+    if (r.chance(0.5)) {
+      this.lostDisk = true;
+      const old = w.files;
+      w.filesDir = `${w.file()}-files`;
+      w.path = w.file();
+      rmSync(old, { recursive: true });
+    }
+    // どこで止まっても、やり直せる
+    while (r.chance(0.3)) {
+      const cut = tool.restore(w.places(to), { name, die: 1 + r.int(60) });
+      if (cut.error === null) break;
+    }
+    assert.equal(tool.finish(w.places(to)).error, null);
+    assert.equal(tool.restore(w.places(to), { name }).error, null);
+    w.reopen();
   }
 
   live(): Map<string, string> {
@@ -265,14 +367,14 @@ class Simulation {
   backup(): { db: string; files: string } {
     const db = this.w.backup();
     const files = `${db}-files`;
-    cpSync(join(this.w.dir, 'files'), files, { recursive: true, preserveTimestamps: true });
+    cpSync(this.w.files, files, { recursive: true, preserveTimestamps: true });
     return { db, files };
   }
   restore({ db, files }: { db: string; files: string }): void {
     if (this.r.chance(0.5)) {
       this.lostDisk = true;
-      rmSync(join(this.w.dir, 'files'), { recursive: true });
-      cpSync(files, join(this.w.dir, 'files'), { recursive: true, preserveTimestamps: true });
+      rmSync(this.w.files, { recursive: true });
+      cpSync(files, this.w.files, { recursive: true, preserveTimestamps: true });
     }
     this.w.restore(db);
   }
@@ -412,11 +514,13 @@ class Simulation {
    */
   probe(): void {
     const { w } = this;
+    // 作り直したあと、まだつないでいない人がいる
+    if (this.screens.some((d) => !w.app.accounts.has(d.person))) return;
     const anyone = this.screens[0]!.person;
     const usage = w.call('/v1/register', null, { code: w.app.accounts.issueCode(anyone)!.code, name: 'probe' }).body as { key: string };
     const { used } = w.call('/v1/files/usage', usage.key, {}).body as { used: number };
     // 預かったものはディスクの上の大きさ、送りかけは申告した大きさ
-    const whole = join(w.dir, 'files', 'whole');
+    const whole = join(w.files, 'whole');
     const real = readdirSync(whole).reduce((sum, name) => sum + statSync(join(whole, name)).size, 0);
     const coming = w.app.db.get<{ n: number }>(
       'SELECT (SELECT coalesce(sum(size), 0) FROM files WHERE done = 0) + (SELECT coalesce(sum(size), 0) FROM strays WHERE whole = 0) AS n',
@@ -463,7 +567,7 @@ class Simulation {
   /** 記録とディスクが、いつも合っている。使っている量は、上限を超えない */
   checkDisk(): void {
     const { db } = this.w.app;
-    const dir = join(this.w.dir, 'files');
+    const dir = this.w.files;
     const sizes = (sub: string) => Object.fromEntries(readdirSync(join(dir, sub)).sort().map((n) => [n, statSync(join(dir, sub, n)).size]));
     const rows = db.all<{ name: string; size: number }>(
       'SELECT name, size FROM files WHERE done = 1 UNION ALL SELECT name, size FROM strays WHERE whole = 1 ORDER BY name',
@@ -867,7 +971,7 @@ class Simulation {
     const count = new Map<string, number>();
     for (const x of all) count.set(JSON.parse(x.data) as string, (count.get(JSON.parse(x.data) as string) ?? 0) + 1);
     for (const [t, c] of count) {
-      const extra = (this.opts.rewind ? this.resent : this.unsure).get(t) ?? 0;
+      const extra = (this.opts.rewind || this.opts.backup ? this.resent : this.unsure).get(t) ?? 0;
       assert.ok(c <= 1 + extra, `${t} が ${c} つある（本人が送り直したのは ${extra} 回）`);
     }
 

@@ -14,27 +14,32 @@ const cases: [string, SmallOptions['devices'], SmallOptions['start'], string][] 
   ['戻したあとに、別の端末が、失われた版を持ったまま書いても、どれも残る', ['phone', 'mac', 'other'], 'あり', 'phone:書く！ mac:書く other:書く 戻す other:同期 mac:同期 phone:同期 戻す mac:書く！ phone:同期'],
   // ここから下は、全通りの試験が見つけた
   ['削除でいまの版に戻った版が、控えから戻したあと、それを見て書いた版に勝たない', ['phone', 'other'], '遅れ', 'phone:書く other:書く other:消す！ 戻す'],
+  ['作り直して「自分だけ」になったまま、作り直す前の控えに戻しても、控えのあとの版は「送れなかった分」に残る', ['phone', 'other'], 'あり', 'phone:書く 戻す 作り直す 戻す'],
+  ['作り直しが続いても、前の控えに戻しても、送っていない変更も消した件も、そのとおりになる', ['phone', 'mac', 'other'], 'あり', 'other:書く mac:書く！ 作り直す other:同期 作り直す phone:消す mac:同期 戻す phone:同期 作り直す'],
   ['戻したあとの版が時刻だけで負けても、勝った版が消されたら、いまの版に戻る', ['phone', 'other'], '遅れ', 'other:書く 戻す phone:書く！ phone:消す 戻す'],
 ];
 for (const [name, devices, start, steps] of cases) {
   test(`小さな場面：${name}`, async () => {
-    const s = await Small.open({ devices, start, scope: 'family', steps: 0 });
+    const s = await Small.open({ devices, start, scope: 'family', steps: 0, rebuild: steps.includes('作り直す') });
     await s.play(steps.split(' ') as Step[]);
     s.end();
   });
 }
 
 // もっと長い手順は、npm run test:long -- --small 4
-for (const [devices, start, scope, steps] of [
+for (const [devices, start, scope, steps, rebuild = false] of [
   [['phone', 'other'], 'あり', 'family', 2],
   [['phone', 'other'], '遅れ', 'family', 2],
   [['phone', 'mac'], 'あり', 'private', 2],
   [['phone', 'other'], 'なし', 'private', 1],
   [['phone', 'other'], '印', 'family', 1],
   [['phone', 'mac', 'other'], 'あり', 'family', 1],
+  [['phone', 'other'], 'あり', 'family', 1, true],
+  [['phone', 'mac', 'other'], '遅れ', 'family', 1, true],
+  [['phone', 'mac'], 'なし', 'private', 1, true],
 ] as const) {
-  test(`小さな場面を、${steps} 手まで全通り（${devices.join('、')}、控えに${start}、${scope}）`, async () => {
-    const s = await Small.open({ devices, start, scope, steps });
+  test(`小さな場面を、${steps} 手まで全通り（${devices.join('、')}、控えに${start}、${scope}${rebuild ? '、作り直しも' : ''}）`, async () => {
+    const s = await Small.open({ devices, start, scope, steps, rebuild });
     await s.explore((path, e) => {
       throw new Error(`手順「${path.join(' ')}」で失敗`, { cause: e });
     });

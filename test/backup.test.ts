@@ -490,3 +490,38 @@ test('時計が遅れた機械に戻しても、端末の送り直しは断ら�
     w.end();
   }
 });
+
+test('時計が遅れた機械で同じ控えに2回戻しても、1回目のあとに配った番号と重ならず、書いたものが消えない', async () => {
+  for (const writes of [1, 40]) {
+    const { w, to, one, two, g } = await scene();
+    const mac = await w.device(one.person);
+    await all(one, two, mac);
+    prepare(to);
+    good(tool.backup(w.places(to), { new: true }));
+    const restore = () => {
+      w.app.close();
+      w.now -= DAY;
+      assert.equal(tool.restore(w.places(to)).error, null);
+      w.reopen();
+    };
+    restore();
+    await mac.sync();
+    // mac が知らない番号を、one が持っている
+    for (let i = 0; i < 20; i++) await one.put(g, `n${i}`, i);
+    await one.sync();
+    await one.put(g, 'a', '1回目のあと');
+    await one.sync();
+    restore();
+    // 番号が進んでから、one がつなぐ
+    for (let i = 0; i < writes; i++) {
+      await mac.put(g, `m${i}`, i);
+      await mac.sync();
+    }
+    await all(one, mac);
+    const view = await mac.view();
+    assert.equal(view[`${g}/a`], '1回目のあと');
+    assert.equal(Object.keys(view).filter((k) => /\/[nm]\d+$/.test(k)).length, 20 + writes);
+    assert.deepEqual(await one.view(), view);
+    w.end();
+  }
+});

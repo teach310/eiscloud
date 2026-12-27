@@ -220,7 +220,13 @@ fn run() -> Result<(), String> {
             println!("{} は、全部読めて、中身も合っています（ファイル {} 個）", c.name, c.files);
             return Ok(());
         }
-        _ => {}
+        // 使い方が違うだけなら、何も作らない
+        ["serve", ..]
+        | ["person", "add", _, ..]
+        | ["person" | "device", "list", ..]
+        | ["device", "remove", _, ..]
+        | ["code" | "rebuild" | "backup" | "restore", _, ..] => {}
+        _ => return Err(USAGE.into()),
     }
     if let Some(dir) = Path::new(&db).parent().filter(|d| !d.as_os_str().is_empty()) {
         // ほかの利用者に読めない形で作る
@@ -244,11 +250,7 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
-    let _here = match words[..] {
-        // 使い方が違うだけなら、何も作らない
-        ["serve" | "person" | "code" | "rebuild" | "device" | "backup", ..] => enter(&db)?,
-        _ => return Err(USAGE.into()),
-    };
+    let _here = enter(&db)?;
     match words[..] {
         ["serve", ..] => return serve(db),
         ["backup", to, ..] => return if take(db.clone(), to.into(), args.new)? { Ok(()) } else { Err(String::new()) },

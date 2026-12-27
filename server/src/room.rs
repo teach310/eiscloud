@@ -455,6 +455,14 @@ fn seq(db: &Db) -> Result<i64> {
     db.get("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0))?.ok_or(Error::Version)
 }
 
+/// 1年分の番号
+const YEAR: i64 = 365 * 24 * 60 * 60 * 1_000_000;
+
+/// 時計が遅れているときに、配ったかもしれない番号 n より、十分に先の番号。同じ控えに何度戻しても重ならないように、時刻でずらす
+fn ahead(n: i64, now: i64) -> i64 {
+    n + YEAR + (now * 1000).rem_euclid(YEAR)
+}
+
 /// いまの世代を閉じ、from か、最後の番号の次から始まる世代を作る
 fn new_boot(db: &Db, outside: &dyn Outside, from: i64) -> Result<()> {
     let mut id = [0; 9];
@@ -495,7 +503,9 @@ impl Work<'_> {
         }
         let [boot, seq, high, floor, device, person] = body.split(':').collect::<Vec<_>>().try_into().ok()?;
         (person == self.me.person).then_some(())?;
-        let number = |s: &str| s.parse().ok().filter(|n| (0..=MAX_SEQ).contains(n));
+        // 署名のない印の番号は、小さいうちだけ信じる。大きいものまで受け取ると、このサーバーの番号を使い切らされる
+        let max = if foreign { MAX_SEQ } else { MAX_SAFE };
+        let number = |s: &str| s.parse().ok().filter(|n| (0..=max).contains(n));
         Some(Token { boot: boot.into(), seq: number(seq)?, high: number(high)?, floor: number(floor)?, device: device.into(), foreign })
     }
     /// 印を渡したあとの変更が、このサーバーから失われていないか
@@ -987,10 +997,10 @@ impl Work<'_> {
         if self.is_intact(&from)? {
             return Ok(None);
         }
-        // 時計が遅れていると、いまの番号が、前に配った番号より小さいことがある。その先まで進めて、
-        // 失われた番号を「知っている番号」と取り違えないようにする
+        // 時計が遅れていると、いまの番号が、前に配った番号より小さいことがある。失われた番号を「知っている番号」と
+        // 取り違えないように、進める。ほかの端末は、この端末より先の番号を持っているかもしれないので、すぐ次からにはしない
         if from.high > self.seq()? {
-            new_boot(self.db, self.files.outside, from.high + 1)?;
+            new_boot(self.db, self.files.outside, ahead(from.high, self.now))?;
         }
         let mut out = String::from(r#"{"groups":["#);
         let push = |out: &mut String, n: usize, status: Status| {
@@ -1262,9 +1272,6 @@ fn close_page(out: &mut String, next: Option<i64>) {
 
 // ---- 控えから戻すとき ----
 
-/// 時計が遅れていたら、番号を進めておく幅（1年分）
-const LEAP: i64 = 365 * 24 * 60 * 60 * 1_000_000;
-
 /// 控えの写しを、置き換える前に直す。日付を戻した時刻にそろえ、古い控えでも、起動したとたんに期限が切れないようにする
 pub fn restored(db: &Db, now: i64) -> Result<()> {
     db.tx(|| {
@@ -1278,7 +1285,7 @@ pub fn restored(db: &Db, now: i64) -> Result<()> {
         let last = seq(db)?;
         if now * 1000 <= last {
             db.run("UPDATE boots SET to_seq = ? WHERE to_seq IS NULL", [last])?;
-            db.run("UPDATE meta SET value = ? WHERE key = 'seq'", [last + LEAP])?;
+            db.run("UPDATE meta SET value = ? WHERE key = 'seq'", [ahead(last, now)])?;
         }
         Ok(())
     })
