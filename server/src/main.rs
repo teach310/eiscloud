@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use eiscloud::accounts;
 use eiscloud::db::{Db, Error, Real};
+use eiscloud::files::Files;
 use eiscloud::http;
 use eiscloud::json::length;
 use eiscloud::protocol::{NAME_CHARS, is_person_id};
@@ -22,7 +23,10 @@ const USAGE: &str = "使い方: eiscloud <コマンド>
 環境変数
   EISCLOUD_DB    データベースの場所（既定 ./data/eiscloud.db）
   EISCLOUD_HOST  待ち受ける場所（既定 127.0.0.1）
-  EISCLOUD_PORT  ポート（既定 8787）";
+  EISCLOUD_PORT  ポート（既定 8787）
+  EISCLOUD_FILES     預かったファイルを置くフォルダ（既定は、データベースと同じ場所の eiscloud.files）
+  EISCLOUD_FILES_GB  ファイルを全部で何 GB まで預かるか（既定 30）
+  EISCLOUD_FREE_GB   ディスクの空きが、これより少なくなるなら預からない（既定 5）";
 
 struct Args {
     words: Vec<String>,
@@ -52,11 +56,24 @@ fn env(name: &str, default: &str) -> String {
     std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.into())
 }
 
+/// 1 GB は 10 億バイト。1.5 のような書き方もできる
+fn gigabytes(name: &str, default: &str) -> Result<i64, String> {
+    let n: f64 = env(name, default).parse().map_err(|_| format!("{name} が正しくありません"))?;
+    if !(0.0..=1e6).contains(&n) {
+        return Err(format!("{name} が正しくありません"));
+    }
+    Ok((n * 1e9).round() as i64)
+}
+
 fn serve(db: String) -> Result<(), String> {
+    let beside = Path::new(&db).with_extension("files");
+    let dir = env("EISCLOUD_FILES", &beside.to_string_lossy());
+    let files = Files::new(dir.into(), gigabytes("EISCLOUD_FILES_GB", "30")?, gigabytes("EISCLOUD_FREE_GB", "5")?);
     let host = env("EISCLOUD_HOST", "127.0.0.1");
     let port = env("EISCLOUD_PORT", "8787").parse().map_err(|_| "EISCLOUD_PORT が正しくありません")?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-    let done = runtime.block_on(http::run(db, &host, port, http::signal()));
+    // ディスクの読み書きをするスレッドは、4本まで
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(4).build().map_err(|e| e.to_string())?;
+    let done = runtime.block_on(http::run(db, files, &host, port, http::signal()));
     // 5秒待っても終わらなかった接続は、ここで切る
     runtime.shutdown_background();
     done

@@ -10,8 +10,8 @@ export const cli = (db: string, ...args: string[]): string =>
 export const children = new Set<ChildProcess>();
 
 /** 本物のサーバーを動かす */
-export async function serve(db: string, port = 0): Promise<{ child: ChildProcess; port: number; output: () => string }> {
-  const env: NodeJS.ProcessEnv = { ...process.env, EISCLOUD_DB: db, EISCLOUD_PORT: String(port) };
+export async function serve(db: string, port = 0, more: NodeJS.ProcessEnv = {}): Promise<{ child: ChildProcess; port: number; output: () => string }> {
+  const env: NodeJS.ProcessEnv = { ...process.env, EISCLOUD_DB: db, EISCLOUD_PORT: String(port), ...more };
   delete env['EISCLOUD_HOST'];
   const child = spawn(BIN, ['serve'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   children.add(child);

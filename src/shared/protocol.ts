@@ -24,14 +24,21 @@ export const LIMITS = {
   pageRows: 500,
   pageBytes: 1024 * 1024,
   nameChars: 64,
+  /** ファイルは、この大きさに分けて送る。最後だけ短い */
+  partBytes: 4 * 1024 * 1024,
+  /** 1つの版が使えるファイルの数 */
+  files: 100,
 } as const;
 
 const ITEM = /^[A-Za-z0-9_-]{1,64}$/;
 const GROUP = /^([A-Za-z0-9_-]{8,40})\.([A-Za-z0-9_-]{16,64})$/;
+const FILE = /^[A-Za-z0-9_-]{16,64}$/;
 const SERVICE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 export const isItemId = (v: unknown): v is string => typeof v === 'string' && ITEM.test(v);
 export const isGroupId = (v: unknown): v is string => typeof v === 'string' && GROUP.test(v);
+/** 端末が乱数で作る。短いと、ほかの人のものを当てられる */
+export const isFileId = (v: unknown): v is string => typeof v === 'string' && FILE.test(v);
 export const isService = (v: unknown): v is string => typeof v === 'string' && SERVICE.test(v);
 export const isScope = (v: unknown): v is Scope => v === 'private' || v === 'family';
 
@@ -76,6 +83,8 @@ export interface PutOp extends OpBase {
   scope: Scope;
   base: number;
   baseVer: string | null;
+  /** この版が使うファイルの ID を全部。クラウドは data の中を読まないので、ここで伝える。なければ省く */
+  files?: string[];
 }
 export interface DeleteOp extends OpBase {
   kind: 'delete';
@@ -101,10 +110,18 @@ export interface GoneRow {
   group: string;
   seq: number;
 }
+/** 版が使うファイル1つ。hash は、部分ごとの SHA-256（16進）をつなげた文字の SHA-256 */
+export interface FileRef {
+  id: string;
+  size: number;
+  hash: string;
+  /** 中身がサーバーにない。控えから戻したあと、中身を持つ端末がまだ送り直していない */
+  missing: boolean;
+}
 /**
  * サーバーが配る、1件の状態。
- * seq は配る順番、rev は中身が最後に変わった番号（共有の切り替えでは seq だけ進む）、
- * ver は版の ID、stamp はサーバーが決めた「書いた時刻」。
+ * seq は配る順番、rev は中身が変わったか、負けた版ができたか、「家族」になったときの番号、
+ * born はこの版がいまの版になったときの番号（控えから戻して送り直しても変わらない）、ver は版の ID、stamp はサーバーが決めた「書いた時刻」。
  */
 export interface ItemRow {
   t: 'item';
@@ -115,9 +132,14 @@ export interface ItemRow {
   ver: string;
   stamp: number;
   rev: number;
+  born: number;
   seq: number;
   /** 消した件なら、消した版の ver。控えから戻したあとに、同じ版だけを消し直すのに使う */
   was: string | null;
+  /** 消した件で、持ち主にだけ渡す。家族に最後に見えていた版の ver */
+  known?: string;
+  /** 使っていなければ、ない */
+  files?: FileRef[];
 }
 export type Row = GroupRow | GoneRow | ItemRow;
 
@@ -127,9 +149,10 @@ export type Row = GroupRow | GoneRow | ItemRow;
  * scope_changed: 「自分だけ」のつもりで書いたが、いまは「家族」になっている
  * unseen       : 「家族」にしなかった。押した人の画面になかった中身まで見えてしまうか、控えから戻す前の共有だった。
  *                本人が中身を見て、もう一度押せばよい
+ * no_file      : 使っているファイルが、ない、見えない、まだ届いていない、のどれか（区別しない）
  * invalid      : 形や大きさがおかしい
  */
-export type OpStatus = 'ok' | 'not_found' | 'forbidden' | 'scope_changed' | 'unseen' | 'invalid';
+export type OpStatus = 'ok' | 'not_found' | 'forbidden' | 'scope_changed' | 'unseen' | 'no_file' | 'invalid';
 
 export interface OpResult {
   uid: string;
@@ -173,8 +196,11 @@ export interface RecoverItem {
   was: string | null;
   stamp: number;
   rev: number;
+  born: number;
+  known?: string;
   /** この端末が知っている共有の状態 */
   scope: Scope;
+  files?: FileRef[];
 }
 /** まとまりを先に送り、中身をあとに送る。「家族」だったまとまりも、送り直しでは「家族」にしない */
 export interface RecoverRequest extends FromTab {
@@ -224,6 +250,7 @@ export interface VersionRow {
   lost: boolean;
   /** まとまりは「家族」だが、この版は「自分だけ」の間のもので、家族には見えていない */
   ownerOnly: boolean;
+  files?: FileRef[];
 }
 export interface HistoryResponse {
   versions: VersionRow[];
@@ -248,6 +275,30 @@ export interface CodeResponse {
   code: string;
   person: string;
   expiresAt: number;
+}
+
+/** ファイルを送り始める。または、どこまで届いているかを尋ねる */
+export interface BeginRequest {
+  group: string;
+  id: string;
+  size: number;
+  /** 分かっていれば付ける。サーバーがもう持っていれば、送らずに済む */
+  hash: string | null;
+  /** 控えから戻して失われた時点の印。もう見えなくなったまとまりにも、中身を送り直せる */
+  lost: string | null;
+  /** サーバーになくても、その人に見える版が中身を待っているときだけ始める。見えないまとまりでは、付けても変わらない */
+  ask?: boolean;
+}
+export interface BeginResponse {
+  done: boolean;
+  /** ask を付けたとき、待っている版がないので始めなかった */
+  wanted?: false;
+  /** もう届いている部分の番号（はじめ、終わりの次） */
+  have: [from: number, to: number][];
+}
+export interface UsageResponse {
+  used: number;
+  limit: number;
 }
 
 const utf8 = new TextEncoder();

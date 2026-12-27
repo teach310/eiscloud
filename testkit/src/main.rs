@@ -11,19 +11,22 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use eiscloud::accounts;
-use eiscloud::app::{App, REGISTER, Reply};
+use eiscloud::app::{App, FILE_FINISH, REGISTER, Reply, file_key, tidy};
 use eiscloud::db::{Error, Outside, Real, Result};
+use eiscloud::disk::{Stopped, read_at};
+use eiscloud::files::Files;
 use eiscloud::json::{Object, Raw, push_string};
 use rusqlite::types::{Value, ValueRef};
 
-/// 試験の側が決める、時刻と、乱数の状態（なければ本物の乱数）
+/// 試験の側が決める、時刻、乱数の状態（なければ本物の乱数）、ディスクの空き
 #[derive(Clone, Default)]
-struct Scripted(Arc<Mutex<(i64, Option<u32>)>>);
+struct Scripted(Arc<Mutex<(i64, Option<u32>, i64)>>);
 impl Scripted {
-    fn with<T>(&self, f: impl FnOnce(&mut (i64, Option<u32>)) -> T) -> T {
+    fn with<T>(&self, f: impl FnOnce(&mut (i64, Option<u32>, i64)) -> T) -> T {
         f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
@@ -33,7 +36,7 @@ impl Outside for Scripted {
     }
     /// test/harness.ts の random と同じ並び
     fn random(&self, out: &mut [u8]) {
-        self.with(|(_, state)| {
+        self.with(|(_, state, _)| {
             let Some(a) = state else { return Real.random(out) };
             for byte in out {
                 *a = a.wrapping_add(0x6d2b_79f5);
@@ -42,6 +45,9 @@ impl Outside for Scripted {
                 [.., *byte] = (t ^ (t >> 14)).to_le_bytes();
             }
         });
+    }
+    fn free(&self, _: &Path) -> i64 {
+        self.with(|s| s.2)
     }
 }
 
@@ -96,25 +102,52 @@ fn sql(app: &App, h: &Object<'_>) -> Result<String> {
     Ok(out + "]")
 }
 
+fn clean(app: &App) -> Result<()> {
+    let (gone, kept) = tidy(&app.disk, app.due()?, app.now());
+    app.removed(&gone, &kept)
+}
+fn part(app: &App, h: &Object<'_>, body: &[u8]) -> Result<Reply> {
+    let (Some(key), Some(part), Some(hash)) = (file_key(text(h, "group"), text(h, "id")), whole(h, "n"), text(h, "hash")) else {
+        return Ok(Reply::bad_request());
+    };
+    let Some(turn) = app.disk.turn(format!("{}/{}/{part}", key.group, key.id)) else { return Ok(Reply::busy()) };
+    let (n, name, offset) = match app.part_start(text(h, "authorization").as_deref(), &key, part, body.len() as i64, &hash)? {
+        Ok(place) => place,
+        Err(reply) => return Ok(reply),
+    };
+    let mut writer = turn.start(&name, offset)?;
+    let _sealed = match writer.write(body).and_then(|()| writer.seal(&hash)) {
+        Ok(turn) => turn,
+        Err(Stopped::Taken) => return Ok(Reply::busy()),
+        Err(Stopped::Differs) => return Ok(Reply::differs()),
+        Err(Stopped::Disk(e)) => return Err(e.into()),
+    };
+    app.part_done(n, part, &hash)
+}
+
 #[derive(Default)]
 struct Kit {
     worlds: HashMap<i64, (App, Scripted)>,
 }
 impl Kit {
     fn answer(&mut self, h: &Object<'_>, body: &[u8]) -> Result<Reply> {
-        let done = |body: String| Ok(Reply { status: 200, body });
+        let done = |body: String| Ok(Reply::new(200, body));
         let id = whole(h, "world").unwrap_or_default();
         let op = text(h, "op").unwrap_or_default();
         let set = |outside: &Scripted| {
             let random = whole(h, "random").and_then(|n| u32::try_from(n).ok());
-            outside.with(|s| *s = (whole(h, "now").unwrap_or_default(), random));
+            outside.with(|s| *s = (whole(h, "now").unwrap_or_default(), random, whole(h, "free").unwrap_or(i64::MAX)));
         };
         if op == "open" {
             let outside = Scripted::default();
             set(&outside);
-            let app = App::open(&text(h, "path").unwrap_or_default(), Box::new(outside.clone()));
+            let limits = [whole(h, "limit"), whole(h, "minFree")].map(Option::unwrap_or_default);
+            let mut files = Files::new(text(h, "files").unwrap_or_default().into(), limits[0], limits[1]);
+            files.part = whole(h, "part").unwrap_or(files.part);
+            let app = App::open(&text(h, "path").unwrap_or_default(), files, Box::new(outside.clone()))?;
+            clean(&app)?;
             let state = outside.clone();
-            self.worlds.insert(id, (app?, state));
+            self.worlds.insert(id, (app, state));
             return done("null".into());
         }
         if op == "close" {
@@ -132,9 +165,38 @@ impl Kit {
                 if path != REGISTER && app.caller(authorization.as_deref())?.is_none() {
                     return Ok(Reply::unauthorized());
                 }
-                return app.respond(&path, authorization.as_deref(), body);
+                let reply = if path == FILE_FINISH {
+                    match app.finish_start(authorization.as_deref(), body)? {
+                        Ok(plan) => {
+                            let moved = app.disk.complete(&plan.from, &plan.to, plan.size, app.now())?;
+                            app.finish_done(&plan, moved)?
+                        }
+                        Err(reply) => reply,
+                    }
+                } else {
+                    app.respond(&path, authorization.as_deref(), body)?
+                };
+                reply.used.iter().try_for_each(|name| app.disk.touch(name, app.now()))?;
+                if reply.tidy {
+                    clean(app)?;
+                }
+                return Ok(reply);
             }
-            "sweep" => app.sweep()?,
+            // http.rs の receive_part と send_file を、待たずに続けてする
+            "part" => return part(app, h, body),
+            "get" => {
+                let Some(key) = file_key(text(h, "group"), text(h, "id")) else { return Ok(Reply::not_found()) };
+                let found = match app.file(text(h, "authorization").as_deref(), &key, &text(h, "hash").unwrap_or_default())? {
+                    Ok(found) => found,
+                    Err(reply) => return Ok(reply),
+                };
+                let bytes = read_at(&app.disk.read(&found.name)?, 0, found.size as usize)?;
+                return done(bytes.iter().map(|b| format!("{b:02x}")).collect());
+            }
+            "sweep" => {
+                app.sweep()?;
+                clean(app)?;
+            }
             "sql" => return done(sql(app, h)?),
             "addPerson" => {
                 let admin = h.get("admin").is_some_and(Raw::truthy);

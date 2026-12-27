@@ -1,23 +1,34 @@
 //! HTTP を知らない、窓口の本体
 
 use std::fmt::Write;
+use std::sync::Arc;
 
 use crate::accounts::{self, Caller, Desk, Registered};
 use crate::db::{Db, Outside, Result};
+use crate::disk::Disk;
+use crate::files::{self, Begin, Files, Finish, Found, Key, Plan, Start};
 use crate::json::{Object, Raw, is_js_space, length, push_string};
-use crate::protocol::{NAME_CHARS, OPS_PER_REQUEST, is_group_id, is_item_id, is_person_id};
+use crate::protocol::{KEEP_MS, MAX_SAFE, NAME_CHARS, OPS_PER_REQUEST, is_file_id, is_group_id, is_hash, is_item_id, is_person_id};
 use crate::room::{self, Op, Room};
 
+#[derive(Default)]
 pub struct Reply {
     pub status: u16,
     pub body: String,
+    /// 返事の前に、「最後に使われた時」をディスクに残す、ファイルの名前
+    pub used: Vec<String>,
+    /// すぐ消してよいファイルができた
+    pub tidy: bool,
 }
 impl Reply {
-    fn ok(body: String) -> Reply {
-        Reply { status: 200, body }
+    pub fn new(status: u16, body: String) -> Reply {
+        Reply { status, body, ..Reply::default() }
     }
-    fn error(status: u16, code: &str) -> Reply {
-        Reply { status, body: format!(r#"{{"error":"{code}"}}"#) }
+    fn ok(body: String) -> Reply {
+        Reply::new(200, body)
+    }
+    pub fn error(status: u16, code: &str) -> Reply {
+        Reply::new(status, format!(r#"{{"error":"{code}"}}"#))
     }
     /// 登録のない相手には、道があるかどうかも含めて、いつもこれだけを返す
     pub fn unauthorized() -> Reply {
@@ -32,17 +43,32 @@ impl Reply {
     pub fn internal() -> Reply {
         Reply::error(500, "internal")
     }
-    fn bad_request() -> Reply {
+    pub fn bad_request() -> Reply {
         Reply::error(400, "bad_request")
     }
     fn forbidden() -> Reply {
         Reply::error(403, "forbidden")
     }
+    /// 置く場所がない。あとで空くことがある
+    pub fn full() -> Reply {
+        Reply::error(507, "full")
+    }
+    /// 同じものを、ほかの接続が書いている。少し待って、もう一度
+    pub fn busy() -> Reply {
+        Reply::error(409, "busy")
+    }
+    /// 前に届いたものや、端末の言うものと、中身が違う
+    pub fn differs() -> Reply {
+        Reply::error(422, "differs")
+    }
 }
 
 pub const REGISTER: &str = "/v1/register";
+pub const FILE_PART: &str = "/v1/files/part";
+pub const FILE_FINISH: &str = "/v1/files/finish";
+pub const FILE_GET: &str = "/v1/files/get";
 /// ログに書いてよい道の名前。知らない道は書かない（URL に何が入っているか分からないため）
-pub const ROUTES: [&str; 10] = [
+pub const ROUTES: [&str; 16] = [
     REGISTER,
     "/v1/sync",
     "/v1/recover",
@@ -53,6 +79,12 @@ pub const ROUTES: [&str; 10] = [
     "/v1/devices/remove",
     "/v1/people/add",
     "/v1/codes",
+    "/v1/files/begin",
+    FILE_PART,
+    FILE_FINISH,
+    "/v1/files/cancel",
+    FILE_GET,
+    "/v1/files/usage",
 ];
 
 /// 文字列を JSON に入れる形にする
@@ -81,9 +113,8 @@ fn or_null<'a>(v: Option<Raw<'a>>) -> Option<Raw<'a>> {
 }
 /// 続きの印。整数でなければ Err
 fn cursor(v: Option<Raw<'_>>) -> std::result::Result<Option<i64>, ()> {
-    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
     let Some(v) = or_null(v) else { return Ok(None) };
-    let n = v.number().filter(|n| n.fract() == 0.0 && n.abs() <= MAX_SAFE).ok_or(())?;
+    let n = v.number().filter(|n| n.fract() == 0.0 && n.abs() <= MAX_SAFE as f64).ok_or(())?;
     Ok(Some(n as i64))
 }
 fn id(v: Option<Raw<'_>>, ok: fn(&str) -> bool) -> Option<String> {
@@ -97,18 +128,37 @@ fn objects<'a>(v: Option<Raw<'a>>) -> Option<Vec<Object<'a>>> {
     v?.array(OPS_PER_REQUEST)?.into_iter().map(Raw::object).collect()
 }
 
+/// ファイルを指す、まとまりと ID
+pub fn file_key(group: Option<String>, id: Option<String>) -> Option<Key> {
+    Some(Key { group: group.filter(|g| is_group_id(g))?, id: id.filter(|i| is_file_id(i))? })
+}
+
 pub struct App {
     pub db: Db,
     outside: Box<dyn Outside>,
     desk: Desk,
     pub room: Room,
+    pub files: Files,
+    pub disk: Arc<Disk>,
 }
+/// ディスクの読み書きをはさんで、続きがあるか、もう返事が決まったか
+pub type Next<T> = std::result::Result<T, Reply>;
 
 impl App {
-    pub fn open(path: &str, outside: Box<dyn Outside>) -> Result<App> {
+    pub fn open(path: &str, files: Files, outside: Box<dyn Outside>) -> Result<App> {
         let db = Db::open(path)?;
-        let room = Room::open(&db, &*outside)?;
-        Ok(App { db, outside, desk: Desk::default(), room })
+        let disk = Arc::new(Disk::open(&files.dir)?);
+        let desk = files::Desk { files: &files, db: &db, outside: &*outside };
+        let room = Room::open(&desk)?;
+        desk.reconcile(&disk.list()?)?;
+        room::sweep(&desk)?;
+        Ok(App { db, outside, desk: Desk::default(), room, files, disk })
+    }
+    fn file_desk(&self) -> files::Desk<'_> {
+        files::Desk { files: &self.files, db: &self.db, outside: &*self.outside }
+    }
+    pub fn now(&self) -> i64 {
+        self.outside.now()
     }
     pub fn outside(&self) -> &dyn Outside {
         &*self.outside
@@ -158,6 +208,11 @@ impl App {
             let Some(tab) = id(Some(tab), is_item_id) else { return Ok(Reply::bad_request()) };
             me.screen = format!("{}/{tab}", me.device);
         }
+        let finish = |done: room::Done| {
+            let used = done.used;
+            done.body.map_or_else(Reply::bad_request, |body| Reply { used, ..Reply::ok(body) })
+        };
+        let key = || file_key(id(b.get("group"), is_group_id), id(b.get("id"), is_file_id));
         let own = if me.admin { None } else { Some(me.person.as_str()) };
         let body = match route {
             "/v1/sync" => {
@@ -167,16 +222,16 @@ impl App {
                     Some((token, b.get("now")?.number().filter(|n| n.is_finite())?, ops(b.get("ops"))?))
                 };
                 match read() {
-                    Some((token, now, ops)) => self.room.sync(db, outside.now(), &me, token.as_deref(), now, &ops)?,
+                    Some((token, now, ops)) => return Ok(finish(self.room.sync(self.file_desk(), &me, token.as_deref(), now, &ops)?)),
                     None => None,
                 }
             }
             "/v1/recover" => {
                 let read = || Some((b.get("token")?.string()?, objects(b.get("groups"))?, objects(b.get("items"))?));
                 match read() {
-                    Some((token, groups, items)) => match self.room.recover(db, outside.now(), &me, &token, &groups, &items)? {
-                        None => return Ok(Reply::error(409, "not_rewound")),
-                        done => done,
+                    Some((token, groups, items)) => match self.room.recover(self.file_desk(), &me, &token, &groups, &items)? {
+                        room::Done { body: None, .. } => return Ok(Reply::error(409, "not_rewound")),
+                        done => return Ok(finish(done)),
                     },
                     None => None,
                 }
@@ -223,12 +278,122 @@ impl App {
                 },
                 None => None,
             },
+            "/v1/files/begin" => return self.begin(&me, &b),
+            "/v1/files/cancel" => match key() {
+                Some(key) => {
+                    db.tx(|| self.file_desk().cancel(&me, &key))?;
+                    return Ok(Reply { tidy: true, ..Reply::ok("{}".into()) });
+                }
+                None => None,
+            },
+            "/v1/files/usage" => Some(format!(r#"{{"used":{},"limit":{}}}"#, self.file_desk().used()?, self.files.limit)),
             _ => return Ok(Reply::not_found()),
         };
         Ok(body.map_or_else(Reply::bad_request, Reply::ok))
     }
 
-    pub fn sweep(&self) -> Result<()> {
-        room::sweep(&self.db, self.outside.now())
+    // ---- ファイル。ディスクの読み書きは、呼ぶ側がこれらの間にはさむ ----
+
+    fn begin(&self, me: &Caller, b: &Object<'_>) -> Result<Reply> {
+        let read = || {
+            let size = b.get("size")?.number().filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= MAX_SAFE as f64)? as i64;
+            let hash = match or_null(b.get("hash")) {
+                Some(hash) => Some(id(Some(hash), is_hash)?),
+                None => None,
+            };
+            let lost = match or_null(b.get("lost")) {
+                Some(token) => Some(token.string()?),
+                None => None,
+            };
+            let ask = b.get("ask").is_some_and(|v| v.is_bool() && v.truthy());
+            Some((file_key(id(b.get("group"), is_group_id), id(b.get("id"), is_file_id))?, size, hash, lost, ask))
+        };
+        let Some((key, size, hash, lost, ask)) = read() else { return Ok(Reply::bad_request()) };
+        let lost = lost.map_or(Ok(false), |t| self.room.is_lost(self.file_desk(), me, &t))?;
+        Ok(match self.db.tx(|| self.file_desk().begin(me, &key, size, hash.as_deref(), lost, ask))? {
+            Begin::Done => Reply::ok(r#"{"done":true,"have":[]}"#.into()),
+            Begin::Send { have } => {
+                let have = join(&have, |(from, to), out| {
+                    let _ = write!(out, "[{from},{to}]");
+                });
+                Reply::ok(format!(r#"{{"done":false,"have":[{have}]}}"#))
+            }
+            Begin::Unwanted => Reply::ok(r#"{"done":false,"have":[],"wanted":false}"#.into()),
+            Begin::NotFound => Reply::not_found(),
+            Begin::Differs => Reply::differs(),
+            Begin::Full => Reply::full(),
+        })
     }
+    /// 1つの部分を書く場所
+    pub fn part_start(&self, authorization: Option<&str>, key: &Key, part: i64, len: i64, hash: &str) -> Result<Next<(i64, String, i64)>> {
+        let Some(me) = self.caller(authorization)? else { return Ok(Err(Reply::unauthorized())) };
+        Ok(match self.file_desk().start(&me, key, part, len, hash)? {
+            Start::Write { n, name, offset } => Ok((n, name, offset)),
+            Start::Have => Err(Reply::ok("{}".into())),
+            Start::NotFound => Err(Reply::not_found()),
+            Start::Differs => Err(Reply::differs()),
+            Start::Full => Err(Reply::full()),
+        })
+    }
+    pub fn part_done(&self, n: i64, part: i64, hash: &str) -> Result<Reply> {
+        let kept = self.db.tx(|| self.file_desk().wrote(n, part, hash))?;
+        Ok(if kept { Reply::ok("{}".into()) } else { Reply::not_found() })
+    }
+    pub fn finish_start(&self, authorization: Option<&str>, body: &[u8]) -> Result<Next<Plan>> {
+        let Some(me) = self.caller(authorization)? else { return Ok(Err(Reply::unauthorized())) };
+        let text = String::from_utf8_lossy(body);
+        let read = || {
+            let b = Raw::parse(&text)?.object()?;
+            Some((file_key(id(b.get("group"), is_group_id), id(b.get("id"), is_file_id))?, id(b.get("hash"), is_hash)?))
+        };
+        let Some((key, hash)) = read() else { return Ok(Err(Reply::bad_request())) };
+        Ok(match self.db.tx(|| self.file_desk().finish(&me, &key, &hash))? {
+            Finish::Move(plan) => Ok(plan),
+            Finish::Done => Err(Reply::ok("{}".into())),
+            Finish::NotFound => Err(Reply::not_found()),
+            Finish::Incomplete => Err(Reply::error(409, "incomplete")),
+            Finish::Differs => Err(Reply::differs()),
+            Finish::Busy => Err(Reply::busy()),
+        })
+    }
+    /// moved は、ディスクの上で、確認し終えたものになったか
+    pub fn finish_done(&self, plan: &Plan, moved: bool) -> Result<Reply> {
+        if !moved {
+            return Ok(Reply::error(409, "incomplete"));
+        }
+        let kept = self.db.tx(|| self.file_desk().finished(plan))?;
+        Ok(if kept { Reply::ok("{}".into()) } else { Reply::not_found() })
+    }
+    /// 受け取ってよいファイル。見えない、ない、まだ届いていない、のどれでも同じ返事にする
+    pub fn file(&self, authorization: Option<&str>, key: &Key, hash: &str) -> Result<Next<Found>> {
+        let Some(me) = self.caller(authorization)? else { return Ok(Err(Reply::unauthorized())) };
+        Ok(self.file_desk().read(&me, key, hash)?.ok_or_else(Reply::not_found))
+    }
+
+    // ---- 片づけ ----
+
+    pub fn sweep(&self) -> Result<()> {
+        room::sweep(&self.file_desk())
+    }
+    /// いますぐディスクから消すもの
+    pub fn due(&self) -> Result<Vec<(bool, String)>> {
+        self.file_desk().due()
+    }
+    pub fn removed(&self, names: &[String], kept: &[(String, i64)]) -> Result<()> {
+        self.file_desk().removed(names, kept)
+    }
+}
+
+/// 消してよいと言われたものを、ディスクから消す。返すのは、消したものと、最近使われていたので残したもの。
+/// 消せなかったものは、次の片づけでもう一度消す
+pub fn tidy(disk: &Disk, due: Vec<(bool, String)>, now: i64) -> (Vec<String>, Vec<(String, i64)>) {
+    let (mut gone, mut kept) = (Vec::new(), Vec::new());
+    for (whole, name) in due {
+        match disk.expire(whole, &name, now - KEEP_MS) {
+            Ok(None) => gone.push(name),
+            Ok(Some(used)) => kept.push((name, used)),
+            Err(_) => {}
+        }
+    }
+    (gone, kept)
 }

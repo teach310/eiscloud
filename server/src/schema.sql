@@ -35,20 +35,22 @@ CREATE TABLE items (
   person TEXT NOT NULL,
   fam INTEGER NOT NULL,       -- この版が「家族」だった間に見えていたか
   recovered INTEGER NOT NULL, -- 控えから戻したあと、端末から送り直された版か
-  born INTEGER NOT NULL,      -- いまの中身になったときの rev。送り直された版では、失われる前の番号
+  born INTEGER NOT NULL,      -- いまの版になったときの番号。送り直されても変えない
   was TEXT,                   -- 消した件なら、消した版の ver
+  files INTEGER NOT NULL,     -- この版が使うファイルの数。中身は uses にある
+  known TEXT,                 -- いまの版より前で、家族に最後に見えていた版の ver
   UNIQUE (group_id, id)
 );
 CREATE INDEX items_seq ON items(seq);
 
--- 前の版、消す直前の版（trash）、同時に直して負けた版（lost）
+-- 前の版、消す直前の版（trash。1 は「家族」、2 は「自分だけ」の間に消した）、同時に直して負けた版（lost）
 CREATE TABLE versions (
   n INTEGER PRIMARY KEY,
   group_id TEXT NOT NULL, id TEXT NOT NULL,
   data TEXT NOT NULL, ver TEXT NOT NULL, stamp INTEGER NOT NULL, rev INTEGER NOT NULL,
   device TEXT, person TEXT NOT NULL,
   fam INTEGER NOT NULL, lost INTEGER NOT NULL, trash INTEGER NOT NULL,
-  kept_at INTEGER NOT NULL
+  kept_at INTEGER NOT NULL, files INTEGER NOT NULL
 );
 CREATE INDEX versions_item ON versions(group_id, id);
 CREATE INDEX versions_kept ON versions(kept_at);
@@ -61,3 +63,33 @@ CREATE TABLE ops (
 
 -- どの端末にどのまとまりを渡したか。渡していない端末には「見えなくなった」とも言わない
 CREATE TABLE seen (device TEXT NOT NULL, group_id TEXT NOT NULL, PRIMARY KEY (device, group_id)) WITHOUT ROWID;
+
+-- 預かったファイルと、送りかけのファイル。中身はデータベースの外に、name の名前で置く。
+-- 同じ ID でも、送った人ごとに分ける。ID がもう使われていることを、ほかの人に教えないため
+CREATE TABLE files (
+  n INTEGER PRIMARY KEY,
+  group_id TEXT NOT NULL, id TEXT NOT NULL, person TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  hash TEXT,                  -- 全部届いて確認できるまでは NULL
+  name TEXT NOT NULL UNIQUE,
+  done INTEGER NOT NULL,
+  at INTEGER NOT NULL,        -- 送りかけなら、最後に届いた時。預かったものなら、届いた時か、最後に使われた時
+  UNIQUE (group_id, id, person)
+);
+
+-- 送りかけのファイルの、届いてディスクに書き切った部分
+CREATE TABLE parts (file INTEGER NOT NULL, part INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (file, part)) WITHOUT ROWID;
+
+-- どの版（件と ver）が、どのファイルを使うか。中身がサーバーにないものは file が NULL
+CREATE TABLE uses (
+  group_id TEXT NOT NULL, item TEXT NOT NULL, ver TEXT NOT NULL, pos INTEGER NOT NULL,
+  id TEXT NOT NULL, size INTEGER NOT NULL, hash TEXT NOT NULL, file INTEGER,
+  PRIMARY KEY (group_id, item, ver, pos)
+) WITHOUT ROWID;
+CREATE INDEX uses_file ON uses(file);
+
+-- ディスクにあるが、files にないもの。due = 1 なら、すぐ消す。
+-- 0 なら、控えから戻して記録だけが失われたもの。端末が送り直した件が使っていれば files に戻し、30日たったら消す
+CREATE TABLE strays (
+  name TEXT PRIMARY KEY, whole INTEGER NOT NULL, size INTEGER NOT NULL, at INTEGER NOT NULL, due INTEGER NOT NULL
+) WITHOUT ROWID;
