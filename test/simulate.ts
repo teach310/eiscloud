@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { cpSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { CloudError, NotSavedError, type KeyStore } from '../src/client/index.ts';
 import { MemoryStore } from '../src/client/store.ts';
-import { LIMITS, type Op, type OpResult, type RecoverItem } from '../src/shared/protocol.ts';
+import { type HistoryResponse, LIMITS, type Op, type OpResult, type RecoverItem } from '../src/shared/protocol.ts';
 import { DAY, Device, type Fault, MIN, World, random } from './harness.ts';
 
 const SERVICES = ['notes', 'things'] as const;
@@ -37,6 +39,20 @@ export async function simulate(seed: number, opts: SimOptions): Promise<string> 
   } finally {
     limits.pageRows = pageRows;
     w.end();
+  }
+}
+
+/** 端末の置き場に上限がある端末 */
+class SmallStore extends MemoryStore {
+  constructor(limit: number) {
+    super();
+    const { put, get, keys } = this.bodies;
+    this.bodies.put = async (k, body) => {
+      let total = body.size;
+      for (const key of await keys()) if (key !== k) total += (await get(key))!.size;
+      if (total > limit) throw new DOMException('full', 'QuotaExceededError');
+      return put(k, body);
+    };
   }
 }
 
@@ -93,6 +109,15 @@ class Simulation {
   /** 送信中に全部消した端末の、消す直前の画面。送信はもう出ているので、届いたときはこちらで見る */
   leaving: { store: unknown; screens: Map<string, Set<string>> } | null = null;
 
+  /** 送ったファイルの ID ごとの中身 */
+  readonly texts = new Map<string, string>();
+  /** 「まとまり 中身（token）」ごとの、使っているファイル */
+  readonly uses = new Map<string, string[]>();
+  /** ファイルを取りやめて、書き込みごと取り消したことのあるまとまり。画面の版が1つ前に戻るので、共有は断りすぎてよい */
+  readonly stopped = new Set<string>();
+  /** ファイルの置き場所まで、控えの時点に戻したことがある */
+  lostDisk = false;
+
   constructor(seed: number, opts: SimOptions, w: World) {
     this.opts = opts;
     this.w = w;
@@ -102,9 +127,15 @@ class Simulation {
   async run(): Promise<string> {
     const { w, r, opts } = this;
     this.mergeMs = r.pick([0, MIN]);
+    w.onFile = (person, id, bytes) => {
+      assert.equal(bytes.toString(), this.texts.get(id), `${id} の中身が違う`);
+      assert.ok(this.maySeeFile(person, id), `ファイル ${id} が漏れた`);
+    };
+    if (r.chance(0.3)) this.reopenServer({ limit: 150 + r.int(300) });
     for (const p of [w.person('one'), w.person('two')]) {
       for (let i = 0; i < 2; i++) {
-        const d = await w.device(p, { mergeMs: this.mergeMs });
+        const store = r.chance(0.3) ? new SmallStore(60 + r.int(100)) : new MemoryStore();
+        const d = await w.device(p, { mergeMs: this.mergeMs, store });
         const tab = new Device(w, p, { store: d.store, mergeMs: this.mergeMs });
         await tab.reopen();
         d.skew = tab.skew = r.pick([0, 0, 3 * MIN, -DAY, 400 * DAY]);
@@ -127,30 +158,211 @@ class Simulation {
     const part = Math.floor(opts.steps / (opts.rewind ? 3 : 1));
     await this.go(part);
     if (opts.rewind) {
-      const [saved, again] = [w.backup(), w.backup()];
+      const [saved, again] = [this.backup(), this.backup()];
       await this.go(part);
       if (r.chance(0.5)) await this.settle();
       this.checkReplies();
       mustKeep = await this.onScreens();
-      w.restore(saved);
+      this.restore(saved);
       this.rewound = true;
       this.mayForget = false; // 残っているのがその端末だけかもしれないので、戻したあとは消さない
       this.faults(['none', 'none', 'drop_request', 'drop_reply']);
       await this.go(part);
       if (r.chance(0.5)) {
         // 控えを選び直して、もう一度戻す。前と同じ控えのことも、1回目のあとの控えのこともある
-        const next = r.chance(0.5) ? again : w.backup();
+        const next = r.chance(0.5) ? again : this.backup();
         await this.go(Math.floor(part / 2));
         this.checkReplies();
         mustKeep = await this.onScreens();
-        w.restore(next);
+        this.restore(next);
         await this.go(Math.floor(part / 2));
       }
     }
     await this.settle();
+    await this.assertFiles();
     await this.assertSettled(opts.rewind ? mustKeep : [...this.by.keys()].filter((k) => k.startsWith('tok')));
-    for (const t of ['groups', 'items', 'versions', 'boots']) this.summary.update(JSON.stringify(w.app.db.all(`SELECT * FROM ${t}`)));
+    for (const t of ['groups', 'items', 'versions', 'boots', 'files', 'uses']) this.summary.update(JSON.stringify(w.app.db.all(`SELECT * FROM ${t}`)));
     return this.summary.digest('hex');
+  }
+
+  /** 同じデータベースのまま、サーバーを起動し直す */
+  reopenServer(limits: World['limits'] = this.w.limits): void {
+    this.w.limits = limits;
+    this.w.restore(this.w.backup());
+  }
+  /** ファイルの置き場所も写しておく。戻すときに使うかは、そのとき決める */
+  backup(): { db: string; files: string } {
+    const db = this.w.backup();
+    const files = `${db}-files`;
+    cpSync(join(this.w.dir, 'files'), files, { recursive: true, preserveTimestamps: true });
+    return { db, files };
+  }
+  restore({ db, files }: { db: string; files: string }): void {
+    if (this.r.chance(0.5)) {
+      this.lostDisk = true;
+      rmSync(join(this.w.dir, 'files'), { recursive: true });
+      cpSync(files, join(this.w.dir, 'files'), { recursive: true, preserveTimestamps: true });
+    }
+    this.w.restore(db);
+  }
+
+  // ---- ファイル ----
+
+  /** そのファイルを使う版のどれかが、その人に見えてよいか */
+  maySeeFile(person: string, id: string): boolean {
+    for (const [key, ids] of this.uses) {
+      const [group, token] = key.split(' ') as [string, string];
+      if (ids.includes(id) && (ownerOf(group) === person || this.by.get(token) === person || this.allowed.has(token))) return true;
+    }
+    return false;
+  }
+  /** 新しいファイルと、いまの版が使っているものを混ぜる */
+  async someFiles(d: Device, group: string, id: string): Promise<string[]> {
+    const { r } = this;
+    if (r.chance(0.6)) return [];
+    const out: string[] = [];
+    for (const f of (await flat(SERVICES.map((s) => d.cloud.items(s, group)))).find((i) => i.id === id)?.files ?? []) if (r.chance(0.7)) out.push(f.id);
+    for (let i = r.int(3); i > 0; i--) {
+      const text = `fil${this.n++}x${'.'.repeat(r.pick([0, r.int(8), r.int(40)]))}`.slice(0, r.chance(0.05) ? 0 : undefined);
+      const file = await d.cloud.addFile(group, new Blob([text])).catch((e: unknown) => {
+        if (e instanceof CloudError && e.code === 'device_full') return null;
+        throw e;
+      });
+      if (file === null) continue;
+      this.texts.set(file, text);
+      out.push(file);
+    }
+    return out;
+  }
+  async openSome(d: Device): Promise<void> {
+    const items = (await flat(SERVICES.map((s) => d.cloud.items(s)))).filter((i) => i.files);
+    if (items.length === 0) return;
+    const i = this.r.pick(items);
+    await this.open(d, i.group, this.r.pick(i.files!).id);
+  }
+  async open(d: Device, group: string, id: string): Promise<boolean> {
+    try {
+      const body = await d.cloud.openFile(group, id);
+      assert.equal(await body.text(), this.texts.get(id));
+      return true;
+    } catch (e) {
+      if (e instanceof CloudError && ['no_file', 'offline', 'not_found', 'unregistered', 'server'].includes(e.code)) return false;
+      throw e;
+    }
+  }
+  async stop(d: Device): Promise<void> {
+    const waiting = (await d.cloud.files()).filter((f) => f.state !== 'here');
+    if (waiting.length === 0) return;
+    const f = this.r.pick(waiting);
+    const using = async () => d.store.tx('readonly', async (tx) =>
+      (await tx.all('outbox')).flatMap(({ op }) => (op.kind === 'put' && op.files?.includes(f.id) ? [String(op.data)] : [])));
+    for (const t of await using()) this.mayVanish.add(t);
+    this.stopped.add(f.group);
+    await d.cloud.stopFile(f.group, f.id);
+  }
+  /**
+   * ライブラリを通さずに、サーバーに直接尋ねる。それぞれの人が、サーバーにある全部のファイルを、まとまり、ID、ハッシュまで
+   * 知っているとしても、受け取れるのは、その人の画面、履歴、ゴミ箱に出る版が使うものだけ。出る版のものは、必ず受け取れる。
+   * 見えないものは、自分の件に付けることもできない
+   */
+  probe(): void {
+    const { w } = this;
+    const anyone = this.screens[0]!.person;
+    const usage = w.call('/v1/register', null, { code: w.app.accounts.issueCode(anyone)!.code, name: 'probe' }).body as { key: string };
+    const { used } = w.call('/v1/files/usage', usage.key, {}).body as { used: number };
+    // 預かったものはディスクの上の大きさ、送りかけは申告した大きさ
+    const whole = join(w.dir, 'files', 'whole');
+    const real = readdirSync(whole).reduce((sum, name) => sum + statSync(join(whole, name)).size, 0);
+    const coming = w.app.db.get<{ n: number }>(
+      'SELECT (SELECT coalesce(sum(size), 0) FROM files WHERE done = 0) + (SELECT coalesce(sum(size), 0) FROM strays WHERE whole = 0) AS n',
+    )!.n;
+    assert.equal(used, real + coming, '使っている量の数え方が、実際と違う');
+    const all = w.app.db.all<{ group_id: string; id: string; hash: string; person: string }>('SELECT group_id, id, hash, person FROM files WHERE done = 1');
+    if (all.length === 0) return;
+    const live = w.app.db.all<{ group_id: string; id: string; ver: string }>('SELECT group_id, id, ver FROM items WHERE deleted = 0');
+    const items = w.app.db.all<{ group_id: string; id: string }>('SELECT group_id, id FROM items');
+    const groups = w.app.db.all<{ id: string; owner: string; scope: string }>('SELECT id, owner, scope FROM groups');
+    for (const person of new Set(this.screens.map((d) => d.person))) {
+      const { code } = w.app.accounts.issueCode(person)!;
+      const { key } = w.call('/v1/register', null, { code, name: 'probe' }).body as { key: string };
+      const mine = new Set(groups.filter((g) => g.owner === person || g.scope === 'family').map((g) => g.id));
+      const seen = new Set<string>();
+      for (const { group_id, id, ver } of live) {
+        if (!mine.has(group_id)) continue;
+        for (const f of w.app.db.all<{ id: string; hash: string }>('SELECT id, hash FROM uses WHERE group_id = ? AND item = ? AND ver = ?', group_id, id, ver)) seen.add(`${group_id} ${f.id} ${f.hash}`);
+      }
+      for (const { group_id: group, id } of items) {
+        for (let before: number | null = null; ;) {
+          const page = w.call('/v1/history', key, { group, id, before }).body as HistoryResponse;
+          for (const v of page.versions) for (const f of v.files ?? []) seen.add(`${group} ${f.id} ${f.hash}`);
+          if ((before = page.next) === null) break;
+        }
+      }
+      for (const f of all) {
+        const visible = seen.has(`${f.group_id} ${f.id} ${f.hash}`);
+        const { status } = w.getFile(key, { group: f.group_id, id: f.id, hash: f.hash });
+        assert.equal(status, visible ? 200 : 404, visible ? '見える版のファイルを受け取れない' : '見えないファイルを受け取れた');
+      }
+      const sent = new Set(all.filter((f) => f.person === person).map((f) => `${f.group_id} ${f.id}`));
+      const others = all.filter((f) => mine.has(f.group_id) && !sent.has(`${f.group_id} ${f.id}`) && ![...seen].some((s) => s.startsWith(`${f.group_id} ${f.id} `)));
+      if (others.length === 0) continue;
+      const f = this.r.pick(others);
+      const op: Op = {
+        kind: 'put', uid: w.bytes(16).toString('hex'), group: f.group_id, id: 'probe', at: w.now, base: 0, baseVer: null, data: 0,
+        scope: groups.find((g) => g.id === f.group_id)!.scope as 'private' | 'family', files: [f.id],
+      };
+      const { results } = w.call('/v1/sync', key, { token: null, tab: null, now: w.now, ops: [op] }).body as { results: OpResult[] };
+      assert.equal(results[0]!.status, 'no_file', '見えないファイルを、自分の件に付けられた');
+    }
+  }
+  /** 記録とディスクが、いつも合っている。使っている量は、上限を超えない */
+  checkDisk(): void {
+    const { db } = this.w.app;
+    const dir = join(this.w.dir, 'files');
+    const sizes = (sub: string) => Object.fromEntries(readdirSync(join(dir, sub)).sort().map((n) => [n, statSync(join(dir, sub, n)).size]));
+    const rows = db.all<{ name: string; size: number }>(
+      'SELECT name, size FROM files WHERE done = 1 UNION ALL SELECT name, size FROM strays WHERE whole = 1 ORDER BY name',
+    );
+    assert.deepEqual(sizes('whole'), Object.fromEntries(rows.map((r) => [r.name, r.size])), '記録とディスクが違う');
+    const coming = new Map(db.all<{ name: string; size: number }>('SELECT name, size FROM files WHERE done = 0 UNION ALL SELECT name, size FROM strays WHERE whole = 0').map((r) => [r.name, r.size]));
+    for (const [name, size] of Object.entries(sizes('part'))) assert.ok(size <= (coming.get(name) ?? -1), '記録のない送りかけがある');
+    const used = db.get<{ n: number }>('SELECT (SELECT coalesce(sum(size), 0) FROM files) + (SELECT coalesce(sum(size), 0) FROM strays) AS n')!.n;
+    if (this.w.limits.limit !== undefined && !this.rewound) assert.ok(used <= this.w.limits.limit, '上限を超えた');
+    assert.deepEqual(db.all('SELECT 1 FROM parts WHERE file NOT IN (SELECT n FROM files WHERE done = 0)'), []);
+    assert.deepEqual(db.all('SELECT 1 FROM uses WHERE file IS NOT NULL AND file NOT IN (SELECT n FROM files WHERE done = 1)'), []);
+    assert.deepEqual(db.all(`SELECT 1 FROM uses u WHERE NOT EXISTS (SELECT 1 FROM items i WHERE i.group_id = u.group_id AND i.id = u.item AND i.ver = u.ver)
+      AND NOT EXISTS (SELECT 1 FROM versions v WHERE v.group_id = u.group_id AND v.id = u.item AND v.ver = u.ver)`), [], '版のない記録が残っている');
+  }
+  /** 全部つないだあと。見える件のファイルは、どの端末でも開けて、中身が同じ */
+  async assertFiles(): Promise<void> {
+    const holders = new Set<string>();
+    for (const d of this.screens) {
+      const groups = new Set(await d.groups());
+      const [files, held] = await d.store.tx('readonly', async (tx) => [await tx.all('files'), await tx.all('held')] as const);
+      for (const f of files) {
+        assert.ok(!f.gone && f.state !== 'adding' && f.lost === null, '片づいていないファイルがある');
+        const holding = held.some((h) => h.group === f.group && h.files?.includes(f.id));
+        assert.ok(groups.has(f.group) || holding, `見えないまとまりのファイルが端末に残っている ${JSON.stringify([d.person, f, held])}`);
+        if (f.state === 'here' && groups.has(f.group)) holders.add(f.id);
+      }
+      const bodies = new Set(files.map((f) => f.body));
+      for (const k of await d.store.bodies.keys()) assert.ok(bodies.has(k.slice(0, k.lastIndexOf('#'))), '使っていない中身が端末に残っている');
+    }
+    for (const d of this.screens) {
+      const { fault } = d;
+      d.fault = () => 'none';
+      for (const i of await flat(SERVICES.map((s) => d.cloud.items(s)))) {
+        assert.deepEqual((i.files ?? []).map((f) => f.id), this.uses.get(`${i.group} ${String(i.data)}`) ?? [], '件の使うファイルが違う');
+        for (const f of i.files ?? []) {
+          if (f.missing) assert.ok(this.lostDisk && !holders.has(f.id), `${f.id} の中身を持つ端末があるのに、サーバーにない`);
+          else assert.ok(await this.open(d, i.group, f.id), `${f.id} を開けない`);
+        }
+      }
+      d.fault = fault;
+    }
+    // 履歴とゴミ箱の版のファイルも、預かったなら取り出せる（中身がないのは、置き場所ごと戻したときだけ）
+    const missing = this.w.app.db.all('SELECT 1 FROM uses WHERE file IS NULL');
+    if (!this.lostDisk) assert.deepEqual(missing, []);
   }
 
   faults(kinds: Fault[]): void {
@@ -197,7 +409,7 @@ class Simulation {
         // 断りすぎない。断るのは、押した画面になかった中身が本当にあるときだけ（控えから戻したあとは、それだけで断ることがある）。
         // 断った返事が届かず、同じ共有がもう一度来たら、前と同じ結果を返すだけなので見ない。
         // ここで例外を投げると、端末には「つながらない」と見えてしまうので、記録しておいて、あとで調べる
-        if (op.kind === 'share' && results[i]!.status === 'unseen' && !this.rewound && !this.refused.has(op.uid)) {
+        if (op.kind === 'share' && results[i]!.status === 'unseen' && !this.rewound && !this.refused.has(op.uid) && !this.stopped.has(op.group)) {
           this.refused.add(op.uid);
           const atPress = this.pressed.get(d.store)?.get(op.group) ?? new Set();
           const live = this.w.app.db.all<{ data: string }>('SELECT data FROM items WHERE group_id = ? AND deleted = 0', op.group);
@@ -219,14 +431,17 @@ class Simulation {
       });
     };
   }
-  checkReplies(): void {
+  checkReplies(probe = true): void {
     assert.deepEqual(this.tooStrict, [], '押した画面にある中身だけなのに、共有を断った');
+    this.checkDisk();
+    if (probe) this.probe();
     for (const { person, path, text: raw } of this.w.replies.splice(0)) {
       this.summary.update(raw);
       const text = raw.replace(SIGNATURE, '$1');
       const made = (v: string) => this.inGroups.has(v);
       const mine = (v: string) => this.by.get(v) === person || [...this.inGroups.get(v)!].some((g) => ownerOf(g) === person);
       for (const v of [...(text.match(TOKEN) ?? []), ...(text.match(ITEM) ?? [])].filter(made)) assert.ok(this.allowed.has(v) || mine(v), `${path}: ${v} が漏れた`);
+      for (const f of (text.match(/[0-9a-f]{32}/g) ?? []).filter((v) => this.texts.has(v))) assert.ok(this.maySeeFile(person, f), `${path}: ファイルの ID が漏れた`);
       for (const g of text.match(GROUP) ?? []) assert.ok(ownerOf(g) === person || this.allowed.has(g), `${path}: まとまりの ID が漏れた`);
     }
   }
@@ -249,12 +464,15 @@ class Simulation {
       d.store.tx('readonly', async (tx) => (await tx.all('outbox')).flatMap(({ op }) => (op.kind === 'put' ? [String(op.data)] : [])));
     const before = await waiting();
     const token = this.make('tok', d, group);
+    this.mayVanish.add(token);
+    const files = await this.someFiles(d, group, id);
+    this.uses.set(`${group} ${token}`, files);
     // 「家族」で作ろうとして失敗し、送り直した場合は、作ったときに ID が分からず、まだ記録していない
     const views = await flat(SERVICES.map((s) => d.cloud.groups(s)));
     if (!this.pressed.get(d.store)?.has(group) && views.some((v) => v.group === group && v.scope === 'family')) this.press(d, group, new Set());
     this.wrote(d, group, id, token);
-    this.mayVanish.add(token);
-    await d.put(group, id, token);
+    this.w.now += 11;
+    await d.cloud.write((x) => x.put(group, id, token, files));
     this.show(d, `${group}/${id}/${token}`);
     this.mayVanish.delete(token); // ここまで来たら「書けた」と返している
     const after = new Set(await waiting());
@@ -266,7 +484,10 @@ class Simulation {
     if (scope === 'private') this.pressed.get(d.store)?.delete(group);
   }
   async sync(d: Device): Promise<void> {
-    if ((await d.cloud.sync()) !== 'unregistered') return;
+    if ((await d.cloud.sync()) !== 'unregistered') {
+      if (this.r.chance(0.6)) await d.cloud.sendFiles();
+      return;
+    }
     // 端末の全消しや、控えから戻したことで、登録がなくなっていた
     await this.quietly(d, () => d.register());
   }
@@ -322,7 +543,11 @@ class Simulation {
       await this.rescue(d, views);
     } else if (roll < 83 && this.mayForget) {
       await this.forget(d);
-    } else if (this.opts.longGaps && roll < 85) {
+    } else if (roll < 85 && this.r.chance(0.7)) {
+      await (this.r.chance(0.8) ? this.openSome(d) : this.stop(d));
+    } else if (roll < 86) {
+      this.reopenServer();
+    } else if (this.opts.longGaps && roll < 88) {
       w.now += r.int(45) * DAY;
       w.app.room.sweep();
     } else {
@@ -347,12 +572,21 @@ class Simulation {
     if (!h) return;
     const token = String(h.data);
     const at = views.find((x) => x.group === h.group);
-    if (h.reason === 'scope_changed' && at) {
+    if ((h.reason === 'scope_changed' || h.reason === 'no_file') && at) {
       this.wrote(d, h.group, h.id, token);
       await this.resend(token, () => d.cloud.resendHeld(h.k, at.scope));
     } else if (h.reason === 'not_found') {
       await this.resend(token, async () => {
-        const fresh = await d.cloud.saveHeldAsNew(h.k);
+        const kept: string[] = [];
+        const fresh = await d.cloud.saveHeldAsNew(h.k, (data, ids) => {
+          for (const [from, to] of ids) {
+            if (to === null) continue;
+            this.texts.set(to, this.texts.get(from)!);
+            kept.push(to);
+          }
+          return data;
+        });
+        this.uses.set(`${fresh} ${token}`, kept);
         this.groups.push(fresh);
         for (const v of [token, h.id]) this.inGroups.get(v)!.add(fresh);
       });
@@ -390,7 +624,7 @@ class Simulation {
           if (e instanceof NotSavedError && r.chance(0.5)) await e.retry().catch(() => undefined);
           else if (e.code === 'unregistered') await this.sync(d);
         }
-        this.checkReplies();
+        this.checkReplies(i % 5 === 0);
       }
       d.offline = false;
     }
@@ -398,7 +632,13 @@ class Simulation {
   async settle(): Promise<void> {
     const faults = this.screens.map((d) => d.fault);
     for (const d of this.screens) d.fault = () => 'none';
-    for (let i = 0; i < 4; i++) for (const d of this.screens) await this.sync(d);
+    if (this.w.limits.limit !== undefined) this.reopenServer({}); // 場所を足した
+    for (let i = 0; i < 4; i++) {
+      for (const d of this.screens) {
+        await this.sync(d);
+        assert.equal(await d.cloud.sendFiles(), 'ok');
+      }
+    }
     this.checkReplies();
     this.screens.forEach((d, i) => (d.fault = faults[i]!));
   }
