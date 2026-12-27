@@ -12,6 +12,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Sleep, sleep};
 
+use crate::accounts::Caller;
+
 /// 書いた分を、相手が少しも読まない時間の上限。少しでも読めば、数え直す
 const UNREAD: Duration = Duration::from_secs(30);
 
@@ -60,14 +62,58 @@ impl AsyncWrite for Patient {
     }
 }
 
-/// メモリに持つ、本文と返事の量の上限。1台の端末の分と、全部の分
-const PER_DEVICE: usize = 8 * 1024 * 1024;
-const TOTAL: usize = 32 * 1024 * 1024;
+/// 1つの接続がメモリに持つ量が、これ以下なら「小さい」と数える。ふだんの同期は、これに収まる
+const SMALL: usize = 64 * 1024;
+
+/// メモリに持つ量の上限。小さいものと大きいものを別に数える。
+/// 大きいものを持ったまま止まる相手がいても、小さな同期は続けられる。1人では、どちらも使い切れない
+struct Limits {
+    device: usize,
+    person: usize,
+    total: usize,
+}
+const SMALLS: Limits = Limits { device: 1024 * 1024, person: 2 * 1024 * 1024, total: 8 * 1024 * 1024 };
+const LARGES: Limits = Limits { device: 8 * 1024 * 1024, person: 12 * 1024 * 1024, total: 32 * 1024 * 1024 };
 
 #[derive(Default)]
-struct Held {
+struct Pool {
     total: usize,
-    devices: HashMap<String, usize>,
+    /// 端末と人の ID ごと
+    each: HashMap<String, usize>,
+}
+impl Pool {
+    fn take(&mut self, who: &Caller, size: usize, limits: &Limits) -> bool {
+        let has = |id: &str| self.each.get(id).copied().unwrap_or(0) + size;
+        if self.total + size > limits.total || has(&who.device) > limits.device || has(&who.person) > limits.person {
+            return false;
+        }
+        self.total += size;
+        for id in [&who.device, &who.person] {
+            *self.each.entry(id.clone()).or_default() += size;
+        }
+        true
+    }
+    fn give(&mut self, who: &Caller, size: usize) {
+        self.total = self.total.saturating_sub(size);
+        for id in [&who.device, &who.person] {
+            if let Some(n) = self.each.get_mut(id) {
+                *n = n.saturating_sub(size);
+                if *n == 0 {
+                    self.each.remove(id);
+                }
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct Held {
+    small: Pool,
+    large: Pool,
+}
+impl Held {
+    fn of(&mut self, size: usize) -> (&mut Pool, &'static Limits) {
+        if size <= SMALL { (&mut self.small, &SMALLS) } else { (&mut self.large, &LARGES) }
+    }
 }
 #[derive(Clone, Default)]
 pub struct Budget(Arc<Mutex<Held>>);
@@ -75,44 +121,41 @@ pub struct Budget(Arc<Mutex<Held>>);
 /// メモリに持っている分。捨てると返る
 pub struct Claim {
     budget: Budget,
-    device: String,
+    who: Caller,
     size: usize,
 }
 impl Budget {
     fn with<T>(&self, f: impl FnOnce(&mut Held) -> T) -> T {
         f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
-    pub fn claim(&self, device: &str) -> Claim {
-        Claim { budget: self.clone(), device: device.into(), size: 0 }
+    pub fn claim(&self, who: &Caller) -> Claim {
+        Claim { budget: self.clone(), who: who.clone(), size: 0 }
     }
 }
 impl Claim {
-    /// 上限を超えるなら、何もせずに false
+    /// 上限を超えるなら、増やさずに false
     pub fn grow(&mut self, more: usize) -> bool {
+        let (who, old, new) = (&self.who, self.size, self.size + more);
         let grown = self.budget.with(|held| {
-            let mine = held.devices.get(&self.device).copied().unwrap_or(0);
-            if held.total + more > TOTAL || mine + more > PER_DEVICE {
-                return false;
+            held.of(old).0.give(who, old);
+            let (pool, limits) = held.of(new);
+            if pool.take(who, new, limits) {
+                return true;
             }
-            held.total += more;
-            held.devices.insert(self.device.clone(), mine + more);
-            true
+            // 前の分は、いま返したばかりなので、必ず入る
+            let (pool, limits) = held.of(old);
+            pool.take(who, old, limits);
+            false
         });
-        self.size += if grown { more } else { 0 };
+        if grown {
+            self.size = new;
+        }
         grown
     }
 }
 impl Drop for Claim {
     fn drop(&mut self) {
-        self.budget.with(|held| {
-            held.total -= self.size;
-            if let Some(mine) = held.devices.get_mut(&self.device) {
-                *mine -= self.size;
-                if *mine == 0 {
-                    held.devices.remove(&self.device);
-                }
-            }
-        });
+        self.budget.with(|held| held.of(self.size).0.give(&self.who, self.size));
     }
 }
 
@@ -131,20 +174,35 @@ pub fn counted(body: Vec<u8>, claim: Claim) -> Bytes {
 mod tests {
     use super::*;
 
+    fn who(device: &str, person: &str) -> Caller {
+        Caller { person: person.into(), device: device.into(), screen: device.into(), admin: false }
+    }
+
     #[test]
-    fn 持てる量は端末ごとと全部で決まり_捨てると返る() {
+    fn 一人が大きいものを持ち続けても_ほかの人は続けられ_捨てると返る() {
         let budget = Budget::default();
-        let mut a = budget.claim("a");
-        assert!(a.grow(PER_DEVICE));
-        assert!(!a.grow(1) && !budget.claim("a").grow(1));
-        let mut others: Vec<Claim> = (0..3).map(|n| budget.claim(&n.to_string())).collect();
-        assert!(others.iter_mut().all(|c| c.grow(PER_DEVICE)));
-        assert!(!budget.claim("b").grow(1));
-        let body = counted(vec![1, 2], a);
-        assert!(!budget.claim("b").grow(1));
+        let mut held = Vec::new();
+        for n in 0..40 {
+            for size in [2 * 1024 * 1024, SMALL] {
+                let mut c = budget.claim(&who(&format!("a{}", n % 8), "a"));
+                if c.grow(size) {
+                    held.push(c);
+                }
+            }
+        }
+        assert!(budget.with(|h| h.large.total == LARGES.person && h.small.total == SMALLS.person));
+        // 本人は断られ、ほかの人は、小さいものも大きいものも持てる
+        assert!(!budget.claim(&who("a9", "a")).grow(1));
+        let mut other = budget.claim(&who("b", "two"));
+        assert!(other.grow(1) && other.grow(LARGES.device - 1) && !other.grow(1));
+        // 断られても、前の分はそのまま
+        assert!(budget.with(|h| !h.small.each.contains_key("b") && h.large.each.get("b") == Some(&LARGES.device)));
+        assert!(budget.claim(&who("b", "two")).grow(SMALL));
+        let body = counted(vec![1, 2], other);
+        assert!(!budget.claim(&who("b", "two")).grow(SMALL + 1));
         drop(body);
-        assert!(budget.claim("b").grow(1));
-        drop(others);
-        assert!(budget.with(|held| held.total == 0 && held.devices.is_empty()));
+        assert!(budget.claim(&who("b", "two")).grow(SMALL + 1));
+        drop(held);
+        assert!(budget.with(|h| h.small.total + h.large.total == 0 && h.small.each.is_empty() && h.large.each.is_empty()));
     }
 }

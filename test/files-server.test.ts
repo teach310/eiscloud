@@ -155,9 +155,15 @@ test('どこで強制終了しても、「預かった」と返したファイ�
       for (const f of await cloud.files(g)) if (f.state === 'here') accepted.add(f.id);
     }
     await dead;
-    const parts = inspect.get<{ n: number }>('SELECT count(*) AS n FROM parts')!.n;
+    const parts = () => inspect.all<{ name: string; size: number; n: number }>('SELECT name, size, count(*) AS n FROM files JOIN parts ON file = files.n GROUP BY files.n');
+    const before = parts();
     ({ child } = await serve(s.db, s.port, ENV));
-    assert.ok(inspect.get<{ n: number }>('SELECT count(*) AS n FROM parts')!.n >= parts, '届いた部分を忘れた');
+    const left = new Map(parts().map((p) => [p.name, p.n]));
+    for (const p of before) {
+      if ((left.get(p.name) ?? 0) >= p.n) continue;
+      // 全部届いて名前を変えたあと、記録する前に止まった。中身は丸ごと残っているので、送り直さなくてよい
+      assert.ok(p.n === Math.ceil(p.size / PART) && inspect.get('SELECT 1 FROM strays WHERE whole = 1 AND due = 0 AND size = ?', p.size), '届いた部分を忘れた');
+    }
     const check = await Cloud.open({ url: s.url, store: new MemoryStore() });
     await check.register(cli(s.db, 'code', s.owner), 'checker');
     assert.equal(await check.sync(), 'ok');
@@ -376,5 +382,51 @@ test('渡している途中で「自分だけ」に戻したら、残りは渡�
   });
   assert.ok(got < all.length - PART, String(got));
   assert.equal((await s.get(other, at, hashOf(all))).status, 404);
+  await kill(s.child, 'SIGTERM');
+});
+
+test('本文の最後を残して止める人がいても、ほかの人の同期とファイルは待たされない', { timeout: 60_000 }, async () => {
+  const s = await start();
+  const key = await s.join(s.owner);
+  await s.sync(key, { uid: 'g', kind: 'group', group: s.group, service: 'things' });
+  const theirs = `${s.member}.${'b'.repeat(32)}`;
+  const stuck: Socket[] = [];
+  const statuses: string[] = [];
+  const hold = (head: string, size: number): void => {
+    const c = connect(s.port, '127.0.0.1', () => {
+      c.write(`${head}content-length: ${size}\r\n\r\n`);
+      c.write(Buffer.alloc(size - 3, 32));
+    });
+    c.on('error', () => undefined);
+    c.on('data', (d) => statuses.push(d.toString().slice(9, 12)));
+    stuck.push(c);
+  };
+  for (let d = 0; d < 4; d++) {
+    const bad = await s.join(s.member);
+    if (d === 0) await s.sync(bad, { uid: 'g', kind: 'group', group: theirs, service: 'things' });
+    const file = { group: theirs, id: id(50 + d) };
+    await s.post('/v1/files/begin', bad, { ...file, size: 1000, hash: null, lost: null });
+    const auth = `host: x\r\nauthorization: Bearer ${bad}\r\n`;
+    // 大きい本文と、小さい本文と、ファイルの部分
+    for (let i = 0; i < 3; i++) hold(`POST /v1/sync HTTP/1.1\r\n${auth}`, 2 * 1024 * 1024);
+    for (let i = 0; i < 3; i++) hold(`POST /v1/sync HTTP/1.1\r\n${auth}`, 60_000);
+    const more = Object.entries(partHeaders(bad, file, 0, sha('x'))).slice(1).map(([k, v]) => `${k}: ${v}\r\n`).join('');
+    for (let i = 0; i < 2; i++) hold(`POST /v1/files/part HTTP/1.1\r\n${auth}${more}`, 1000);
+  }
+  await wait(1000);
+  assert.ok(stuck.filter((c) => !c.destroyed).length > 8, 'つながったまま止まっている接続がない');
+  assert.ok(rss(s.child.pid!) < 45);
+  const all = randomBytes(PART + 10);
+  for (let i = 0; i < 5; i++) {
+    const started = Date.now();
+    assert.deepEqual(await s.sync(key, { uid: `s${i}`, kind: 'put', group: s.group, id: `s${i}`, scope: 'private', data: i }), ['ok']);
+    assert.deepEqual(await s.sync(key, { uid: `b${i}`, kind: 'put', group: s.group, id: `b${i}`, scope: 'private', data: 'x'.repeat(200_000) }), ['ok']);
+    await s.upload(key, { group: s.group, id: id(i) }, all);
+    assert.ok(Date.now() - started < 2000);
+    await wait(200);
+  }
+  // 断られるのは、止めている本人だけ
+  assert.ok(statuses.length > 0 && statuses.every((x) => x === '503'), statuses.join());
+  for (const c of stuck) c.destroy();
   await kill(s.child, 'SIGTERM');
 });

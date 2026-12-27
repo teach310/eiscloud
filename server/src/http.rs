@@ -185,7 +185,7 @@ async fn respond(server: &Arc<Server>, req: &mut Request<Incoming>, read: &mut b
     let key = authorization.clone();
     let Some(me) = server.worker.run(move |app| app.caller(key.as_deref())).await? else { return Ok(Reply::unauthorized().into()) };
     if req.method() == Method::GET && route == FILE_GET {
-        return send_file(server, req.headers(), authorization).await;
+        return send_file(server, &me, req.headers(), authorization).await;
     }
     if !post {
         return Ok(Reply::not_found().into());
@@ -193,7 +193,7 @@ async fn respond(server: &Arc<Server>, req: &mut Request<Incoming>, read: &mut b
     if route == FILE_PART {
         return Ok(receive_part(server, req, read, &me, authorization).await?.into());
     }
-    let mut claim = server.budget.claim(&me.device);
+    let mut claim = server.budget.claim(&me);
     let body = match read_all(req.body_mut(), declared, BODY_BYTES, Some(&mut claim)).await {
         Ok(body) => {
             *read = true;
@@ -219,7 +219,7 @@ async fn respond(server: &Arc<Server>, req: &mut Request<Incoming>, read: &mut b
         server.tidy().await?;
     }
     // 変更はもう入っている。返事だけを断っても、端末が同じものを送り直せば、同じ結果になる
-    let mut claim = server.budget.claim(&me.device);
+    let mut claim = server.budget.claim(&me);
     if !claim.grow(reply.body.len()) {
         return Ok(Reply::error(503, "busy").into());
     }
@@ -268,6 +268,10 @@ async fn receive_part(
         Some(Err(e)) => return stopped(Stopped::Disk(e)),
         None => return Ok(Reply::busy()),
     };
+    let mut claim = server.budget.claim(me);
+    if !claim.grow(WRITE_BYTES.min(usize::try_from(len).unwrap_or(WRITE_BYTES))) {
+        return Ok(Reply::error(503, "busy"));
+    }
     let mut buffer = Vec::with_capacity(WRITE_BYTES);
     loop {
         let chunk = match next(req.body_mut()).await {
@@ -348,7 +352,7 @@ fn range(header: Option<&str>, size: i64) -> Result<Option<(i64, i64)>, ()> {
     }
 }
 
-async fn send_file(server: &Arc<Server>, headers: &HeaderMap, authorization: Option<String>) -> Result<Answer, Failed> {
+async fn send_file(server: &Arc<Server>, me: &Caller, headers: &HeaderMap, authorization: Option<String>) -> Result<Answer, Failed> {
     let Some((key, hash)) = file_headers(headers) else { return Ok(Reply::not_found().into()) };
     let look = Look { key, hash, authorization };
     let found = match look.look(server).await? {
@@ -386,8 +390,13 @@ async fn send_file(server: &Arc<Server>, headers: &HeaderMap, authorization: Opt
         }
     };
     let (chunks, body) = mpsc::channel(1);
+    // 読んでいる分、待っている分、送っている分
+    let mut claim = server.budget.claim(me);
+    if !claim.grow(usize::try_from((3 * READ_BYTES).min(to - from)).unwrap_or(0)) {
+        return Ok(Reply::error(503, "busy").into());
+    }
     if from < to {
-        tokio::spawn(read_file(server.clone(), look, Arc::new(file), from, to, chunks));
+        tokio::spawn(read_file(server.clone(), look, Arc::new(file), from, to, chunks, claim));
     }
     Ok(Answer::File { body: Outgoing::File { chunks: body, left: (to - from).unsigned_abs() }, status, headers: out })
 }
@@ -403,7 +412,15 @@ impl Look {
     }
 }
 /// 相手が読む速さに合わせて、少しずつ読む。相手が切ると、送り先がなくなって終わる
-async fn read_file(server: Arc<Server>, look: Look, file: Arc<File>, from: i64, to: i64, chunks: mpsc::Sender<io::Result<Bytes>>) {
+async fn read_file(
+    server: Arc<Server>,
+    look: Look,
+    file: Arc<File>,
+    from: i64,
+    to: i64,
+    chunks: mpsc::Sender<io::Result<Bytes>>,
+    _claim: Claim,
+) {
     let mut at = from;
     let mut checked = from;
     while at < to {
