@@ -1,3 +1,81 @@
 # eiscloud
 
 iCloud のように使える、自宅サーバー。どのサービス（ファイル置き場、メモなど）のデータも預かり、自分の端末どうしと家族の間でそろえる。
+
+このリポジトリにあるのは、その中心の「データの部屋」。画面はない。
+
+- **サーバー**（`src/server/`）：人と端末の登録、データの保存、同期、共有、履歴とゴミ箱
+- **端末側のライブラリ**（`src/client/`）：ブラウザで動く。オフラインで書いた分をためて、つながったら送る
+- **やりとりの型と上限**（`src/shared/`）：両方が使う
+
+## しくみ
+
+- 預かる単位は**1件**。中身はサービスが決める JSON で、クラウドは意味を知らない。新しいサービスを足しても、クラウドは直さなくてよい
+- 件は必ず1つの**まとまり**に入る。まとまりが、サービス名、持ち主、「自分だけ（`private`）」か「家族（`family`）」かを持つ。メモなら、メモ1つがまとまり、メモの本文と各行がその中の件になる
+- 同じ件を2台で直したら、あとから書いた方を表示し、負けた方は履歴に残す。片方が消し、片方が直したら、残す
+- 前の版と消したものは30日間残り、戻せる
+- サーバーを控えの古い時点に戻しても、端末がつなぐと、足りない分が端末からサーバーに戻る
+
+設計の決まりは [docs/design.md](docs/design.md) にある。
+
+## サーバーを動かす
+
+Node 24 が要る。ビルドはない。サーバーの実行に外部のパッケージは使わない。
+
+```sh
+npm run cli -- person add <名前> --admin   # 最初の持ち主を作る。ID が出る
+npm run cli -- code <人のID>               # 端末の登録番号を出す（10分間、1回だけ使える）
+npm start                                  # http://127.0.0.1:8787 で待つ
+```
+
+| 環境変数 | 意味 | 既定 |
+|---|---|---|
+| `EISCLOUD_DB` | データベースの場所 | `./data/eiscloud.db` |
+| `EISCLOUD_HOST` | 待ち受ける場所 | `127.0.0.1` |
+| `EISCLOUD_PORT` | ポート | `8787` |
+
+ほかのコマンド（端末の一覧、外す、など）は `npm run cli` で出る。サーバーを動かしたまま使える。
+
+データベースを写すときは、ファイルをそのままコピーせず、SQLite の `VACUUM INTO` か backup の機能を使う。戻すときはサーバーを止め、ファイルを置き換え（`-wal` と `-shm` は消す）、起動する。特別な操作は要らない。控えのあとに外した端末は登録が復活するので、もう一度外す。
+
+## サービスから使う
+
+ページは、クラウドと同じ場所（同じホストとポート）から出す。
+
+```ts
+import { Cloud } from 'eiscloud/client';
+
+const cloud = await Cloud.open();
+if (!cloud.person) await cloud.register(code, 'わたしの端末'); // 端末ごとに1回だけ
+cloud.onChange(draw);
+cloud.start(); // 開いている間、定期的に同期する
+
+const memo = await cloud.write((w) => {
+  const g = w.createGroup('notes', 'private');
+  w.put(g, 'memo', { title: '買うもの' });
+  w.put(g, 'line1', { parent: 'memo', order: 'a', text: '牛乳' });
+  return g;
+});
+await cloud.write((w) => w.share(memo, 'family'));
+const lines = await cloud.items('notes', memo);
+```
+
+- `write` は、つながっていなくても成功する。送れていない変更の数は `pendingCount()`
+- **送れなかった分**：オフラインで書いている間に、ほかの端末で共有が切り替わることがある。そのとき、書いた分はクラウドに入れず、端末に残す。`held()` で件数と中身を取り、本人に選んでもらう
+  - `scope_changed`（「自分だけ」のつもりで書いたが、いまは「家族」）：`resendHeld(key, 'family')` か `discardHeld(key)`
+  - `not_found`（まとまりが見えなくなった）：`saveHeldAsNew(key)` か `discardHeld(key)`
+- `history` / `trash` / `restore`：前の版と、消したもの。つながっているときだけ見られる。`ownerOnly` が付いた版は、家族には見えていない。家族のまとまりに戻すと見えるようになるので、戻す前に本人に伝える
+- 親を消した件の子が、別の端末の直しで残ることがある。親のない件を見つけたときの見せ方は、サービスが決める
+
+**オンラインだけの動き**（`Cloud.open({ mode: 'online' })`）：Tailscale のない端末が、家の中の http のページから使うときのもの。端末には鍵だけを残す。`write` は、サーバーが受け取るまで待つ。だめなら `NotSavedError` を投げる。`maybeSaved` が `true` なら、届いたかどうか分からない。`retry()` で送り直せば、二重にならない。
+
+## 開発
+
+```sh
+npm ci
+npx playwright-core install chromium   # ブラウザのテストに使う
+npm run typecheck
+npm test                               # 1分ほど
+npm run test:long -- --minutes 30      # 長いランダム試験
+npm run test:long -- --seed 123        # 同じ種でもう一度
+```
