@@ -574,3 +574,54 @@ test('負けて履歴に入った自分の書き込みが、別の端末の削�
   assert.equal((await phone.view())[`${g}/x`], 'SECRET');
   w.end();
 });
+
+test('負けた自分の版が生き返ったことを知らずに消しても、生き返った版は残る', async () => {
+  const { w, phone, mac, pc, g } = await mine();
+  await phone.put(g, 'x', 'A1');
+  await mac.put(g, 'x', 'B1');
+  for (const d of [mac, phone]) await d.sync();
+  assert.equal((await phone.view())[`${g}/x`], 'B1');
+  await mac.remove(g, 'x');
+  await phone.remove(g, 'x');
+  for (const d of [mac, phone, mac]) await d.sync();
+  for (const d of [phone, mac]) assert.deepEqual(await d.view(), { [`${g}/x`]: 'A1' });
+  // A1 を見ていない pc が、上から書いて、それを消した。A1 はまた残る
+  await pc.put(g, 'x', 'C1');
+  await pc.remove(g, 'x');
+  for (const d of [pc, phone]) await d.sync();
+  for (const d of [phone, pc]) assert.deepEqual(await d.view(), { [`${g}/x`]: 'A1' });
+  w.end();
+});
+
+test('取りやめた共有のお知らせは、別の端末で共有されたら消え、また「自分だけ」に戻しても出ない', async () => {
+  const { w, phone, mac, g } = await mine();
+  await mac.put(g, 'n', 'unseen');
+  await mac.sync();
+  await phone.share(g, 'family');
+  await phone.sync();
+  assert.deepEqual(await phone.cloud.blockedShares(), [g]);
+  await mac.share(g, 'family');
+  for (const d of [mac, phone]) await d.sync();
+  assert.deepEqual(await phone.cloud.blockedShares(), []);
+  await mac.share(g, 'private');
+  for (const d of [mac, phone]) await d.sync();
+  assert.deepEqual(await phone.cloud.blockedShares(), []);
+  w.end();
+});
+
+test('「自分だけ」の間に消した件の印は、その件を消そうとした家族への返事に入らない', async () => {
+  const { w, phone, other, g } = await mine();
+  await phone.share(g, 'family');
+  for (const d of [phone, other]) await d.sync();
+  await phone.share(g, 'private');
+  await phone.put(g, 'x', 'SECRET');
+  await phone.remove(g, 'x');
+  await phone.share(g, 'family');
+  await phone.sync();
+  await other.remove(g, 'x');
+  const since = w.replies.length;
+  await other.sync();
+  assertNever(w, other.person, ['"deleted"', '"x"'], since);
+  assert.deepEqual(await other.view(), {});
+  w.end();
+});

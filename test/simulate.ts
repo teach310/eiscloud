@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { CloudError, NotSavedError, type KeyStore } from '../src/client/index.ts';
 import { MemoryStore } from '../src/client/store.ts';
-import type { Op, OpResult } from '../src/shared/protocol.ts';
+import { LIMITS, type Op, type OpResult, type RecoverItem } from '../src/shared/protocol.ts';
 import { DAY, Device, type Fault, MIN, World, random } from './harness.ts';
 
 const SERVICES = ['notes', 'things'] as const;
@@ -14,7 +14,7 @@ export interface SimOptions {
   steps: number;
   /** 何日も時間を飛ばす。30日で消えるものが出るので、「書いたものが全部どこかにある」は見ない */
   longGaps?: boolean;
-  /** 途中で、サーバーを控えの時点に戻す */
+  /** 途中で、サーバーを控えの時点に戻す。半分は2回戻す */
   rewind?: boolean;
 }
 
@@ -24,12 +24,16 @@ export interface SimOptions {
  */
 export async function simulate(seed: number, opts: SimOptions): Promise<string> {
   const w = new World(random(seed ^ 0x5bd1e995).bytes); // ID と鍵も種から作る。並び順が ID で決まる所がある
+  const limits: { pageRows: number } = LIMITS;
+  const { pageRows } = limits;
+  if (seed % 2 === 0) limits.pageRows = 3; // 受け取りが何ページにも分かれる場合
   try {
     return await new Simulation(seed, opts, w).run();
   } catch (e) {
     const flags = `${opts.longGaps ? ' --gaps' : ''}${opts.rewind ? ' --rewind' : ''} --steps ${opts.steps}`;
     throw new Error(`種 ${seed} で失敗（再現: npm run test:long -- --seed ${seed}${flags}）`, { cause: e });
   } finally {
+    limits.pageRows = pageRows;
     w.end();
   }
 }
@@ -55,16 +59,26 @@ class Simulation {
   readonly inGroups = new Map<string, Set<string>>();
   /** 「送れなかった分」を、本人が送り直した・新しい件にした回数 */
   readonly resent = new Map<string, number>();
+  /** そのうち、オンラインだけの画面で、届いたか分からない返事だった回数。手元にも残るので、もう一度送れる */
+  readonly unsure = new Map<string, number>();
   /** なくなってよい中身：まとめで置き換えた、本人が端末から全部消した、「書けていない」と返した */
   readonly mayVanish = new Set<string>();
+
+  /** 画面（store）ごとの、これまでに出たことのある中身 */
+  readonly shown = new Map<unknown, Set<string>>();
+  /** 利用者が消した件の中身のうち、消した画面に出たことのあるもの。直しが断られて、削除だけが前の版に届くこともある */
+  readonly removed = new Set<string>();
 
   /**
    * 家族に見えてよいもの。サーバーの表は使わず、利用者の画面と操作だけから決める。
    * 1. 持ち主が「家族にする」を押したとき画面にあり、それがサーバーに届いたときにも画面にあった中身
    *    （押したあと、届く前に、押した画面で書いた分も、届いたとき画面にあれば入る）
-   * 2. すでに「家族」のまとまりに、「家族」の画面で書いた中身
+   * 2. すでに「家族」のまとまりに、「家族」の画面で書いた中身。控えから戻したあとの送り直しも同じ。
+   *    （控えでは「家族」で、「自分だけ」に戻したことを、サーバーも書いた端末もまだ知らない場合に起きる）
    */
   readonly allowed = new Set<string>();
+  /** 「家族」の画面で書いた中身 */
+  readonly meant = new Set<string>();
   /** 押したが、まだ届いていない「家族にする」。画面（store）とまとまりごとに、押したとき画面にあったもの */
   readonly pressed = new Map<unknown, Map<string, Set<string>>>();
 
@@ -105,7 +119,7 @@ class Simulation {
     const part = Math.floor(opts.steps / (opts.rewind ? 3 : 1));
     await this.go(part);
     if (opts.rewind) {
-      const saved = w.backup();
+      const [saved, again] = [w.backup(), w.backup()];
       await this.go(part);
       if (r.chance(0.5)) await this.settle();
       this.checkReplies();
@@ -114,6 +128,15 @@ class Simulation {
       this.mayForget = false; // 残っているのがその端末だけかもしれないので、戻したあとは消さない
       this.faults(['none', 'none', 'drop_request', 'drop_reply']);
       await this.go(part);
+      if (r.chance(0.5)) {
+        // 控えを選び直して、もう一度戻す。前と同じ控えのことも、1回目のあとの控えのこともある
+        const next = r.chance(0.5) ? again : w.backup();
+        await this.go(Math.floor(part / 2));
+        this.checkReplies();
+        mustKeep = await this.onScreens();
+        w.restore(next);
+        await this.go(Math.floor(part / 2));
+      }
     }
     await this.settle();
     await this.assertSettled(opts.rewind ? mustKeep : [...this.by.keys()].filter((k) => k.startsWith('tok')));
@@ -142,10 +165,14 @@ class Simulation {
     for (const v of what) seen?.add(v);
   }
   /** 変更がサーバーに届く瞬間。届く前の画面と、処理する前後の共有の状態を見る */
-  async arrive(d: Device, path: string, body: { ops: Op[] }): Promise<(reply: unknown) => void> {
-    if (path !== '/v1/sync') return () => undefined;
+  async arrive(d: Device, path: string, body: { ops: Op[]; items?: RecoverItem[] }): Promise<(reply: unknown) => void> {
     const now = (g: string) => this.w.app.db.get<{ scope: string; seq: number }>('SELECT scope, seq FROM groups WHERE id = ?', g);
     const isFamily = (g: string) => now(g)?.scope === 'family';
+    for (const i of (path === '/v1/recover' && body.items) || []) {
+      if (i.scope === 'family' && isFamily(i.group) && this.meant.has(String(i.data))) [i.id, String(i.data)].forEach((v) => this.allowed.add(v));
+    }
+    if (path !== '/v1/sync') return () => undefined;
+    for (const op of body.ops) if (op.kind === 'put' && op.scope === 'family') this.meant.add(String(op.data));
     const before = new Map<string, { family: boolean; seq: number | undefined; screen: Set<string> }>();
     for (const op of body.ops) {
       if (!before.has(op.group)) before.set(op.group, { family: false, seq: undefined, screen: await this.onScreen(d, op.group) });
@@ -175,8 +202,9 @@ class Simulation {
   checkReplies(): void {
     for (const { person, path, text } of this.w.replies.splice(0)) {
       this.summary.update(text);
+      const made = (v: string) => this.inGroups.has(v); // 印の署名に、たまたま同じ形の文字が並ぶことがある
       const mine = (v: string) => this.by.get(v) === person || [...this.inGroups.get(v)!].some((g) => ownerOf(g) === person);
-      for (const v of [...(text.match(TOKEN) ?? []), ...(text.match(ITEM) ?? [])]) assert.ok(this.allowed.has(v) || mine(v), `${path}: ${v} が漏れた`);
+      for (const v of [...(text.match(TOKEN) ?? []), ...(text.match(ITEM) ?? [])].filter(made)) assert.ok(this.allowed.has(v) || mine(v), `${path}: ${v} が漏れた`);
       for (const g of text.match(GROUP) ?? []) assert.ok(ownerOf(g) === person || this.allowed.has(g), `${path}: まとまりの ID が漏れた`);
     }
   }
@@ -189,6 +217,11 @@ class Simulation {
     this.inGroups.set(v, new Set([group]));
     return v;
   }
+  show(d: Device, ...what: string[]): void {
+    const seen = this.shown.get(d.store) ?? new Set();
+    this.shown.set(d.store, seen);
+    for (const v of what) seen.add(v);
+  }
   async put(d: Device, group: string, id: string): Promise<void> {
     const waiting = async () =>
       d.store.tx('readonly', async (tx) => (await tx.all('outbox')).flatMap(({ op }) => (op.kind === 'put' ? [String(op.data)] : [])));
@@ -200,6 +233,7 @@ class Simulation {
     this.wrote(d, group, id, token);
     this.mayVanish.add(token);
     await d.put(group, id, token);
+    this.show(d, `${group}/${id}/${token}`);
     this.mayVanish.delete(token); // ここまで来たら「書けた」と返している
     const after = new Set(await waiting());
     for (const t of before) if (!after.has(t)) this.mayVanish.add(t); // 60秒以内の書き直しで、まとめられた
@@ -229,6 +263,7 @@ class Simulation {
     w.now = Math.trunc(w.now);
     const views = await flat(SERVICES.map((s) => d.cloud.groups(s)));
     const items = await flat(SERVICES.map((s) => d.cloud.items(s)));
+    this.show(d, ...items.map((i) => `${i.group}/${i.id}/${String(i.data)}`));
     const g = views.length > 0 ? r.pick(views) : null;
     const roll = r.int(100);
     if (!g || roll < 6) {
@@ -243,6 +278,7 @@ class Simulation {
       await this.put(d, i.group, i.id);
     } else if (roll < 54 && items.length > 0) {
       const i = r.pick(items);
+      for (const v of this.shown.get(d.store)!) if (v.startsWith(`${i.group}/${i.id}/`)) this.removed.add(v);
       await d.remove(i.group, i.id);
     } else if (roll < 64 && g.mine) {
       await this.share(d, g.group, g.scope === 'family' ? 'private' : 'family');
@@ -275,6 +311,15 @@ class Simulation {
       if (tab) tab.offline = false;
     }
   }
+  async resend(token: string, send: () => Promise<unknown>): Promise<void> {
+    this.resent.set(token, (this.resent.get(token) ?? 0) + 1);
+    try {
+      await send();
+    } catch (e) {
+      if (e instanceof NotSavedError && e.maybeSaved) this.unsure.set(token, (this.unsure.get(token) ?? 0) + 1);
+      throw e;
+    }
+  }
   async rescue(d: Device, views: { group: string; scope: 'private' | 'family' }[]): Promise<void> {
     const [h] = await d.cloud.held();
     if (!h) return;
@@ -282,13 +327,13 @@ class Simulation {
     const at = views.find((x) => x.group === h.group);
     if (h.reason === 'scope_changed' && at) {
       this.wrote(d, h.group, h.id, token);
-      this.resent.set(token, (this.resent.get(token) ?? 0) + 1);
-      await d.cloud.resendHeld(h.k, at.scope);
+      await this.resend(token, () => d.cloud.resendHeld(h.k, at.scope));
     } else if (h.reason === 'not_found') {
-      this.resent.set(token, (this.resent.get(token) ?? 0) + 1);
-      const fresh = await d.cloud.saveHeldAsNew(h.k);
-      this.groups.push(fresh);
-      for (const v of [token, h.id]) this.inGroups.get(v)!.add(fresh);
+      await this.resend(token, async () => {
+        const fresh = await d.cloud.saveHeldAsNew(h.k);
+        this.groups.push(fresh);
+        for (const v of [token, h.id]) this.inGroups.get(v)!.add(fresh);
+      });
     }
   }
   /** 端末のデータを全部消して、登録し直す。別のタブの同期と重なることもある */
@@ -366,12 +411,21 @@ class Simulation {
     assert.deepEqual(twice(live.map((x) => `${x.g} ${x.data}`)), [], '同じまとまりに、同じ中身が2つ見えている');
     // 同じ中身の数。「送れなかった分」を本人が送り直したり新しい件にしたりすると、そのたびに新しい書き込みになる。
     // 返事が切れていただけの元の版が、控えから戻したあとに別の端末から戻ると、両方が残る。
-    // その場合に限って、本人が選んだ回数だけ多くてよい
+    // その場合に限って、本人が選んだ回数だけ多くてよい。控えから戻さないときは、届いたか分からなかった回数だけ
     const count = new Map<string, number>();
     for (const x of all) count.set(JSON.parse(x.data) as string, (count.get(JSON.parse(x.data) as string) ?? 0) + 1);
     for (const [t, c] of count) {
-      const extra = this.opts.rewind ? (this.resent.get(t) ?? 0) : 0;
+      const extra = (this.opts.rewind ? this.resent : this.unsure).get(t) ?? 0;
       assert.ok(c <= 1 + extra, `${t} が ${c} つある（本人が送り直したのは ${extra} 回）`);
+    }
+
+    // 消えている件は、その中身が画面に出たことのある人が消したものだけ。
+    // 「書けていない」と返したが届いていた分は、画面にないまま、同じ画面の削除で消えることがある
+    for (const x of db.all<{ g: string; id: string; data: string }>(
+      `SELECT i.group_id AS g, i.id, v.data FROM items i JOIN versions v ON v.group_id = i.group_id AND v.id = i.id AND v.ver = i.was WHERE i.deleted = 1`,
+    )) {
+      const data = JSON.parse(x.data) as string;
+      assert.ok(this.removed.has(`${x.g}/${x.id}/${data}`) || this.mayVanish.has(data), `${x.id}（${data}）は、誰も消していないのに消えた`);
     }
 
     if (this.opts.longGaps) return;

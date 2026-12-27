@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { KeyStore } from '../src/client/index.ts';
+import type { KeyStore, NotSavedError } from '../src/client/index.ts';
 import { MemoryStore } from '../src/client/store.ts';
 import { Device, World } from './harness.ts';
 
@@ -182,5 +182,38 @@ test('オンラインだけの画面が、別の端末の削除で生き返っ�
   await other.sync();
   assert.deepEqual([await other.groups(), await other.view()], [[], {}]);
   assert.deepEqual(await lan.view(), { [`${g}/x`]: 'SECRET' });
+  w.end();
+});
+
+test('オンラインだけの画面で「送れなかった分」を送り直して失敗しても、中身は手元に残る', async () => {
+  const w = new World();
+  const one = w.person('one');
+  const lan = await lanTabs(w, one)();
+  const phone = await w.device(one);
+  const g = await lan.create('notes', 'family');
+  const saved = w.backup();
+  await lan.share(g, 'private');
+  await lan.put(g, 'x', 'mine');
+  w.restore(saved);
+  // 戻したサーバーでは「家族」のままで、「自分だけ」に戻す切り替えより新しい共有がある
+  await phone.sync();
+  w.now += 60_000;
+  await phone.share(g, 'private');
+  await phone.share(g, 'family');
+  await phone.sync();
+  await lan.sync();
+  const [h] = await lan.cloud.held();
+  assert.deepEqual([h!.data, h!.reason], ['mine', 'scope_changed']);
+  lan.offline = true;
+  let retry = async (): Promise<void> => undefined;
+  await assert.rejects(lan.cloud.resendHeld(h!.k, 'family'), (e: NotSavedError) => {
+    retry = e.retry;
+    return e.code === 'offline';
+  });
+  await assert.rejects(lan.cloud.saveHeldAsNew(h!.k), { code: 'offline' });
+  assert.deepEqual((await lan.cloud.held()).map((x) => x.data), ['mine']);
+  lan.offline = false;
+  await retry();
+  assert.deepEqual([await lan.cloud.held(), await lan.view()], [[], { [`${g}/x`]: 'mine' }]);
   w.end();
 });
