@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { CloudError, NotSavedError, type KeyStore } from '../src/client/index.ts';
-import { MemoryStore } from '../src/client/store.ts';
+import { MemoryStore, type StoredFile } from '../src/client/store.ts';
 import { type HistoryResponse, LIMITS, type Op, type OpResult, type RecoverItem } from '../src/shared/protocol.ts';
 import { DAY, Device, type Fault, MIN, World, random } from './harness.ts';
 
@@ -113,6 +113,10 @@ class Simulation {
   readonly texts = new Map<string, string>();
   /** 「まとまり 中身（token）」ごとの、使っているファイル */
   readonly uses = new Map<string, string[]>();
+  /** addFile が ID を返した中身のうち、まだサーバーが預かっていないもの。本人が消すまで、端末になければならない */
+  readonly promised = new Map<string, { store: Device['store']; group: string; id: string; person: string; at: number }>(); // at は、最後に使った（外した）時の、端末の時計
+  /** 足しただけで、まだ書いていないファイル */
+  readonly loose = new Map<string, { store: Device['store']; group: string }>();
   /** ファイルを取りやめて、書き込みごと取り消したことのあるまとまり。画面の版が1つ前に戻るので、共有は断りすぎてよい */
   readonly stopped = new Set<string>();
   /** 残す動きの端末ごとの、件に入った最後の変更を書いた時刻と、もう入った変更。控えから戻したあとは見ない */
@@ -232,10 +236,78 @@ class Simulation {
         throw e;
       });
       if (file === null) continue;
-      this.texts.set(file, text);
+      this.promise(d, group, file, text);
       out.push(file);
     }
+    // 前に足しておいたもの
+    for (const [id, x] of this.loose) {
+      if (x.store !== d.store || x.group !== group || !r.chance(0.5)) continue;
+      this.loose.delete(id);
+      if (!out.includes(id)) out.push(id);
+    }
     return out;
+  }
+  promise(d: Device, group: string, id: string, text: string): void {
+    this.texts.set(id, text);
+    this.promised.set(id, { store: d.store, group, id, person: d.person, at: this.w.now + d.skew });
+  }
+  used(d: Device, files: Iterable<string>): void {
+    for (const id of files) {
+      const p = this.promised.get(id);
+      if (p) p.at = this.w.now + d.skew;
+    }
+  }
+  /** 開き直すと、7日使わなかった、まだ送っていないものを片づける */
+  async reopen(d: Device): Promise<void> {
+    const using = await d.store.tx('readonly', async (tx) =>
+      new Set([...(await tx.all('outbox')).flatMap(({ op }) => (op.kind === 'put' ? (op.files ?? []) : [])), ...(await tx.all('held')).flatMap((h) => h.files ?? [])]));
+    for (const [id, p] of this.promised) {
+      if (p.store !== d.store || using.has(id) || this.w.now + d.skew - p.at < 7 * DAY) continue;
+      this.promised.delete(id);
+      this.loose.delete(id);
+    }
+    await d.reopen();
+  }
+  /** 件を書かずに、ファイルだけを足しておく。書くまでに、ほかの操作や同期が入る */
+  async addLoose(d: Device, group: string): Promise<void> {
+    const text = `fil${this.n++}x`;
+    const id = await d.cloud.addFile(group, new Blob([text])).catch((e: unknown) => {
+      if (e instanceof CloudError && e.code === 'device_full') return null;
+      throw e;
+    });
+    if (id === null) return;
+    this.promise(d, group, id, text);
+    if (!this.online.has(d)) this.loose.set(id, { store: d.store, group });
+  }
+  /** 続けて、付ける、外す、付け直す（別の件に移すこともある） */
+  async relink(d: Device, group: string, id: string): Promise<void> {
+    const all = [...this.loose].filter(([, x]) => x.store === d.store && x.group === group).map(([k]) => k);
+    if (all.length === 0) return;
+    const file = this.r.pick(all);
+    await this.put(d, group, id, [file]);
+    await this.put(d, group, id, []);
+    if (this.r.chance(0.3)) id = this.make('itm', d, group);
+    this.loose.delete(file);
+    await this.put(d, group, id, [file]);
+  }
+  /** ID を返した中身は、本人が消すまで、端末かサーバーのどちらかから取り出せる。サーバーが預かったら、あとは版の決まりで見る */
+  async checkPromised(): Promise<void> {
+    const stores = new Map<Device['store'], Map<string, StoredFile>>();
+    for (const [key, p] of this.promised) {
+      if (!stores.has(p.store)) stores.set(p.store, new Map((await p.store.tx('readonly', (tx) => tx.all('files'))).map((f) => [`${f.group} ${f.id}`, f])));
+      const f = stores.get(p.store)!.get(`${p.group} ${p.id}`);
+      if (f?.state === 'unsent' || f?.state === 'adding') {
+        const body = await p.store.bodies.get(`${f.body}#000000`);
+        assert.equal(await body?.text(), this.texts.get(p.id), `${p.id} の中身が端末にない`);
+        continue;
+      }
+      const kept = this.w.app.db.get('SELECT 1 FROM files WHERE group_id = ? AND id = ? AND person = ? AND done = 1', p.group, p.id, p.person);
+      // 控えに戻した直後は、端末がまだそのことを知らない。知れば、残っているかを尋ねて、なければ送り直す
+      if (!kept && f?.state === 'here' && this.rewound) continue;
+      assert.ok(kept, `${p.id} が、端末にもサーバーにもない ${JSON.stringify(f ?? null)}`);
+      this.promised.delete(key);
+      this.loose.delete(p.id);
+    }
   }
   async openSome(d: Device): Promise<void> {
     const items = (await flat(SERVICES.map((s) => d.cloud.items(s)))).filter((i) => i.files);
@@ -261,7 +333,13 @@ class Simulation {
       (await tx.all('outbox')).flatMap(({ op }) => (op.kind === 'put' && op.files?.includes(f.id) ? [String(op.data)] : [])));
     for (const t of await using()) this.mayVanish.add(t);
     this.stopped.add(f.group);
-    await d.cloud.stopFile(f.group, f.id);
+    const siblings = await d.store.tx('readonly', async (tx) =>
+      (await tx.all('outbox')).flatMap(({ op }) => (op.kind === 'put' && op.group === f.group && op.files?.includes(f.id) ? op.files : [])));
+    this.used(d, siblings);
+    if (await d.cloud.stopFile(f.group, f.id)) {
+      this.promised.delete(f.id);
+      this.loose.delete(f.id);
+    }
   }
   /**
    * ライブラリを通さずに、サーバーに直接尋ねる。それぞれの人が、サーバーにある全部のファイルを、まとまり、ID、ハッシュまで
@@ -343,9 +421,10 @@ class Simulation {
       const groups = new Set(await d.groups());
       const [files, held] = await d.store.tx('readonly', async (tx) => [await tx.all('files'), await tx.all('held')] as const);
       for (const f of files) {
-        assert.ok(!f.gone && f.state !== 'adding' && f.lost === null, '片づいていないファイルがある');
+        assert.ok(!f.gone && f.state !== 'adding' && f.lost === null, `片づいていないファイルがある ${JSON.stringify(f)}`);
         const holding = held.some((h) => h.group === f.group && h.files?.includes(f.id));
-        assert.ok(groups.has(f.group) || holding, `見えないまとまりのファイルが端末に残っている ${JSON.stringify([d.person, f, held])}`);
+        const mine = f.added && f.state === 'unsent' && !f.resend; // 自分が足して、まだ送っていないもの
+        assert.ok(groups.has(f.group) || holding || mine, `見えないまとまりのファイルが端末に残っている ${JSON.stringify([d.person, f, held])}`);
         if (f.state === 'here' && groups.has(f.group)) holders.add(f.id);
       }
       const bodies = new Set(files.map((f) => f.body));
@@ -475,13 +554,13 @@ class Simulation {
     this.shown.set(d.store, seen);
     for (const v of what) seen.add(v);
   }
-  async put(d: Device, group: string, id: string): Promise<void> {
+  async put(d: Device, group: string, id: string, given?: string[]): Promise<void> {
     const waiting = async () =>
       d.store.tx('readonly', async (tx) => (await tx.all('outbox')).flatMap(({ op }) => (op.kind === 'put' ? [String(op.data)] : [])));
     const before = await waiting();
     const token = this.make('tok', d, group);
     this.mayVanish.add(token);
-    const files = await this.someFiles(d, group, id);
+    const files = given ?? (await this.someFiles(d, group, id));
     this.uses.set(`${group} ${token}`, files);
     // 「家族」で作ろうとして失敗し、送り直した場合は、作ったときに ID が分からず、まだ記録していない
     const views = await flat(SERVICES.map((s) => d.cloud.groups(s)));
@@ -492,7 +571,12 @@ class Simulation {
     this.show(d, `${group}/${id}/${token}`);
     this.mayVanish.delete(token); // ここまで来たら「書けた」と返している
     const after = new Set(await waiting());
-    for (const t of before) if (!after.has(t)) this.mayVanish.add(t); // 60秒以内の書き直しで、まとめられた
+    this.used(d, files);
+    for (const t of before) {
+      if (after.has(t)) continue;
+      this.mayVanish.add(t); // 60秒以内の書き直しで、まとめられた
+      this.used(d, this.uses.get(`${group} ${t}`) ?? []);
+    }
   }
   async share(d: Device, group: string, scope: 'private' | 'family'): Promise<void> {
     if (scope === 'family') this.press(d, group, await this.onScreen(d, group));
@@ -545,7 +629,7 @@ class Simulation {
       const [group] = await d.cloud.blockedShares();
       if (group && views.some((v) => v.group === group && v.scope === 'private')) await this.share(d, group, 'family');
     } else if (roll < 69) {
-      if (!this.online.has(d)) await d.reopen();
+      if (!this.online.has(d)) await this.reopen(d);
     } else if (roll < 74 && this.groups.length > 0) {
       // 見えないはずのまとまりの履歴も、わざと尋ねる
       const all = [...this.inGroups].filter(([v]) => v.startsWith('itm'));
@@ -562,8 +646,12 @@ class Simulation {
     } else if (roll < 85 && this.r.chance(0.7)) {
       await (this.r.chance(0.8) ? this.openSome(d) : this.stop(d));
     } else if (roll < 86) {
+      const i = r.chance(0.5) && items.length > 0 ? r.pick(items) : null;
+      if (r.chance(0.5)) await this.addLoose(d, i?.group ?? g.group);
+      else await this.relink(d, i?.group ?? g.group, i?.id ?? this.make('itm', d, g.group));
+    } else if (roll < 87) {
       this.reopenServer();
-    } else if (this.opts.longGaps && roll < 88) {
+    } else if (this.opts.longGaps && roll < 89) {
       w.now += r.int(45) * DAY;
       w.app.room.sweep();
     } else {
@@ -590,22 +678,32 @@ class Simulation {
     const at = views.find((x) => x.group === h.group);
     if ((h.reason === 'scope_changed' || h.reason === 'no_file') && at) {
       this.wrote(d, h.group, h.id, token);
+      this.used(d, h.files ?? []);
       await this.resend(token, () => d.cloud.resendHeld(h.k, at.scope));
     } else if (h.reason === 'not_found') {
+      // 同期の途中のいろいろな時点で押す
+      const syncing = this.r.chance(0.6) && !this.online.has(d) ? d.cloud.sync() : null;
+      for (let i = syncing ? this.r.int(40) : 0; i > 0; i--) await null;
+      const kept: string[] = [];
       await this.resend(token, async () => {
-        const kept: string[] = [];
         const fresh = await d.cloud.saveHeldAsNew(h.k, (data, ids) => {
           for (const [from, to] of ids) {
             if (to === null) continue;
-            this.texts.set(to, this.texts.get(from)!);
+            this.promise(d, '', to, this.texts.get(from)!);
             kept.push(to);
           }
           return data;
         });
         this.uses.set(`${fresh} ${token}`, kept);
+        for (const id of kept) this.promised.set(id, { ...this.promised.get(id)!, group: fresh });
+        // 元のまとまりの分は、入れ直したので消えてよい
+        for (const id of h.files ?? []) this.promised.delete(id);
         this.groups.push(fresh);
         for (const v of [token, h.id]) this.inGroups.get(v)!.add(fresh);
-      });
+      }).catch((e: unknown) => {
+        for (const id of kept) this.promised.delete(id);
+        throw e;
+      }).finally(() => syncing);
     }
   }
   /** 端末のデータを全部消して、登録し直す。別のタブの同期と重なることもある */
@@ -618,6 +716,7 @@ class Simulation {
     const screens = new Map<string, Set<string>>();
     for (const g of await d.groups()) screens.set(g, await this.onScreen(d, g));
     this.leaving = { store: d.store, screens };
+    for (const all of [this.promised, this.loose]) for (const [id, x] of all) if (x.store === d.store) all.delete(id);
     await Promise.all([tab?.cloud.sync(), d.cloud.forget()]);
     this.leaving = null;
     this.pressed.delete(d.store);
@@ -641,6 +740,7 @@ class Simulation {
           else if (e.code === 'unregistered') await this.sync(d);
         }
         this.checkReplies(i % 5 === 0);
+        await this.checkPromised();
       }
       d.offline = false;
     }
@@ -656,6 +756,7 @@ class Simulation {
       }
     }
     this.checkReplies();
+    await this.checkPromised();
     this.screens.forEach((d, i) => (d.fault = faults[i]!));
   }
   async onScreens(): Promise<string[]> {
@@ -707,7 +808,7 @@ class Simulation {
     )) {
       const data = JSON.parse(x.data) as string;
       const press = this.removedLater.get(x.by);
-      const sawNewer = press?.at === `${x.g}/${x.id}` && press.ver !== x.ver && press.rev > x.rev && x.trash === 1;
+      const sawNewer = press?.at === `${x.g}/${x.id}` && press.ver !== x.ver && press.rev > x.rev && x.trash > 0;
       assert.ok(this.removed.has(`${x.g}/${x.id}/${data}`) || this.mayVanish.has(data) || sawNewer, `${x.id}（${data}）は、誰も消していないのに消えた`);
     }
 
