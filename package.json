@@ -15,7 +15,7 @@
     "test:rust": "cargo test --workspace --locked -j2",
     "typecheck": "tsc --noEmit",
     "test": "npm run build:test && npm run test:rust && node --test --test-concurrency=2 \"test/*.test.ts\"",
-    "test:big": "npm run build && EISCLOUD_BIN=target/release/eiscloud node test/big.ts",
+    "test:big": "npm run build && EISCLOUD_BIN=target/release/eiscloud node test/big.ts && EISCLOUD_BIN=target/release/eiscloud node test/big-backup.ts",
     "test:long": "npm run build:test && node test/long.ts"
   },
   "devDependencies": {
