@@ -1,48 +1,24 @@
 import assert from 'node:assert/strict';
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { Cloud } from '../src/client/index.ts';
 import { MemoryStore } from '../src/client/store.ts';
-import { Accounts, MAX_BAD_CODES } from '../src/server/accounts.ts';
-import { Db } from '../src/server/db.ts';
-import { listen } from '../src/server/http.ts';
 import { LIMITS } from '../src/shared/protocol.ts';
+import { BIN, TESTKIT, children, cli, kill, serve, side } from './process.ts';
+
+const MAX_BAD_CODES = 20;
 
 const dir = mkdtempSync(join(tmpdir(), 'eiscloud-'));
-after(() => rmSync(dir, { recursive: true, force: true }));
+after(() => {
+  for (const c of children) c.kill('SIGKILL'); // 途中で失敗したテストの残り
+  rmSync(dir, { recursive: true, force: true });
+});
 let files = 0;
 const newDb = (): string => join(dir, `${files++}.db`);
-
-const CLI = join(import.meta.dirname, '../src/server/cli.ts');
-const cli = (db: string, ...args: string[]): string =>
-  execFileSync(process.execPath, [CLI, ...args], { env: { ...process.env, EISCLOUD_DB: db }, encoding: 'utf8' }).trim();
-
-/** 本物のサーバーを別のプロセスで動かす */
-async function serve(db: string, port = 0): Promise<{ child: ChildProcess; port: number; output: () => string }> {
-  const env: NodeJS.ProcessEnv = { ...process.env, EISCLOUD_DB: db, EISCLOUD_PORT: String(port) };
-  delete env['EISCLOUD_HOST'];
-  const child = spawn(process.execPath, [CLI, 'serve'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let out = '';
-  child.stderr!.on('data', (d) => (out += d));
-  const got = await new Promise<number>((resolve, reject) => {
-    child.stdout!.on('data', (d) => {
-      out += d;
-      const m = /"listening","port":(\d+)/.exec(out);
-      if (m) resolve(Number(m[1]));
-    });
-    child.once('exit', () => reject(new Error(out)));
-  });
-  return { child, port: got, output: () => out };
-}
-const kill = (c: ChildProcess, signal: NodeJS.Signals): Promise<void> =>
-  new Promise((done) => {
-    c.once('exit', () => done());
-    c.kill(signal);
-  });
 
 test('サーバーを強制終了しても、受け取ったと返したものは残り、二重にならない', async () => {
   const db = newDb();
@@ -51,9 +27,7 @@ test('サーバーを強制終了しても、受け取ったと返したもの�
   let s = await serve(db);
   const { port } = s;
   const cloud = await Cloud.open({ url: `http://127.0.0.1:${port}`, store: new MemoryStore(), mergeMs: 0 });
-  // 動いているサーバーの横から番号を発行する（CLI と同じ道。プロセスを毎回起こすと遅いので直接呼ぶ）
-  const side = new Db(db);
-  const newCode = () => new Accounts(side, Date.now).issueCode(person)!.code;
+  const newCode = () => cli(db, 'code', person); // 動いているサーバーの横から発行する
   await cloud.register(newCode(), 'writer');
   const g = await cloud.write((w) => w.createGroup('notes', 'private'));
   await cloud.sync();
@@ -84,26 +58,28 @@ test('サーバーを強制終了しても、受け取ったと返したもの�
   await last.sync();
   assert.equal((await last.items('notes')).length, n);
   for (const id of ['i0', `i${n - 1}`]) assert.deepEqual((await last.history(g, id)).versions, []);
-  side.close();
   await kill(s.child, 'SIGTERM');
   assert.equal(s.child.exitCode, 0);
 });
 
 async function start() {
-  const logs: string[] = [];
-  const running = await listen({ db: newDb(), host: '127.0.0.1', port: 0, log: (e) => logs.push(JSON.stringify(e)) });
-  const url = `http://127.0.0.1:${running.port}`;
+  const file = newDb();
+  const { child, port, output } = await serve(file);
+  const url = `http://127.0.0.1:${port}`;
   const post = async (path: string, body: unknown, headers: Record<string, string> = {}, method = 'POST') => {
     const res = await fetch(url + path, { method, headers, ...(method === 'GET' ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }) });
-    const text = await res.text();
-    return { status: res.status, text, headers: [...res.headers.keys()].filter((h) => h !== 'date').sort().join() };
+    return { status: res.status, text: await res.text() };
   };
-  const { accounts } = running.app;
+  const accounts = {
+    addPerson: (name: string, admin: boolean) => ({ id: cli(file, 'person', 'add', name, ...(admin ? ['--admin'] : [])) }),
+    issueCode: (person: string) => ({ code: cli(file, 'code', person) }),
+    removeDevice: (device: string) => cli(file, 'device', 'remove', device),
+  };
   const join1 = async (person: string): Promise<{ key: string; device: string }> => {
-    const r = await post('/v1/register', { code: accounts.issueCode(person)!.code, name: 'd' });
+    const r = await post('/v1/register', { code: accounts.issueCode(person).code, name: 'd' });
     return JSON.parse(r.text) as { key: string; device: string };
   };
-  return { ...running, accounts, logs, url, post, join: join1 };
+  return { port, accounts, url, post, join: join1, output, db: side(file), close: () => kill(child, 'SIGTERM') };
 }
 const bearer = (key: string) => ({ authorization: `Bearer ${key}` });
 const EMPTY_SYNC = { token: null, tab: null, now: 0, ops: [] };
@@ -128,7 +104,7 @@ test('登録のない相手には、何を尋ねられても同じ返事をす�
   for (const p of probes) assert.deepEqual([p.status, p.text], [401, '{"error":"unauthorized"}']);
   assert.equal((await s.post('/v1/sync', EMPTY_SYNC, bearer(key))).status, 200);
   // 外した端末にも、同じ返事だけ
-  s.accounts.removeDevice(device, null);
+  s.accounts.removeDevice(device);
   assert.deepEqual((await s.post('/v1/sync', EMPTY_SYNC, bearer(key))).text, probes[0]!.text);
   await s.close();
 });
@@ -136,17 +112,17 @@ test('登録のない相手には、何を尋ねられても同じ返事をす�
 test('登録番号は1回だけ、10分だけ使える。間違いが続くと、正しい番号も受け付けない', async () => {
   const s = await start();
   const p = s.accounts.addPerson('one', true);
-  const first = s.accounts.issueCode(p.id)!;
-  const second = s.accounts.issueCode(p.id)!; // 新しい番号を出すと、前の番号は使えない
+  const first = s.accounts.issueCode(p.id);
+  const second = s.accounts.issueCode(p.id); // 新しい番号を出すと、前の番号は使えない
   assert.equal((await s.post('/v1/register', { code: first.code, name: 'd' })).status, 401);
   assert.equal((await s.post('/v1/register', { code: second.code.toLowerCase(), name: 'd' })).status, 200);
   assert.equal((await s.post('/v1/register', { code: second.code, name: 'd' })).status, 401);
-  const third = s.accounts.issueCode(p.id)!;
-  s.app.db.run('UPDATE codes SET expires_at = ?', Date.now() - 1);
+  const third = s.accounts.issueCode(p.id);
+  s.db.run('UPDATE codes SET expires_at = ?', Date.now() - 1);
   assert.equal((await s.post('/v1/register', { code: third.code, name: 'd' })).status, 401);
   for (let i = 0; i < MAX_BAD_CODES; i++) await s.post('/v1/register', { code: `BAD${i}`, name: 'd' });
-  assert.equal((await s.post('/v1/register', { code: s.accounts.issueCode(p.id)!.code, name: 'd' })).status, 429);
-  const stored = JSON.stringify(s.app.db.all('SELECT * FROM devices, codes'));
+  assert.equal((await s.post('/v1/register', { code: s.accounts.issueCode(p.id).code, name: 'd' })).status, 429);
+  const stored = JSON.stringify(s.db.all('SELECT * FROM devices, codes'));
   assert.ok(!stored.includes(second.code.replace('-', '')));
   await s.close();
 });
@@ -157,7 +133,7 @@ test('人を足す、番号を出す、ほかの人の端末を外す、は持�
   const b = s.accounts.addPerson('two', false);
   const admin = await s.join(a.id);
   const member = await s.join(b.id);
-  assert.ok(!JSON.stringify(s.app.db.all('SELECT * FROM devices')).includes(admin.key));
+  assert.ok(!JSON.stringify(s.db.all('SELECT * FROM devices')).includes(admin.key));
   const as = (d: { key: string }, path: string, body: unknown) => s.post(path, body, bearer(d.key));
   assert.equal((await as(member, '/v1/people/add', { name: 'three' })).status, 403);
   assert.equal((await as(member, '/v1/codes', { person: b.id })).status, 403);
@@ -196,7 +172,7 @@ test('壊れた入力や大きすぎる入力で落ちず、ほかの変更も�
   }
   const recover = { token: real, groups: [], items: [], drop: [], list: null };
   assert.equal((await send(recover, '/v1/recover')).status, 409);
-  s.app.db.run("UPDATE meta SET value = 1 WHERE key = 'seq'"); // 控えから戻したのと同じ状態にする
+  s.db.run("UPDATE meta SET value = 1 WHERE key = 'seq'"); // 控えから戻したのと同じ状態にする
   const junk = {
     ...recover, list: -5, drop: [{}, { group: 1, id: {} }, { group: `${p.id}.${'0'.repeat(32)}`, id: 'x' }],
     groups: [{}, { group: 5 }], items: [{}, { group: `${p.id}.${'0'.repeat(32)}`, id: 'x', ver: 'v', stamp: -1 }],
@@ -274,4 +250,51 @@ test('既定では、この機械の中からしかつながらない', async ()
   await assert.rejects(fetch(`http://127.0.0.2:${s.port}/v1/sync`, { method: 'POST' }));
   assert.equal((await fetch(`http://127.0.0.1:${s.port}/v1/sync`, { method: 'POST' })).status, 401);
   await kill(s.child, 'SIGTERM');
+});
+
+test('サーバーの中で失敗しても、そのリクエストだけが 500 になり、途中の変更は戻り、ほかは続く', async () => {
+  const s = await start();
+  const p = s.accounts.addPerson('one', true);
+  const { key } = await s.join(p.id);
+  const group = `${p.id}.${'a'.repeat(32)}`;
+  const send = (ops: object[]) => s.post('/v1/sync', { token: null, now: 0, ops }, bearer(key));
+  assert.equal((await send([{ uid: 'g', kind: 'group', group, service: 'notes', at: 0 }])).status, 200);
+  const before = s.db.all('SELECT * FROM ops, devices, items');
+  // 受け取り済みの uid で、まとまりの ID が壊れたものが来ると、SQL に渡せずに失敗する
+  const failed = await send([{ uid: 'p', kind: 'put', group, at: 0, scope: 'private', base: 0, baseVer: null, id: 'x', data: 1 }, { uid: 'g', group: true }]);
+  assert.deepEqual([failed.status, failed.text], [500, '{"error":"internal"}']);
+  assert.deepEqual(s.db.all('SELECT * FROM ops, devices, items'), before);
+  assert.equal((await send([])).status, 200);
+  assert.match(s.output(), /"event":"error","kind":"unbindable"/);
+  await s.close();
+});
+
+test('本番の実行ファイルに、試験用の入口は入っていない', () => {
+  // 試験用の入口だけが知っている言葉。同じ調べ方で、試験用の実行ファイルからは見つかる
+  for (const word of ['issueCode', 'pageRows', '知らない操作']) {
+    assert.ok(readFileSync(TESTKIT).includes(word), word);
+    assert.ok(!readFileSync(BIN).includes(word), word);
+  }
+  const r = spawnSync(BIN, ['testkit'], { input: '', env: { EISCLOUD_DB: newDb() }, encoding: 'utf8' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /^使い方/);
+});
+
+test('コマンドの使い方', () => {
+  const db = newDb();
+  const fails = (...args: string[]): string => {
+    const r = spawnSync(BIN, args, { env: { EISCLOUD_DB: db }, encoding: 'utf8' });
+    assert.equal(r.status, 1);
+    return r.stderr.trim();
+  };
+  assert.equal(cli(db, 'person', 'add', '--id', 'person-1', '--admin', '花子'), 'person-1');
+  assert.equal(cli(db, 'person', 'add', '--id=person-2', '太郎'), 'person-2');
+  assert.equal(cli(db, 'person', 'list'), 'person-1\t花子\t持ち主\nperson-2\t太郎');
+  assert.match(cli(db, 'code', 'person-1'), /^[0-9A-Z]{4}-[0-9A-Z]{4}$/);
+  assert.equal(cli(db, 'device', 'list'), '');
+  assert.equal(fails('code', 'person-9'), 'その ID の人はいません');
+  assert.equal(fails('device', 'remove', 'x'), 'その ID の端末はありません');
+  assert.equal(fails('person', 'add', 'x'.repeat(65)), '名前が長すぎます');
+  assert.equal(fails('person', 'add', 'x', '--id', '短い'), 'ID の形が正しくありません');
+  for (const args of [[], ['person'], ['person', 'add'], ['code'], ['--help'], ['person', 'add', 'x', '--id']]) assert.match(fails(...args), /^使い方/);
 });

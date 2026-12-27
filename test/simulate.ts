@@ -25,7 +25,7 @@ export interface SimOptions {
  * 最後に全部つないで、あるべき姿かを見る。途中で起きたこと全部の要約（同じ種なら同じ）を返す。
  */
 export async function simulate(seed: number, opts: SimOptions): Promise<string> {
-  const w = new World(random(seed ^ 0x5bd1e995).bytes); // ID と鍵も種から作る。並び順が ID で決まる所がある
+  const w = new World(random(seed ^ 0x5bd1e995)); // ID と鍵も種から作る。並び順が ID で決まる所がある
   const limits: { pageRows: number } = LIMITS;
   const { pageRows } = limits;
   if (seed % 2 === 0) limits.pageRows = 3; // 受け取りが何ページにも分かれる場合

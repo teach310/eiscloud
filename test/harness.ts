@@ -1,34 +1,42 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { App } from '../src/server/app.ts';
-import { type RandomBytes, secureRandom } from '../src/server/db.ts';
 import { Cloud, type CloudOptions } from '../src/client/index.ts';
 import { MemoryStore, type Store } from '../src/client/store.ts';
+import { Both, mismatches } from './both.ts';
+import { type Outside, Server, secureRandom } from './testkit.ts';
 
 export const MIN = 60_000;
 export const DAY = 24 * 60 * MIN;
 
+/** 1 なら、書きかえる前の TypeScript のサーバーにも同じ操作を送って、比べる */
+const BOTH = process.env['EISCLOUD_BOTH'] === '1';
+
 export type Fault = 'none' | 'drop_request' | 'drop_reply';
 
 /** HTTP の代わりに、同じ窓口を直接呼ぶサーバー。控えと復元、通信の失敗を試せる */
-export class World {
+export class World implements Outside {
   readonly dir = mkdtempSync(join(tmpdir(), 'eiscloud-'));
   now = Date.UTC(2030, 0, 1);
-  app: App;
+  app: Server;
+  readonly random: Random | null;
   /** 人ごとの、サーバーからの返事の生の文字列 */
   readonly replies: { person: string; path: string; text: string }[] = [];
+  /** サーバーの中の失敗（500）。通信の失敗として見えなくならないように、最後にまとめて見る */
+  readonly failures: string[] = [];
+  readonly #people = new Map<string, string>();
   #files = 0;
 
-  readonly random: RandomBytes;
-
   /** random を渡すと、ID も鍵もそこから作る */
-  constructor(random: RandomBytes = secureRandom) {
-    this.random = random;
+  constructor(given: Random | null = null) {
+    this.random = given ?? (BOTH ? random(Math.floor(Math.random() * 1e9)) : null);
     this.app = this.#open(':memory:');
   }
-  #open(path: string): App {
-    return new App(path, () => this.now, this.random);
+  #open(path: string): Server {
+    return BOTH ? (new Both(path, this, (n) => this.bytes(n)) as unknown as Server) : new Server(path, this);
+  }
+  bytes(size: number): Buffer {
+    return this.random ? this.random.bytes(size) : secureRandom(size);
   }
   file(): string {
     return join(this.dir, `${this.#files++}.db`);
@@ -38,19 +46,18 @@ export class World {
   }
   call(path: string, key: string | null, body: unknown): { status: number; body: unknown } {
     this.now += 7; // 同じ時刻に何でも起きることがないように、少しずつ進める
-    const sent: unknown = JSON.parse(JSON.stringify(body));
-    const me = this.app.caller(key ? `Bearer ${key}` : undefined);
-    const reply =
-      path === '/v1/register' ? this.app.register(sent)
-      : me ? this.app.handle(path, me, sent)
-      : { status: 401, body: { error: 'unauthorized' } };
-    const text = JSON.stringify(reply.body);
-    if (me) this.replies.push({ person: me.person, path, text });
-    return { status: reply.status, body: JSON.parse(text) };
+    const { status, text } = this.app.call(path, key ? `Bearer ${key}` : null, Buffer.from(JSON.stringify(body)));
+    const reply: unknown = JSON.parse(text);
+    if (status === 500) this.failures.push(path);
+    if (path === '/v1/register' && status === 200) {
+      const { key, person } = reply as { key: string; person: string };
+      this.#people.set(key, person);
+    } else if (status !== 401) this.replies.push({ person: this.#people.get(key!)!, path, text });
+    return { status, body: reply };
   }
   backup(): string {
     const to = this.file();
-    this.app.db.raw.exec(`VACUUM INTO '${to}'`);
+    this.app.db.exec(`VACUUM INTO '${to}'`);
     return to;
   }
   restore(from: string): void {
@@ -66,6 +73,8 @@ export class World {
   end(): void {
     this.app.close();
     rmSync(this.dir, { recursive: true, force: true });
+    if (this.failures.length > 0) throw new Error(`サーバーの中で失敗した: ${this.failures.join()}`);
+    if (mismatches.length > 0) throw new Error(`食い違い: ${mismatches.join('\n')}`);
   }
 }
 
@@ -98,7 +107,7 @@ export class Device {
       store: this.store,
       mergeMs: 0,
       now: () => this.world.now + this.skew,
-      newId: () => this.world.random(16).toString('hex'),
+      newId: () => this.world.bytes(16).toString('hex'),
       transport: async (path, key, body) => {
         const fault = this.offline ? 'drop_request' : this.fault();
         if (fault === 'drop_request') throw new Error('offline');
@@ -159,6 +168,8 @@ export function random(seed: number) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
   return {
+    get state(): number { return a >>> 0; },
+    set state(v: number) { a = v; },
     chance: (p: number): boolean => next() < p,
     int: (n: number): number => Math.floor(next() * n),
     bytes: (size: number): Buffer => Buffer.from(Array.from({ length: size }, () => Math.floor(next() * 256))),

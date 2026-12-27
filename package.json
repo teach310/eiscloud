@@ -9,11 +9,13 @@
     "./protocol": "./src/shared/protocol.ts"
   },
   "scripts": {
-    "start": "node src/server/cli.ts serve",
-    "cli": "node src/server/cli.ts",
+    "build": "cargo build --release --locked -j2",
+    "build:test": "cargo build --workspace --locked -j2",
+    "check": "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -j2 -- -D warnings",
+    "test:rust": "cargo test --workspace --locked -j2",
     "typecheck": "tsc --noEmit",
-    "test": "node --test --test-concurrency=2 \"test/*.test.ts\"",
-    "test:long": "node test/long.ts"
+    "test": "npm run build:test && npm run test:rust && node --test --test-concurrency=2 \"test/*.test.ts\"",
+    "test:long": "npm run build:test && node test/long.ts"
   },
   "devDependencies": {
     "@types/node": "24.19.5",
