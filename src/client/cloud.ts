@@ -695,12 +695,15 @@ export class Cloud {
       return true;
     }
     if (res.status !== 'ok') throw new CloudError('server');
-    await this.#writeAs(me, (tx) => this.#receive(tx, token, res));
+    const received = await this.#writeAs(me, (tx) => this.#receive(tx, token, res));
     if (res.results.length > 0 || res.rows.length > 0) this.#emit();
-    return res.more || rest > 0;
+    return res.more || rest > 0 || !received;
   }
 
-  async #receive(tx: Tx, asked: string | null, res: Extract<SyncResponse, { status: 'ok' }>): Promise<void> {
+  async #receive(tx: Tx, asked: string | null, res: Extract<SyncResponse, { status: 'ok' }>): Promise<boolean> {
+    // 別のタブが先に進めていたら、何も反映しない。結果だけ入れると、中身は新しいのに印が古いままになり、
+    // その間の控えに戻されても気づけない。変更は送信待ちに残り、もう一度送っても1回分になる
+    if ((await meta<string | null>(tx, 'token', null)) !== asked) return false;
     const mark = await meta(tx, 'mark', 0);
     const outbox = new Map((await tx.all('outbox')).map((p) => [p.op.uid, p]));
     for (const r of res.results) {
@@ -718,15 +721,13 @@ export class Cloud {
       else if (op.kind === 'delete' && r.status === 'ok') tx.del('items', itemKey(op.group, op.id));
     }
 
-    // 別のタブが先に進めていたら、変わった分はそちらに任せる
-    if ((await meta<string | null>(tx, 'token', null)) !== asked) return;
     for (const row of res.rows) {
       if (row.t === 'group') await this.#putGroup(tx, row, mark, false);
       else if (row.t === 'item') await this.#putItem(tx, row, mark, false);
       else await this.#dropGroup(tx, row.group);
     }
     tx.put('meta', { k: 'token', v: res.token });
-    if (res.more) return;
+    if (res.more) return true;
     // 途中のページでは、まだ届いていない件があるので、「ここまで見た」とは言わない
     tx.put('meta', { k: 'seen', v: res.token });
 
@@ -740,6 +741,7 @@ export class Cloud {
       for (const i of await tx.all('items')) if (i.mark !== mark) tx.del('items', i.k);
       tx.put('meta', { k: 'sweep', v: false });
     }
+    return true;
   }
 
   async #putGroup(tx: Tx, row: GroupRow, mark: number, fromResult: boolean): Promise<void> {
@@ -748,6 +750,8 @@ export class Cloud {
     if (row.scope === 'family') {
       // 別の端末から共有された。取りやめたことを、もう伝えなくてよい
       for (const h of await tx.all('held')) if (h.kind === 'share' && h.group === row.group) tx.del('held', h.k);
+      // 中の件は、このあと全部届き直す。それまでは「自分だけ」のころの中身かもしれないので、印を外しておく
+      for (const i of await tx.itemsOf(row.group)) tx.put('items', { ...i, mark: -1 });
     }
     const mine = row.owner === this.person;
     // 家族のまとまりは、共有され直すたびに中身を丸ごと受け取り直す。
@@ -812,7 +816,7 @@ export class Cloud {
         const g = known.get(i.group)!;
         return {
           group: i.group, id: i.id, deleted: i.deleted, data: i.data, ver: i.ver, was: i.was, stamp: i.stamp, rev: i.rev,
-          // 受け取り直しの途中で、まとまりだけが新しいと、この件が「家族」になる前のものか分からない
+          // 受け取りの途中で、まとまりだけが新しいと、この件が「家族」になる前のものか分からない
           scope: g.mark === i.mark ? g.scope : 'private',
         };
       });

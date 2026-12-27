@@ -217,3 +217,86 @@ test('オンラインだけの画面で「送れなかった分」を送り直�
   assert.deepEqual([await lan.cloud.held(), await lan.view()], [[], { [`${g}/x`]: 'mine' }]);
   w.end();
 });
+
+test('2つのタブの返事が入れ替わって届き、その間の控えに戻しても、書いた件と消した件が失われず、消した件は家族に見えない', async () => {
+  const w = new World();
+  const one = w.person('one');
+  const tab1 = await w.device(one);
+  const mac = await w.device(one);
+  const other = await w.device(w.person('two'));
+  const g = await tab1.create('notes', 'private');
+  await tab1.put(g, 's', 'SECRET');
+  for (const d of [tab1, mac, other]) await d.sync();
+  const tab2 = await tabOf(tab1);
+  await mac.put(g, 'm', 'x');
+  await mac.sync();
+
+  let saved = '';
+  let first: Promise<unknown> = Promise.resolve();
+  let release = (): void => undefined;
+  const held = new Promise<void>((r) => (release = r));
+  tab2.afterReply = async () => {
+    // tab2 の返事はもうできている。控えを取ってから、tab1 の変更が届く。tab1 の返事は、tab2 のあとまで待たせる
+    tab2.afterReply = null;
+    saved = w.backup();
+    await tab1.remove(g, 's');
+    await tab1.put(g, 'new', 'WRITTEN');
+    await new Promise<void>((arrived) => {
+      tab1.afterReply = async () => {
+        tab1.afterReply = null;
+        tab1.fault = () => 'drop_request';
+        arrived();
+        await held;
+      };
+      first = tab1.cloud.sync();
+    });
+  };
+  await tab2.cloud.sync();
+  release();
+  await first;
+  tab1.fault = () => 'none';
+
+  w.restore(saved);
+  w.now += 60_000;
+  await tab1.reopen();
+  await tab1.share(g, 'family');
+  for (const d of [tab1, other, mac, tab1]) await d.sync();
+  const want = { [`${g}/m`]: 'x', [`${g}/new`]: 'WRITTEN' };
+  for (const d of [tab1, mac, other]) assert.deepEqual(await d.view(), want);
+  assert.ok(!w.replies.some((r) => r.person === other.person && r.text.includes('SECRET')));
+  w.end();
+});
+
+test('送信中に、別のタブの返事で同期の印が替わっても、sync が返ったら、書いた分は送り終わっている', async () => {
+  const w = new World();
+  const one = w.person('one');
+  const tab1 = await w.device(one);
+  const mac = await w.device(one);
+  const g = await tab1.create('notes', 'private');
+  for (const d of [tab1, mac]) await d.sync();
+  const tab2 = await tabOf(tab1);
+  await mac.put(g, 'm', 'x');
+  await mac.sync();
+
+  let release = (): void => undefined;
+  const held = new Promise<void>((r) => (release = r));
+  let ready = (): void => undefined;
+  const replied = new Promise<void>((r) => (ready = r));
+  tab2.afterReply = async () => {
+    tab2.afterReply = null;
+    ready();
+    await held;
+  };
+  const second = tab2.cloud.sync(); // 書く前に出た同期。返事はできたが、まだ処理していない
+  await replied;
+  await tab1.put(g, 'x', 'mine');
+  tab1.afterReply = async () => {
+    tab1.afterReply = null;
+    release();
+    await second; // tab1 が返事を処理する前に、印が替わる
+  };
+  await tab1.sync();
+  assert.equal(await tab1.cloud.pendingCount(), 0);
+  assert.deepEqual(await tab1.view(), { [`${g}/m`]: 'x', [`${g}/x`]: 'mine' });
+  w.end();
+});

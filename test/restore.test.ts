@@ -729,6 +729,70 @@ test('古い画面からの変更の返事で「自分だけ」の中身だけ�
   w.end();
 });
 
+test('共有し直したまとまりを受け取る途中で切れた端末が、書き直す前の「自分だけ」の中身を、戻したサーバーから家族に渡さない', async () => {
+  for (const synced of [true, false]) {
+    const { w, phone, mac, other, g } = await setup();
+    await phone.cloud.write((t) => { for (let i = 0; i < LIMITS.pageRows + 200; i++) t.put(g, `i${i}`, i); });
+    await settle(phone, mac, other);
+    const saved = w.backup(); // このときは「家族」
+    await phone.share(g, 'private');
+    await phone.put(g, 'x', 'SECRET');
+    await settle(phone, mac, other);
+    await phone.put(g, 'x', 'clean');
+    await phone.share(g, 'family');
+    await phone.sync();
+    let calls = 0;
+    mac.fault = () => (++calls > 1 ? 'drop_request' : 'none');
+    assert.equal(await mac.cloud.sync(), 'offline'); // まとまりは「家族」になったが、x はまだ古い
+    mac.fault = () => 'none';
+    assert.deepEqual([(await mac.cloud.groups('notes'))[0]!.scope, (await mac.view())[`${g}/x`]], ['family', 'SECRET']);
+    if (synced) await other.sync(); // 家族が、復元の直前まで同期していた場合
+    w.restore(saved);
+    w.now += MIN;
+    await settle(mac, other);
+    await other.cloud.history(g, 'x');
+    assertNoSecret(w, other.person);
+    assert.deepEqual((await mac.cloud.held()).map((h) => [h.data, h.reason]), [['SECRET', 'scope_changed']]);
+    await settle(phone, other, mac);
+    for (const d of [phone, mac, other]) assert.equal((await d.view())[`${g}/x`], 'clean');
+    assertNoSecret(w, other.person);
+    w.end();
+  }
+});
+
+test('控えから戻して失われた新しい版を見て消すと、残っていた古い版も消え、ゴミ箱から戻せる。見ていない版は残る', async () => {
+  for (const rewritten of [false, true]) {
+    const w = new World();
+    const one = w.person('one');
+    const [phone, mac, tablet] = [await w.device(one), await w.device(one), await w.device(one)];
+    const other = await w.device(w.person('two'));
+    const g = await phone.create('notes', 'private');
+    await phone.put(g, 'x', 'old');
+    await settle(phone, mac, tablet, other);
+    const saved = w.backup();
+    await phone.put(g, 'x', 'SECRET new');
+    await settle(phone, mac);
+    w.restore(saved);
+    w.now += MIN;
+    await tablet.sync();
+    if (rewritten) await tablet.put(g, 'x', 'unseen'); // mac の画面に出たことがない版
+    await tablet.share(g, 'family');
+    await settle(tablet, other);
+    const left = rewritten ? 'unseen' : 'old';
+    assert.deepEqual(await other.view(), { [`${g}/x`]: left });
+
+    assert.deepEqual(await mac.view(), { [`${g}/x`]: 'SECRET new' });
+    await mac.remove(g, 'x');
+    await settle(mac, tablet, other);
+    const want = rewritten ? { [`${g}/x`]: left } : {};
+    for (const d of [mac, tablet, other]) assert.deepEqual(await d.view(), want);
+    assert.deepEqual((await tablet.cloud.trash()).items.map((v) => v.data), rewritten ? [] : ['old']);
+    assert.deepEqual((await mac.cloud.held()).map((h) => [h.data, h.reason]), [['SECRET new', 'scope_changed']]);
+    assertNoSecret(w, other.person);
+    w.end();
+  }
+});
+
 test('送り直しの窓口は、家族がほかの人のまとまりを足したり、件を差し込んだりするのに使えない', async () => {
   const { w, one, phone, other, g } = await setup();
   await phone.share(g, 'private');

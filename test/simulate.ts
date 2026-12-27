@@ -9,6 +9,8 @@ const SERVICES = ['notes', 'things'] as const;
 const TOKEN = /tok\d+x/g;
 const ITEM = /itm\d+x/g;
 const GROUP = /[0-9a-f]{24}\.[0-9a-f]{32}/g;
+/** 同期の印。最後の署名は乱数と同じなので、たまたま tok1x などの並びが出る。署名だけを除き、ほかの部分は調べる */
+const SIGNATURE = /([\w-]{1,40}:\d{1,16}:\d{1,16}:\d{1,16}:[\w-]{1,40}:[\w-]{1,40}:)[\w-]{43}/g;
 
 export interface SimOptions {
   steps: number;
@@ -68,6 +70,9 @@ class Simulation {
   readonly shown = new Map<unknown, Set<string>>();
   /** 利用者が消した件の中身のうち、消した画面に出たことのあるもの。直しが断られて、削除だけが前の版に届くこともある */
   readonly removed = new Set<string>();
+  /** 控えから戻したあとに届いた、利用者の削除（uid）と、押したとき画面に出ていた版。削除の変更は、利用者が押したときにしかできない */
+  readonly removedLater = new Map<string, { at: string; rev: number; ver: string | null }>();
+  rewound = false;
 
   /**
    * 家族に見えてよいもの。サーバーの表は使わず、利用者の画面と操作だけから決める。
@@ -125,6 +130,7 @@ class Simulation {
       this.checkReplies();
       mustKeep = await this.onScreens();
       w.restore(saved);
+      this.rewound = true;
       this.mayForget = false; // 残っているのがその端末だけかもしれないので、戻したあとは消さない
       this.faults(['none', 'none', 'drop_request', 'drop_reply']);
       await this.go(part);
@@ -186,6 +192,7 @@ class Simulation {
       if (!results) return;
       body.ops.forEach((op, i) => {
         if (results[i]!.status !== 'ok') return;
+        if (op.kind === 'delete' && this.rewound) this.removedLater.set(op.uid, { at: `${op.group}/${op.id}`, rev: op.base, ver: op.baseVer });
         const b = before.get(op.group)!;
         const { family, screen } = b;
         // 1回の送信の中で何度か切り替わることがある。番号が同じままなら、別の端末の新しい切り替えに負けていて、何も変わっていない
@@ -200,9 +207,10 @@ class Simulation {
     };
   }
   checkReplies(): void {
-    for (const { person, path, text } of this.w.replies.splice(0)) {
-      this.summary.update(text);
-      const made = (v: string) => this.inGroups.has(v); // 印の署名に、たまたま同じ形の文字が並ぶことがある
+    for (const { person, path, text: raw } of this.w.replies.splice(0)) {
+      this.summary.update(raw);
+      const text = raw.replace(SIGNATURE, '$1');
+      const made = (v: string) => this.inGroups.has(v);
       const mine = (v: string) => this.by.get(v) === person || [...this.inGroups.get(v)!].some((g) => ownerOf(g) === person);
       for (const v of [...(text.match(TOKEN) ?? []), ...(text.match(ITEM) ?? [])].filter(made)) assert.ok(this.allowed.has(v) || mine(v), `${path}: ${v} が漏れた`);
       for (const g of text.match(GROUP) ?? []) assert.ok(ownerOf(g) === person || this.allowed.has(g), `${path}: まとまりの ID が漏れた`);
@@ -421,11 +429,16 @@ class Simulation {
 
     // 消えている件は、その中身が画面に出たことのある人が消したものだけ。
     // 「書けていない」と返したが届いていた分は、画面にないまま、同じ画面の削除で消えることがある
-    for (const x of db.all<{ g: string; id: string; data: string }>(
-      `SELECT i.group_id AS g, i.id, v.data FROM items i JOIN versions v ON v.group_id = i.group_id AND v.id = i.id AND v.ver = i.was WHERE i.deleted = 1`,
+    // 控えから戻したときは、失われた新しい版を画面で見て消した操作が、残っていた古い版に効くこともある。
+    // 認めるのは、消えた版がゴミ箱にあるときだけ。消した人が見ていない、あとから書かれた版は、認めない
+    for (const x of db.all<{ g: string; id: string; data: string; by: string; ver: string; rev: number; trash: number }>(
+      `SELECT i.group_id AS g, i.id, i.ver AS by, v.data, v.ver, v.rev, v.trash
+         FROM items i JOIN versions v ON v.group_id = i.group_id AND v.id = i.id AND v.ver = i.was WHERE i.deleted = 1`,
     )) {
       const data = JSON.parse(x.data) as string;
-      assert.ok(this.removed.has(`${x.g}/${x.id}/${data}`) || this.mayVanish.has(data), `${x.id}（${data}）は、誰も消していないのに消えた`);
+      const press = this.removedLater.get(x.by);
+      const sawNewer = press?.at === `${x.g}/${x.id}` && press.ver !== x.ver && press.rev > x.rev && x.trash === 1;
+      assert.ok(this.removed.has(`${x.g}/${x.id}/${data}`) || this.mayVanish.has(data) || sawNewer, `${x.id}（${data}）は、誰も消していないのに消えた`);
     }
 
     if (this.opts.longGaps) return;
