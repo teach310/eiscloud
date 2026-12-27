@@ -103,6 +103,7 @@ npm run check                          # Rust の書き方（cargo fmt、clippy�
 npm test                               # テスト用のビルドと、全部のテスト
 npm run test:long -- --minutes 30      # 長いランダム試験（--rewind で、控えから戻す場合だけ）
 npm run test:long -- --seed 123        # 同じ種なら、必ず同じ結果になる
+npm run test:long -- --small 4         # 小さな場面を、4手までの全部の手順で調べる（数時間）
 npm run test:big                       # 2GB のファイルを送って受け取り、速さとメモリを測る（空きが 6GB ほど要る）
 ```
 
