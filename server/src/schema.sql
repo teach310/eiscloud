@@ -35,7 +35,7 @@ CREATE TABLE items (
   person TEXT NOT NULL,
   fam INTEGER NOT NULL,       -- この版が「家族」だった間に見えていたか
   recovered INTEGER NOT NULL, -- 控えから戻したあと、端末から送り直された版か
-  born INTEGER NOT NULL,      -- いまの中身になったときの rev。送り直された版では、失われる前の番号
+  born INTEGER NOT NULL,      -- いまの版になったときの番号。送り直されても変えない
   was TEXT,                   -- 消した件なら、消した版の ver
   files INTEGER NOT NULL,     -- この版が使うファイルの数。中身は uses にある
   known TEXT,                 -- いまの版より前で、家族に最後に見えていた版の ver

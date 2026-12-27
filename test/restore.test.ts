@@ -798,7 +798,7 @@ test('送り直しの窓口は、家族がほかの人のまとまりを足し�
   const { w, one, phone, other, g } = await setup();
   await phone.share(g, 'private');
   await settle(phone, other);
-  const base = { stamp: 1, rev: 1 };
+  const base = { stamp: 1, rev: 1, born: 1 };
   const fake = `${one}.${'f'.repeat(32)}`;
   const real = (await other.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v as string;
   const phones = (await phone.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v as string;
@@ -1055,7 +1055,7 @@ test('家族の端末がオフラインの間に消し、「自分だけ」に�
       w.restore(saved);
       const { status, body } = w.call('/v1/recover', other.key, {
         token, tab: null, groups: [],
-        items: [{ group: g, id: 'x', deleted: false, data: old.data, ver: old.ver, was: null, stamp: w.now, rev: 9e15, scope: 'family' }],
+        items: [{ group: g, id: 'x', deleted: false, data: old.data, ver: old.ver, was: null, stamp: w.now, rev: 9e15, born: 9e15, scope: 'family' }],
       });
       assert.deepEqual([status, (body as { items: string[] }).items], [200, ['ok']]);
       await settle(phone, mac, other);
@@ -1105,7 +1105,7 @@ test('隠した消した印がある件に、家族が、履歴に残る古い�
   w.restore(saved);
   w.call('/v1/recover', other.key, {
     token, tab: null, groups: [],
-    items: [{ group: g, id: 'x', deleted: false, data: old.data, ver: old.ver, was: null, stamp: w.now, rev: 9e15, scope: 'family' }],
+    items: [{ group: g, id: 'x', deleted: false, data: old.data, ver: old.ver, was: null, stamp: w.now, rev: 9e15, born: 9e15, scope: 'family' }],
   });
   await settle(phone, other);
   for (const d of [phone, other]) assert.ok(!(`${g}/x` in (await d.view())));
@@ -1155,7 +1155,7 @@ test('戻す前にいまの版だったものは、だれも書いていなけ�
   }
 });
 
-test('控えのあとに消した件は、持ち主の端末が覚えていれば、家族の古い画面からも、持ち主の別の端末からも生き返らない', async () => {
+test('控えのあとに消した件は、どの順でつないでも、いまの版か履歴に残り、「自分だけ」の間の版は家族に見えない', async () => {
   for (const mark of [false, true]) for (const via of ['そのまま消す', '自分だけにして消す', '書き直してから消す'] as const) for (const back of ['family', 'private'] as const) for (const first of ['家族', '持ち主', '持ち主の別の端末'] as const) for (const macSaw of [false, true]) {
     const name = [mark, via, back, first, macSaw].join();
     const { w, phone, mac, other, g } = await setup();
@@ -1184,9 +1184,11 @@ test('控えのあとに消した件は、持ち主の端末が覚えていれ�
     w.restore(saved);
     other.offline = mac.offline = false;
     await settle(...{ 家族: [other, phone, mac], 持ち主: [phone, other, mac], 持ち主の別の端末: [mac, phone, other] }[first]);
-    for (const d of [phone, mac, other]) assert.ok(!(`${g}/n` in (await d.view())), name);
-    // 中身は残っていて、戻せる
-    assert.ok((await phone.cloud.history(g, 'n')).versions.some((v) => v.data === 'v1'), name);
+    // 消したことが、分からなくなることはある。書いたものは、なくならない
+    const now = (await phone.view())[`${g}/n`];
+    assert.deepEqual(await mac.view(), await phone.view(), name);
+    assert.ok(now === 'v1' || (await phone.cloud.history(g, 'n')).versions.some((v) => v.data === 'v1'), name);
+    assert.notEqual((await other.view())[`${g}/n`], 'SECRET', name);
     assertNoSecret(w, other.person);
     w.end();
   }
@@ -1209,6 +1211,91 @@ test('控えから戻したあとに届いた古い書き込みと、失われ�
     const [win, lose] = older === '失われた版' ? ['arrives late', 'lost'] : ['lost', 'arrives late'];
     for (const d of [phone, mac]) assert.equal((await d.view())[`${g}/x`], win, `${older} ${first}`);
     assert.ok((await phone.cloud.history(g, 'x')).versions.some((v) => v.data === lose));
+    w.end();
+  }
+});
+
+test('「家族」にして番号が進んでも、オフラインで待っていた変更の勝ち負けは変わらない', async () => {
+  for (const act of ['書く', '消す'] as const) for (const saw of ['いまの版', '前の版'] as const) for (const clock of [-MIN, MIN]) for (const loser of [false, true]) {
+    const run = async (toggle: boolean) => {
+      const { w, phone, mac, other, g } = await setup();
+      await phone.put(g, 'x', 'v1');
+      await settle(phone, mac, other);
+      if (saw === '前の版') {
+        w.now += 10 * MIN;
+        await phone.put(g, 'x', 'v2');
+        await phone.sync();
+      }
+      if (loser) {
+        // 家族の古い時刻の書き込みが負けて、件の番号だけが進む
+        other.skew = -20 * MIN;
+        await other.put(g, 'x', 'loses');
+        other.skew = 0;
+        if (saw === 'いまの版') {
+          await phone.put(g, 'x', 'v2');
+          await settle(phone, mac);
+        }
+        await other.sync();
+      }
+      mac.offline = true;
+      mac.skew = clock;
+      w.now += MIN;
+      if (act === '書く') await mac.put(g, 'x', 'pending');
+      else await mac.remove(g, 'x');
+      if (toggle) {
+        for (const scope of ['private', 'family'] as const) {
+          await phone.share(g, scope);
+          await phone.sync();
+        }
+      }
+      mac.offline = false;
+      await settle(mac, phone, other);
+      const seen = [await phone.view(), await mac.view(), await other.view()].map((v) => v[`${g}/x`] ?? null);
+      const { versions } = await phone.cloud.history(g, 'x');
+      w.end();
+      return [seen, versions.map((v) => [v.data, v.lost]), (await mac.cloud.held()).length];
+    };
+    const [plain, toggled] = [await run(false), await run(true)];
+    assert.deepEqual(toggled, plain, [act, saw, clock, loser].join());
+    if (saw === 'いまの版') assert.deepEqual(plain[0], Array(3).fill(act === '書く' ? 'pending' : loser ? 'loses' : null), [act, clock, loser].join());
+  }
+});
+
+test('控えのあとに「家族」にして番号だけが進んだ件を送り直しても、履歴も負けた版も増えない', async () => {
+  for (const loser of [false, true]) for (const edited of [false, true]) for (const days of [0, 40]) {
+    const { w, phone, mac, other, g } = await setup();
+    await phone.share(g, 'private');
+    await phone.put(g, 'x', 'v1');
+    await settle(phone, mac, other);
+    if (loser) {
+      mac.skew = -20 * MIN;
+      await mac.put(g, 'x', 'loses');
+      await phone.put(g, 'x', 'v2');
+      await settle(phone, mac);
+      mac.skew = 0;
+    }
+    const now = loser ? 'v2' : 'v1';
+    const saved = w.backup();
+    const list = async () => (await phone.cloud.history(g, 'x')).versions.map((v) => [v.data, v.lost]);
+    const before = await list();
+    await phone.share(g, 'family');
+    await settle(phone, mac, other);
+    mac.offline = other.offline = true;
+    w.restore(saved);
+    w.now += MIN;
+    await phone.sync();
+    if (edited) {
+      await phone.put(g, 'x', 'after');
+      await phone.sync();
+      // 履歴が消えるほど、長くつながなかったときも
+      w.now += days * DAY;
+      w.app.room.sweep();
+    }
+    mac.offline = other.offline = false;
+    await settle(mac, other, phone);
+    const name = [loser, edited, days].join();
+    assert.equal((await phone.view())[`${g}/x`], edited ? 'after' : now, name);
+    assert.deepEqual(await list(), edited ? (days ? [] : [[now, false], ...before]) : before, name);
     w.end();
   }
 });

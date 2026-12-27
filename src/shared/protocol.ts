@@ -120,8 +120,8 @@ export interface FileRef {
 }
 /**
  * サーバーが配る、1件の状態。
- * seq は配る順番、rev は中身が最後に変わった番号（共有の切り替えでは seq だけ進む）、
- * ver は版の ID、stamp はサーバーが決めた「書いた時刻」。
+ * seq は配る順番、rev は中身が変わったか、負けた版ができたか、「家族」になったときの番号、
+ * born はこの版がいまの版になったときの番号（控えから戻して送り直しても変わらない）、ver は版の ID、stamp はサーバーが決めた「書いた時刻」。
  */
 export interface ItemRow {
   t: 'item';
@@ -132,6 +132,7 @@ export interface ItemRow {
   ver: string;
   stamp: number;
   rev: number;
+  born: number;
   seq: number;
   /** 消した件なら、消した版の ver。控えから戻したあとに、同じ版だけを消し直すのに使う */
   was: string | null;
@@ -195,6 +196,7 @@ export interface RecoverItem {
   was: string | null;
   stamp: number;
   rev: number;
+  born: number;
   known?: string;
   /** この端末が知っている共有の状態 */
   scope: Scope;

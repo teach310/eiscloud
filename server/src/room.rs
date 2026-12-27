@@ -108,7 +108,7 @@ impl Item {
     fn known_next(&self) -> Option<String> {
         if self.fam && !self.deleted { Some(self.ver.clone()) } else { self.known.clone() }
     }
-    /// 消した印が、この版を消したか、消す前に置き換えたもの
+    /// 消した印のところにこの版が届いたら、いまの版にしないか。消した版か、消す前に家族に最後に見えていた版
     fn replaced(&self, ver: &str) -> bool {
         [&self.was, &self.known].into_iter().any(|v| v.as_deref() == Some(ver))
     }
@@ -118,16 +118,15 @@ impl Item {
     }
     /// 持ち主には、消した件が家族に最後に見えていた版も渡す。控えから戻したあとの送り直しに要る
     fn write(&self, db: &Db, mine: bool, out: &mut String) -> Result<()> {
-        let Item { group, id, deleted, ver, stamp, rev, seq, .. } = self;
+        let Item { group, id, deleted, ver, stamp, rev, born, seq, .. } = self;
         let data = self.data.as_deref().unwrap_or("null");
         let _ = write!(
             out,
-            r#"{{"t":"item","group":"{group}","id":"{id}","deleted":{deleted},"data":{data},"ver":"{ver}","stamp":{stamp},"rev":{rev},"seq":{seq},"was":"#
+            r#"{{"t":"item","group":"{group}","id":"{id}","deleted":{deleted},"data":{data},"ver":"{ver}","stamp":{stamp},"rev":{rev},"born":{born},"seq":{seq},"was":"#
         );
-        // 家族に知らせるのは、家族が見ていた版を消したことだけ
-        match if mine { &self.was } else { &self.known } {
-            Some(was) if self.deleted => drop(write!(out, "\"{was}\"")),
-            _ => out.push_str("null"),
+        match &self.was {
+            Some(was) => drop(write!(out, "\"{was}\"")),
+            None => out.push_str("null"),
         }
         if let Some(known) = self.known.as_ref().filter(|_| mine && self.deleted) {
             let _ = write!(out, r#","known":"{known}""#);
@@ -585,9 +584,11 @@ impl Work<'_> {
             return Ok(());
         }
         let live: Vec<String> =
-            self.db.all("SELECT id FROM items WHERE group_id = ? AND deleted = 0 ORDER BY seq", [&g.id], |r| r.get(0))?;
+            self.db.all("SELECT id FROM items WHERE group_id = ? AND deleted = 0 ORDER BY born", [&g.id], |r| r.get(0))?;
+        // 負けた版があると rev と seq が進んでいるので、rev は振り直し、順番は、家族にも見える born で決める。
+        // そうしないと、「自分だけ」の間にどの件で負けたかが、家族に分かる
         for id in live {
-            self.db.run("UPDATE items SET seq = ?, fam = 1 WHERE group_id = ? AND id = ?", params![self.next()?, g.id, id])?;
+            self.db.run("UPDATE items SET seq = ?1, rev = ?1, fam = 1 WHERE group_id = ?2 AND id = ?3", params![self.next()?, g.id, id])?;
         }
         // 家族の端末は丸ごと受け取り直すので、前に消した件を知らせなくてよい。
         // 「自分だけ」の間に消した件だけを隠すと、隠したことが分かるので、全部を同じに隠す
@@ -656,7 +657,9 @@ impl Work<'_> {
 
     /// 書いた人の画面に、いまの版が出ていたか
     fn saw_current(&self, cur: &Item, base: &Base) -> bool {
-        cur.rev <= base.rev || base.ver.as_ref() == Some(&cur.ver) || cur.device.as_ref() == Some(&self.me.screen)
+        // いまの版になった番号。rev は、負けた版ができたときと「家族」にしたときにも進む
+        let since = if cur.recovered { cur.rev } else { cur.born };
+        since <= base.rev || base.ver.as_ref() == Some(&cur.ver) || cur.device.as_ref() == Some(&self.me.screen)
     }
 
     #[expect(clippy::too_many_arguments, reason = "変更1つの中身を、そのまま渡している")]
@@ -786,17 +789,6 @@ impl Work<'_> {
             group: cur.group,
             id: cur.id,
         })
-    }
-
-    /// サーバーにある消した印に、持ち主の端末が覚えていた、もっと新しい印の中身を移す。家族への返事は変えない
-    fn remember(&self, mark: &Item) -> Result<()> {
-        self.next()?; // これも控えから戻すと失われるので、番号を進めて気づけるようにする
-        self.db.run(
-            "UPDATE items SET was = coalesce(?1, was), known = coalesce(?2, known), born = ?3, recovered = 1
-             WHERE group_id = ?4 AND id = ?5 AND deleted = 1",
-            params![mark.was, mark.known, mark.born, mark.group, mark.id],
-        )?;
-        Ok(())
     }
 
     fn write_result(&self, op: &Op<'_>, status: Status, out: &mut String) -> Result<()> {
@@ -1036,6 +1028,7 @@ impl Work<'_> {
         Ok(Status::Ok)
     }
 
+    /// 決まりは docs/design.md の「巻き戻り」の表のとおり
     fn recover_item(&self, r: &Object<'_>) -> Result<Status> {
         let read = || {
             let group = id_like(r.get("group"), is_group_id)?;
@@ -1061,38 +1054,36 @@ impl Work<'_> {
                     person: self.me.person.clone(),
                     fam: false,
                     recovered: true,
-                    born: stamp(r.get("rev"))?,
+                    born: stamp(r.get("born"))?,
                     was,
                     files: 0,
                     known,
                 },
+                stamp(r.get("rev"))?,
                 scope_of(r.get("scope"))?,
                 if deleted { Vec::new() } else { uses(r.get("files"))? },
             ))
         };
-        let Some((mut next, scope, mut files)) = read() else { return Ok(Status::Invalid) };
+        let Some((mut next, rev, scope, mut files)) = read() else { return Ok(Status::Invalid) };
         let Some(g) = self.group(&next.group)? else { return Ok(Status::NotFound) };
         let visible = g.visible_to(&self.me.person);
         let mine = g.owner == self.me.person;
         next.fam = g.scope == Scope::Family || !mine;
         let cur = self.item(&next.group, &next.id)?;
-        // 知っている番号の版は、もう新しい版か、消した印に置き換わっている。件は印だけになっても残るので、
-        // 件がないのに知っている番号を言うのは、家族の作り話だけ。印があるかを教えないように、同じ扱いにする
-        if cur.as_ref().is_some_and(|cur| cur.ver == next.ver) || ((cur.is_some() || !mine) && self.knows(next.born)?) {
+        // 知っている番号の版は、もう新しい版か、消した印に置き換わっている。rev だけが控えのあとに進んだ版もあるので、born も見る。
+        // 件は印だけになっても残るので、件がないのに知っている番号を言うのは、家族の作り話だけ。印があるかを教えないように、同じ扱いにする
+        if cur.as_ref().is_some_and(|cur| cur.ver == next.ver)
+            || ((cur.is_some() || !mine) && (self.knows(rev)? || self.knows(next.born)?))
+        {
             return Ok(Status::Ok);
         }
 
         if next.deleted {
             match cur {
-                Some(cur) if !cur.deleted && visible && next.replaced(&cur.ver) => {
+                Some(cur) if !cur.deleted && visible && Some(&cur.ver) == next.was.as_ref() => {
                     let stamp = next.stamp.max(cur.stamp + 1);
                     self.bury(&g, cur, &next.ver, stamp, true, next.born)?;
-                    if mine {
-                        self.remember(&next)?;
-                    }
                 }
-                // 控えにあった古い印に、そのあとに消した版のことを足す。古い画面の端末から生き返らせないため
-                Some(cur) if cur.deleted && mine && next.born > cur.born => self.remember(&next)?,
                 // サーバーにない件の印は、あとから届く同じ版を消すために残す。家族が知らない件かもしれないので、家族には渡さない
                 None if mine => {
                     let n = self.next()?;
@@ -1108,7 +1099,13 @@ impl Work<'_> {
         }
         let narrowed = mine && scope == Scope::Private && g.scope == Scope::Family;
         if let Some(cur) = cur {
-            let waiting = self.has_version(&next.group, &next.id, &next.ver)?;
+            // 履歴にもうあるか。あれば、負けた版か（見て書き直された版や、消した版なら false）
+            let kept: Option<bool> = self.db.get(
+                "SELECT lost FROM versions WHERE group_id = ? AND id = ? AND ver = ?",
+                [&next.group, &next.id, &next.ver],
+                |r| r.get(0),
+            )?;
+            let waiting = kept.is_some();
             let hidden = cur.hidden_from(&self.me.person, &g);
             if cur.deleted && (cur.replaced(&next.ver) || (hidden && waiting)) {
                 // 消した印だけが先に戻っていた。中身はここで初めて届いたので、ほかの消した件と同じく、ゴミ箱から戻せるようにする
@@ -1126,10 +1123,11 @@ impl Work<'_> {
                 self.save(&Item { rev: n, seq: n, ..next })?;
                 return Ok(Status::Ok);
             }
-            // next の番号はサーバーが知らないので、控えのあとに付いたもの。番号は時刻の順に進むので、いまの版より大きければ新しい。
+            // born は、送り直されても変わらない。サーバーが知らない番号は控えのあとに付いたもので、番号は時刻の順に進むので、大きければ新しい。
             // stamp は、消した印を越えるために進んだり、隠した印のあとで戻ったりするので、当てにしない。
-            // いまの版が、戻したあとに書かれたものなら、番号はいつも大きい。そのときだけ stamp で比べる
-            let newer = next.born > cur.born || (!cur.recovered && next.stamp > cur.stamp);
+            // いまの版が、戻したあとに書かれたものなら、番号はいつも大きい。どちらが先か分からないので、stamp で比べる。
+            // もう見て書き直された版なら、先だと分かっているので比べない
+            let newer = next.born > cur.born || (!cur.recovered && kept != Some(false) && next.stamp > cur.stamp);
             // 履歴にあるのに、いまの版より新しいのは、家族の端末が先に、見えないまとまりの履歴へ戻した版。
             // まとまりが見える端末が同じ版を送ってきたら、いまの版にする
             if waiting && (!visible || !newer) {
@@ -1148,7 +1146,8 @@ impl Work<'_> {
             if waiting {
                 self.db.run("DELETE FROM versions WHERE group_id = ? AND id = ? AND ver = ?", [&next.group, &next.id, &next.ver])?;
             }
-            self.keep(&cur, false, 0)?;
+            // 時刻だけで負けた版は、勝った版を書いた人が見ていない。勝った版が消されたら、いまの版に戻せるようにする
+            self.keep(&cur, cur.born > next.born, 0)?;
         } else if narrowed {
             return Ok(Status::ScopeChanged);
         }

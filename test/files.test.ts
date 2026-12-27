@@ -748,7 +748,7 @@ test('控えの前後で、同じ ID に違う中身を送っても、いま使�
   assert.equal(up('BBBB'), 200);
   const put = { kind: 'put', uid: 'u1', group: g, id: 'x', at: w.now, base: 0, baseVer: null, scope: 'family', data: 1, files: [at.id] };
   w.call('/v1/sync', other.key, { token: null, tab: null, now: w.now, ops: [put] });
-  const old = { group: g, id: 'y', deleted: false, data: 1, ver: 'v1', was: null, stamp: w.now, rev: 9999, scope: 'family', files: [{ id: at.id, size: 4, hash: hashOf('AAAA') }] };
+  const old = { group: g, id: 'y', deleted: false, data: 1, ver: 'v1', was: null, stamp: w.now, rev: 9999, born: 9999, scope: 'family', files: [{ id: at.id, size: 4, hash: hashOf('AAAA') }] };
   assert.equal(w.call('/v1/recover', other.key, { token, tab: null, groups: [], items: [old] }).status, 200);
   assert.equal(w.getFile(phone.key, { ...at, hash: hashOf('BBBB') }).status, 200);
   assert.deepEqual(w.app.db.all('SELECT item, file IS NULL AS missing FROM uses ORDER BY item'), [{ item: 'x', missing: 0 }, { item: 'y', missing: 1 }]);

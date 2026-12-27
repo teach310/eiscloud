@@ -816,12 +816,12 @@ async function repliesWith(size: number | null, recover = false): Promise<string
   await phone.sync();
   await other.sync();
   const token = (await other.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v;
-  if (recover) for (const rev of [1, old.rev, w.app.db.get<{ n: number }>('SELECT max(seq) AS n FROM items')!.n, 9e15]) for (const ver of [old.ver, 'made-up']) for (const stamp of [1, w.now]) {
+  if (recover) for (const rev of [1, old.rev, w.app.db.get<{ n: number }>('SELECT max(seq) AS n FROM items')!.n, 9e15]) for (const born of new Set([1, rev])) for (const ver of [old.ver, 'made-up']) for (const stamp of [1, w.now]) {
     for (const deleted of [false, true]) for (const group of [unseen, shared]) {
       copyFileSync(saved, `${saved}-now`); // 控えのファイルは、戻すとそのまま使われる
       w.restore(`${saved}-now`);
       const items = ['a', 'b', 'c', 'new', 'hidden', 'hidden2', 'nothing'].map((id) => ({
-        group, id, deleted, data: deleted ? null : 1, ver: ver === old.ver ? ver : `${ver}-${id}`, was: deleted ? old.ver : null, stamp, rev, scope: 'family',
+        group, id, deleted, data: deleted ? null : 1, ver: ver === old.ver ? ver : `${ver}-${id}`, was: deleted ? old.ver : null, stamp, rev, born, scope: 'family',
       }));
       const { status } = ask('/v1/recover', { token, tab: null, groups: [], items });
       assert.equal(status, 200);
@@ -880,9 +880,9 @@ test('控えのあとに「自分だけ」で作り直して消した件を、�
     const [one, two] = [w.person('one'), w.person('two')];
     const [phone, other] = [await w.device(one), await w.device(two)];
     const [g, elsewhere] = [await phone.create('notes', 'family'), await phone.create('notes', 'private')];
-    await phone.put(g, 'c', 'known');
+    for (const x of [g, elsewhere]) await phone.put(x, 'c', 'known');
     await settle(phone, other);
-    await phone.remove(g, 'c');
+    for (const x of [g, elsewhere]) await phone.remove(x, 'c');
     await settle(phone, other);
     const saved = w.backup();
     other.offline = true;
@@ -917,4 +917,84 @@ test('控えのあとに「自分だけ」で作り直して消した件を、�
   const [none, some] = [await replies(false), await replies(true)];
   assert.ok(none.length === 6 && none[1]!.includes('"deleted":true'));
   assert.deepEqual(some, none);
+});
+
+test('控えのあとの「自分だけ」の間に、書き直してから消したことは、家族への返事から分からない', async () => {
+  // 送り直しの順によっては、消した件が戻る。そのとき家族に見えるのは、「持ち主が何も隠さず、消してもいない」場合と同じ姿になる
+  type What = '消さない' | '消す' | '書き直して消す';
+  const replies = async (what: What, inBackup: boolean, first: '持ち主' | '家族', times: number): Promise<string[]> => {
+    const w = new World(random(9));
+    const [one, two] = [w.person('one'), w.person('two')];
+    const [phone, other] = [await w.device(one), await w.device(two)];
+    const [g, elsewhere] = [await phone.create('notes', 'family'), await phone.create('notes', 'private')];
+    await phone.put(g, 'k', 0);
+    if (inBackup) await phone.put(g, 'x', 'v0');
+    await settle(phone, other);
+    const saved = w.backup();
+    await phone.put(g, 'x', 'v1');
+    await settle(phone, other);
+    other.offline = true;
+    await phone.share(g, 'private');
+    await phone.sync();
+    // どの場合も、同じ回数だけ書いて送る。隠すものがなければ、家族の知らないまとまりに書く
+    const at = what === '書き直して消す' ? g : elsewhere;
+    await phone.put(at, 'x', 'SECRET');
+    await phone.sync();
+    await phone.remove(what === '消さない' ? elsewhere : g, 'x');
+    await phone.sync();
+    const from = w.replies.length;
+    for (let i = 0; i < times; i++) {
+      copyFileSync(saved, `${saved}-${i}`);
+      w.restore(`${saved}-${i}`);
+      w.now += 10 * MIN;
+      other.offline = false;
+      await settle(...(first === '家族' ? [other, phone] : [phone, other]));
+    }
+    await phone.share(g, 'family');
+    await settle(phone, other);
+    let n = 0;
+    const sync = (...ops: object[]) =>
+      w.call('/v1/sync', other.key, { token: null, tab: null, now: w.now, ops: ops.map((o) => ({ uid: `probe${n++}`, at: 1, base: 0, baseVer: null, group: g, id: 'x', ...o })) });
+    sync();
+    w.call('/v1/history', other.key, { group: g, id: 'x', before: null });
+    w.call('/v1/trash', other.key, { before: null });
+    sync({ kind: 'delete' });
+    sync({ kind: 'put', scope: 'family', data: 1 });
+    const out = w.replies.slice(from).filter((r) => r.person === two).map((r) => r.text);
+    w.end();
+    assert.ok(!out.join().includes('SECRET'));
+    // 通し番号は、見えない所での変更の数だけずれる（弱点として docs/design.md に書いてある）
+    return out.map((t) => t.replace(/"token":"[^"]*"/g, '').replace(/"(seq|rev|born)":\d+/g, '$1'));
+  };
+  for (const inBackup of [true, false]) for (const first of ['持ち主', '家族'] as const) for (const times of [1, 2]) {
+    const [none, removed, secret] = [await replies('消さない', inBackup, first, times), await replies('消す', inBackup, first, times), await replies('書き直して消す', inBackup, first, times)];
+    const same = [none, removed].some((x) => JSON.stringify(x) === JSON.stringify(secret));
+    assert.ok(same, [inBackup, first, times].join());
+  }
+});
+
+test('「自分だけ」の間に、どの件で同時の書き込みが負けたかは、共有したあとの家族への返事から分からない', async () => {
+  const replies = async (at: 'a' | 'b'): Promise<string[]> => {
+    const w = new World(random(9));
+    const [one, two] = [w.person('one'), w.person('two')];
+    const [phone, mac, other] = [await w.device(one), await w.device(one), await w.device(two)];
+    const g = await phone.create('notes', 'private');
+    for (const id of ['a', 'b']) await phone.put(g, id, id);
+    await settle(phone, mac, other);
+    mac.offline = true;
+    await mac.put(g, at, 'loses');
+    for (const id of ['a', 'b']) await phone.put(g, id, `${id}2`);
+    await phone.sync();
+    mac.offline = false;
+    await settle(mac, phone);
+    assert.equal((await phone.cloud.history(g, at)).versions[0]!.lost, true);
+    await phone.share(g, 'family');
+    await settle(phone, other);
+    for (const id of ['a', 'b']) await other.cloud.history(g, id);
+    const out = w.replies.filter((r) => r.person === two).map((r) => r.text);
+    w.end();
+    assert.ok(out.join().includes('"a2"'));
+    return out;
+  };
+  assert.deepEqual(await replies('b'), await replies('a'));
 });

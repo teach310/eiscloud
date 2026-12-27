@@ -1072,7 +1072,7 @@ export class Cloud {
       const list = part.map((i: StoredItem): RecoverItem => {
         const g = known.get(i.group)!;
         return {
-          group: i.group, id: i.id, deleted: i.deleted, data: i.data, ver: i.ver, was: i.was, stamp: i.stamp, rev: i.rev,
+          group: i.group, id: i.id, deleted: i.deleted, data: i.data, ver: i.ver, was: i.was, stamp: i.stamp, rev: i.rev, born: i.born,
           ...(i.known && { known: i.known }),
           ...(i.files && { files: i.files }),
           // 受け取りの途中で、まとまりだけが新しいと、この件が「家族」になる前のものか分からない
