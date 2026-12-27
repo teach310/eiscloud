@@ -36,7 +36,6 @@ interface ItemRec {
   fam: number;
   recovered: number;
   born: number;
-  landed: number;
   was: string | null;
 }
 interface VersionRec {
@@ -83,6 +82,7 @@ function isValidOp(op: Op): boolean {
   if (op.kind === 'share') {
     return (
       isScope(op.scope) && (op.seen === null || typeof op.seen === 'string') &&
+      Array.isArray(op.shown) && op.shown.length <= LIMITS.shown && op.shown.every(isItemId) &&
       Array.isArray(op.cancels) && op.cancels.length <= LIMITS.cancels && op.cancels.every(isItemId)
     );
   }
@@ -163,8 +163,8 @@ export class Room {
   }
   #save(i: ItemRec): void {
     this.#db.run(
-      'INSERT OR REPLACE INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      i.group_id, i.id, i.data, i.deleted, i.ver, i.stamp, i.rev, i.seq, i.device, i.person, i.fam, i.recovered, i.born, i.landed, i.was,
+      'INSERT OR REPLACE INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      i.group_id, i.id, i.data, i.deleted, i.ver, i.stamp, i.rev, i.seq, i.device, i.person, i.fam, i.recovered, i.born, i.was,
     );
   }
   #keep(i: ItemRec, how: { lost?: boolean; trash?: boolean }): void {
@@ -177,9 +177,9 @@ export class Room {
     );
   }
   /** 負けた版を履歴に入れる。件の番号も進めて、「この負けをまだ知らない端末」を見分けられるようにする */
-  #keepLoser(cur: ItemRec, loser: Omit<ItemRec, 'rev' | 'seq' | 'born' | 'landed'>): void {
+  #keepLoser(cur: ItemRec, loser: Omit<ItemRec, 'rev' | 'seq' | 'born'>): void {
     const n = this.#next();
-    this.#keep({ ...loser, rev: n, seq: n, born: n, landed: n }, { lost: true });
+    this.#keep({ ...loser, rev: n, seq: n, born: n }, { lost: true });
     this.#save({ ...cur, rev: n, seq: n });
   }
 
@@ -214,24 +214,15 @@ export class Room {
     }
   }
 
-  /**
-   * いま「家族」にすると、押した人の画面になかった中身が見えてしまうか。
-   * 別の端末が「自分だけ」のつもりで書き、押した時点ではまだ届いていなかったものが当たる。
-   * 自分の端末が書いたものは、残す動きなら必ず画面にある。残さない動きでは、返事が切れると
-   * 「書けていない」として画面から消えるので、いっしょに送ってきたもの（sent）だけを画面にあるとみなす
-   * （device にタブの ID が付いているので、me.device とは一致しない）。
-   */
-  #hasUnseen(g: GroupRec, seen: number, me: Caller, sent: ReadonlySet<string>): boolean {
-    return this.#db
-      .all<{ ver: string; device: string | null }>(
-        'SELECT ver, device FROM items WHERE group_id = ? AND deleted = 0 AND fam = 0 AND landed > ?', g.id, seen,
-      )
-      .some((i) => !sent.has(i.ver) && i.device !== me.device);
+  /** いま「家族」にすると、押した人の画面になかった版（shown にない版）が、家族に初めて見えてしまうか */
+  #hasUnseen(g: GroupRec, shown: string[]): boolean {
+    const seen = new Set(shown);
+    return this.#db.all<{ ver: string }>('SELECT ver FROM items WHERE group_id = ? AND deleted = 0 AND fam = 0', g.id).some((i) => !seen.has(i.ver));
   }
 
   // ---- 端末からの変更 ----
 
-  #apply(op: Op, me: Caller, skew: number, sent: ReadonlySet<string>): OpStatus {
+  #apply(op: Op, me: Caller, skew: number): OpStatus {
     if (!isValidOp(op)) return 'invalid';
     const now = this.#now();
     /** 端末の時計のずれを直した「書いた時刻」。未来にはならない */
@@ -244,20 +235,20 @@ export class Room {
       return 'ok';
     }
     if (!g || !canSee(g, me.person)) return 'not_found';
-    if (op.kind === 'share') return this.#share(g, op, me, wrote, sent);
+    if (op.kind === 'share') return this.#share(g, op, me, wrote);
     if (op.kind === 'put') return this.#put(g, op, me, wrote);
     return this.#delete(g, op, me, wrote);
   }
 
-  #share(g: GroupRec, op: ShareOp, me: Caller, wrote: number, sent: ReadonlySet<string>): OpStatus {
+  #share(g: GroupRec, op: ShareOp, me: Caller, wrote: number): OpStatus {
     if (g.owner !== me.person) return 'forbidden';
     const sawCurrent = g.seq <= op.base || g.device === me.screen;
     if (!sawCurrent && wrote <= g.stamp) return 'ok';
     if (op.scope === 'family' && g.scope === 'private') {
-      const seen = op.seen === null ? null : this.#parseToken(op.seen, me);
       // 控えから戻す前に押した共有は、いまの中身を見て押したとは言えない
+      const seen = op.seen === null ? null : this.#parseToken(op.seen, me);
       if (op.seen !== null && (!seen || !this.#isIntact(seen))) return 'unseen';
-      if (this.#hasUnseen(g, seen?.seq ?? 0, me, sent)) return 'unseen';
+      if (this.#hasUnseen(g, op.shown)) return 'unseen';
     }
     this.#setScope(g, op.scope, Math.max(wrote, g.stamp + 1), me.screen);
     return 'ok';
@@ -296,7 +287,7 @@ export class Room {
       mine.stamp = Math.max(wrote, cur.stamp + 1);
     }
     const n = this.#next();
-    this.#save({ ...mine, rev: n, seq: n, born: n, landed: n });
+    this.#save({ ...mine, rev: n, seq: n, born: n });
     return 'ok';
   }
 
@@ -318,7 +309,7 @@ export class Room {
       this.#save({
         // 書いた端末の画面にも、負けたあとは別の版が出ている。まだ誰も見ていないものとして入れる
         ...cur, data: rival.data, ver: rival.ver, device: null, person: rival.person, fam: rival.fam,
-        recovered: 0, stamp, rev: n, seq: n, born: n, landed: n,
+        recovered: 0, stamp, rev: n, seq: n, born: n,
       });
       return 'ok';
     }
@@ -330,7 +321,7 @@ export class Room {
     const n = this.#next();
     this.#save({
       ...cur, ...by, data: null, deleted: 1, device: me.screen, person: me.person,
-      fam: g.scope === 'family' ? 1 : 0, rev: n, seq: n, landed: n, was: cur.ver,
+      fam: g.scope === 'family' ? 1 : 0, rev: n, seq: n, was: cur.ver,
     });
   }
 
@@ -369,7 +360,6 @@ export class Room {
         const { batch } = this.#db.get<{ batch: number }>(
           'UPDATE devices SET batch = batch + 1 WHERE id = ? RETURNING batch', me.device,
         )!;
-        const sent = new Set(req.ops.map((o) => o.uid));
         for (const op of req.ops) {
           const done = this.#db.get<{ status: OpStatus }>('SELECT status FROM ops WHERE device = ? AND uid = ?', me.device, op.uid);
           let status: OpStatus;
@@ -377,7 +367,7 @@ export class Room {
             status = done.status;
             this.#db.run('UPDATE ops SET batch = ? WHERE device = ? AND uid = ?', batch, me.device, op.uid);
           } else {
-            status = this.#apply(op, me, skew, sent);
+            status = this.#apply(op, me, skew);
             if (op.kind === 'share' && status !== 'invalid') {
               for (const uid of op.cancels) {
                 this.#db.run('INSERT OR IGNORE INTO ops VALUES (?, ?, ?, ?, ?)', me.device, uid, batch, now, 'ok');
@@ -511,7 +501,7 @@ export class Room {
       // サーバーにない件の印は、あとから届く同じ版を消すために残す。家族が知らない件かもしれないので、家族には渡さない
       if (!cur && mine) {
         const n = this.#next();
-        this.#save({ ...next, fam: 0, rev: n, seq: n, landed: n });
+        this.#save({ ...next, fam: 0, rev: n, seq: n });
       }
       return 'ok';
     }
@@ -519,7 +509,7 @@ export class Room {
     if (cur) {
       if (cur.deleted && cur.was === r.ver) {
         // 消した印だけが先に戻っていた。中身はここで初めて届いたので、ほかの消した件と同じく、ゴミ箱から戻せるようにする
-        if (!this.#hasVersion(r.group, r.id, r.ver)) this.#keep({ ...next, fam: mine ? 0 : 1, rev: 0, seq: 0, landed: 0 }, { trash: true });
+        if (!this.#hasVersion(r.group, r.id, r.ver)) this.#keep({ ...next, fam: mine ? 0 : 1, rev: 0, seq: 0 }, { trash: true });
         return 'ok';
       }
       // 送り直された版どうしは、失われる前の番号の順で比べる。stamp は、消した印を越えるために進むことがある
@@ -541,7 +531,7 @@ export class Room {
       return 'scope_changed';
     }
     const n = this.#next();
-    this.#save({ ...next, rev: n, seq: n, landed: n });
+    this.#save({ ...next, rev: n, seq: n });
     return 'ok';
   }
 

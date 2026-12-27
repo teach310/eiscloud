@@ -1,4 +1,4 @@
-import type { ItemRow, Op, OpStatus, Scope } from '../shared/protocol.ts';
+import type { ItemRow, Op, OpStatus, Scope, ShareOp } from '../shared/protocol.ts';
 
 /** サーバーから届いた、まとまりの状態 */
 export interface StoredGroup {
@@ -23,7 +23,10 @@ export interface StoredItem extends Omit<ItemRow, 't'> {
 export interface Pending {
   k: number;
   service: string;
-  op: Op;
+  /** 共有の shown は、下の shown から送るときに作る */
+  op: Exclude<Op, ShareOp> | Omit<ShareOp, 'shown'>;
+  /** 「家族にする」なら、押した画面にあった件の ID と版。押したあとにこの端末で書いたり消したりした分は、入れ替えてある */
+  shown?: [id: string, ver: string][];
   /** 一度でも送ろうとしたか。送ったかもしれない変更は、あとから書き換えない */
   tried: boolean;
   /** 続けて書いた分をまとめたときの、最初に書いた時刻 */

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CloudError } from '../src/client/index.ts';
-import { LIMITS } from '../src/shared/protocol.ts';
+import { LIMITS, type Op } from '../src/shared/protocol.ts';
 import { Device, MIN, World } from './harness.ts';
 
 async function family() {
@@ -41,7 +41,7 @@ test('「自分だけ」のデータは、中身も ID もサービス名も、�
     w.call('/v1/sync', keyOf(other), {
       token: null, tab: null, now: w.now, ops: [
         { ...base, uid: 'u1', kind: 'put', data: 1, scope: 'family' }, { ...base, uid: 'u2', kind: 'delete' },
-        { ...base, uid: 'u3', kind: 'share', scope: 'family', seen: null, cancels: [] }, { ...base, uid: 'u4', kind: 'group', service: 'diary' },
+        { ...base, uid: 'u3', kind: 'share', scope: 'family', seen: null, shown: [], cancels: [] }, { ...base, uid: 'u4', kind: 'group', service: 'diary' },
         { ...base, uid: 'u5', kind: 'put', data: 1, scope: 'private' },
       ].map((o) => ({ ...o, uid: o.uid + (group === g ? 'a' : 'b') })),
     });
@@ -188,7 +188,7 @@ test('家族は直せるが、共有は切り替えられない。他人の名�
   await settle(other, phone);
   assert.deepEqual(await phone.view(), { [`${g}/x`]: 'fixed', [`${g}/y`]: 'added' });
   await assert.rejects(other.share(g, 'private'), code('forbidden'));
-  const base = { at: w.now, base: Number.MAX_SAFE_INTEGER, seen: null, cancels: [] };
+  const base = { at: w.now, base: Number.MAX_SAFE_INTEGER, seen: null, shown: [], cancels: [] };
   const { body } = w.call('/v1/sync', keyOf(other), {
     token: null, tab: null, now: w.now, ops: [
       { ...base, uid: 'a', kind: 'share', group: g, scope: 'private' },
@@ -572,6 +572,115 @@ test('負けて履歴に入った自分の書き込みが、別の端末の削�
   assert.deepEqual(await other.view(), {});
   assert.deepEqual(await phone.cloud.blockedShares(), [g]);
   assert.equal((await phone.view())[`${g}/x`], 'SECRET');
+  w.end();
+});
+
+test('返事が届かなかった自分の書き込みが生き返ったあと、知らずに消して、同じ送信で共有しても（押してから消しても）、家族に見えない', async () => {
+  for (const pressFirst of [false, true]) {
+    const { w, phone, mac, other, g } = await mine();
+    await phone.put(g, 'x', 'SECRET');
+    w.now += MIN;
+    await mac.put(g, 'x', 'newer');
+    await mac.sync();
+    phone.fault = () => 'drop_reply';
+    await phone.cloud.sync(); // SECRET は負けて履歴に入ったが、phone は届いたことを知らない
+    phone.fault = () => 'none';
+    await mac.remove(g, 'x');
+    await mac.sync(); // mac が見ていない SECRET が代わりに残る
+    if (pressFirst) await phone.share(g, 'family'); // 押したときは SECRET が見えているが、届く前に消す
+    await phone.remove(g, 'x');
+    if (!pressFirst) await phone.share(g, 'family');
+    assert.deepEqual(await phone.view(), {}); // 押した画面には何もない。送るのは、書き込み、削除、共有の3つ
+    for (const d of [phone, other]) await d.sync();
+    assert.deepEqual(await other.view(), {});
+    assert.deepEqual(await phone.cloud.blockedShares(), [g]);
+    assert.equal((await phone.view())[`${g}/x`], 'SECRET');
+    w.end();
+  }
+});
+
+test('共有を押したあと、送り終える前に別の端末の書き込みが届いて画面に出ても、押したときに見ていないので共有しない', async () => {
+  const { w, phone, mac, other, g } = await mine();
+  await phone.cloud.write((t) => { for (let i = 0; i < LIMITS.opsPerRequest; i++) t.put(g, `i${i}`, i); });
+  await phone.share(g, 'family'); // 変更が多いので、共有は2回目の送信になる
+  await mac.put(g, 'x', 'SECRET');
+  await mac.sync(); // phone には、1回目の返事で届く
+  let calls = 0;
+  phone.fault = () => (++calls > 1 ? 'drop_request' : 'none');
+  assert.equal(await phone.cloud.sync(), 'offline');
+  phone.fault = () => 'none';
+  assert.equal((await phone.view())[`${g}/x`], 'SECRET');
+  await phone.put(g, 'y', 'after'); // 押したあとに書いても、届いた版は「見て押した」ことにならない
+  await phone.sync();
+  assert.deepEqual(await phone.cloud.blockedShares(), [g]);
+  await other.sync();
+  assert.deepEqual(await other.view(), {});
+  await phone.share(g, 'family'); // 見て押し直せば、共有される
+  for (const d of [phone, other]) await d.sync();
+  assert.equal((await other.view())[`${g}/x`], 'SECRET');
+  w.end();
+});
+
+test('もう家族に見えていた中身は、押した画面にまだ届いていなくても、共有を断る理由にしない', async () => {
+  const { w, phone, other } = await family();
+  const g = await phone.create('notes', 'family');
+  await phone.put(g, 'x', 'mine');
+  await settle(phone, other);
+  await other.put(g, 'y', 'theirs');
+  await other.sync();
+  phone.fault = () => 'drop_reply';
+  await phone.share(g, 'private');
+  await phone.cloud.sync();
+  phone.fault = () => 'none';
+  await phone.share(g, 'family');
+  assert.deepEqual(await phone.view(), { [`${g}/x`]: 'mine' }); // y を見ないまま押した
+  await settle(phone, other);
+  assert.deepEqual(await phone.cloud.blockedShares(), []);
+  for (const d of [phone, other]) assert.deepEqual(await d.view(), { [`${g}/x`]: 'mine', [`${g}/y`]: 'theirs' });
+  w.end();
+});
+
+test('1回の書き込みの中で共有を押して取り消すと、何もなかったことになる', async () => {
+  const { w, phone, other, g } = await mine();
+  await phone.cloud.write((t) => {
+    t.share(g, 'family');
+    t.put(g, 'x', 'SECRET');
+    t.share(g, 'private');
+  });
+  await settle(phone, other);
+  assert.deepEqual(await other.view(), {});
+  assert.equal((await phone.view())[`${g}/x`], 'SECRET');
+  assert.deepEqual(await phone.cloud.blockedShares(), []);
+  w.end();
+});
+
+test('件が多すぎて版の一覧に入らないまとまりは、はっきり断る。押したあとに増えても、漏れず、同期も止まらない', async (t) => {
+  // 上限いっぱいでも、1回の送信に入る（ver は 32 文字）
+  assert.ok(LIMITS.shown * '"",'.length + LIMITS.shown * 32 < LIMITS.sendBytes);
+  const limits: { shown: number } = LIMITS;
+  const { shown } = limits;
+  t.after(() => { limits.shown = shown; });
+  limits.shown = 3;
+  const { w, phone, other } = await mine();
+  const g = await phone.create('notes', 'private');
+  for (const id of ['a', 'b', 'c']) await phone.put(g, id, id);
+  await phone.share(g, 'family'); // ちょうど上限
+  await phone.put(g, 'd', 'd'); // 押したあとに超えた
+  phone.onArrive = async (_, body) => {
+    for (const op of (body as { ops?: Op[] }).ops ?? []) if (op.kind === 'share') assert.ok(op.shown.length <= 3);
+    return () => undefined;
+  };
+  for (const d of [phone, other]) await d.sync();
+  assert.equal(await phone.cloud.pendingCount(), 0);
+  assert.deepEqual(await phone.cloud.blockedShares(), [g]);
+  assert.ok(!(await other.groups()).includes(g));
+  await assert.rejects(phone.share(g, 'family'), code('too_large'));
+  assert.deepEqual(await phone.cloud.blockedShares(), [g]);
+  assert.equal(Object.keys(await phone.view('notes')).filter((k) => k.startsWith(g)).length, 4);
+  await phone.remove(g, 'd');
+  await phone.share(g, 'family');
+  for (const d of [phone, other]) await d.sync();
+  assert.deepEqual(Object.keys(await other.view()).sort(), ['a', 'b', 'c'].map((id) => `${g}/${id}`));
   w.end();
 });
 

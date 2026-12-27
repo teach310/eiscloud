@@ -210,8 +210,10 @@ test('壊れた入力や大きすぎる入力で落ちず、ほかの変更も�
   const nest = (n: number) => JSON.parse('['.repeat(n) + ']'.repeat(n)) as unknown;
   const ops = [
     { uid: 'a', kind: 'group', group, service: 'notes', at: 0 },
-    { uid: 'z', kind: 'share', group, scope: 'private', at: 0, base: 0, seen: 5, cancels: [] },
-    { uid: 'y', kind: 'share', group, scope: 'private', at: 0, base: 0, seen: null, cancels: ['a', {}] },
+    { uid: 'z', kind: 'share', group, scope: 'private', at: 0, base: 0, seen: 5, shown: [], cancels: [] },
+    { uid: 'y', kind: 'share', group, scope: 'private', at: 0, base: 0, seen: null, shown: [], cancels: ['a', {}] },
+    ...[['a', {}], 'a', undefined, Array.from({ length: LIMITS.shown + 1 }, () => 'a')].map((shown, i) => (
+      { uid: `s${i}`, kind: 'share', group, scope: 'private', at: 0, base: 0, seen: null, shown, cancels: [] })),
     { ...put, uid: 'b', id: 'x', data: 'x'.repeat(LIMITS.dataBytes) }, { ...put, uid: 'c', id: '../x', data: 1 },
     { ...put, uid: 'd', id: 'x' }, { ...put, uid: 'e', id: 'x', data: 1, base: -1 }, { ...put, uid: 'f', id: 'x', data: 1, at: '0' },
     { ...put, uid: 'g', kind: 'explode' }, { uid: 'h' }, { ...put, uid: 'i', id: 'x', data: 1, scope: 'public' },
@@ -221,7 +223,7 @@ test('壊れた入力や大きすぎる入力で落ちず、ほかの変更も�
   ];
   const { results } = JSON.parse((await send({ token: null, now: -1e300, ops })).text) as { results: { uid: string; status: string }[] };
   assert.equal(results.filter((r) => r.status === 'ok').map((r) => r.uid).join(''), 'ajkl');
-  assert.equal(results.filter((r) => r.status === 'invalid').length, 11);
+  assert.equal(results.filter((r) => r.status === 'invalid').length, 15);
   // 返事を作れないほど深いものが、紛れ込んで全体を止めない
   const abyss = `{"token":null,"now":0,"ops":[${JSON.stringify({ ...put, uid: 'n', id: 'abyss' }).slice(0, -1)},"data":${'['.repeat(100_000)}${']'.repeat(100_000)}}]}`;
   assert.match((await send(abyss)).text, /"uid":"n","status":"invalid"/);

@@ -139,6 +139,8 @@ function localKeys(name: string): KeyStore {
   };
 }
 
+const toOp = ({ op, shown }: Pending): Op => (op.kind === 'share' ? { ...op, shown: (shown ?? []).map(([, ver]) => ver) } : op);
+
 async function meta<T>(tx: Tx, k: MetaValue['k'], or: T): Promise<T> {
   return ((await tx.get('meta', k))?.v as T | undefined) ?? or;
 }
@@ -405,6 +407,8 @@ export class Cloud {
       if (!mine) added.delete(p);
     };
     const lastShare = (group: string) => outbox.findLast((p) => p.op.kind === 'share' && p.op.group === group);
+    /** まだ送れていない「家族にする」に付ける、押した画面の版（件の ID → 版）。この書き込みで変わる分だけ */
+    const shown = new Map<string, Map<string, string>>();
 
     for (const c of changes) {
       if (!isGroupId(c.group)) throw new CloudError('invalid');
@@ -434,6 +438,7 @@ export class Cloud {
           // まだ届いたと分かっていない「家族にする」を取り消す。残して後ろに「自分だけ」を足すと、
           // その2つの間だけ「家族」になり、いまの中身が家族の履歴に残ってしまう
           remove(last);
+          shown.delete(c.group);
           const before = lastShare(c.group);
           const after = outbox.filter((p) => p.op.group === c.group && p.k > (before?.k ?? 0) && 'id' in p.op);
           const scope = before?.op.kind === 'share' ? before.op.scope : (base?.scope ?? 'private');
@@ -444,6 +449,11 @@ export class Cloud {
           }
         } else {
           share([]);
+          if (c.scope === 'family') {
+            const now = await this.#shown(tx, c.group, outbox);
+            if (now.size > LIMITS.shown) throw new CloudError('too_large');
+            shown.set(c.group, now);
+          }
         }
         continue;
       }
@@ -454,7 +464,7 @@ export class Cloud {
       // 送れていない変更の上に書くときは、その変更を書いたときに見ていた版を引き継ぐ
       const from = last && 'baseVer' in last.op ? last.op : { base: stored?.rev ?? 0, baseVer: stored?.ver ?? null };
       const seen = { base: from.base, baseVer: from.baseVer };
-      let op: Op;
+      let op: Pending['op'];
       let since = at;
       if (c.kind === 'delete') {
         op = { ...common, kind: 'delete', id: c.id, ...seen };
@@ -471,13 +481,37 @@ export class Cloud {
         }
       }
       append({ service, op, tried: false, since });
-      // 「家族にする」は、いつもまとまりの変更の最後に送る。届いたときの画面にない中身を、家族に見せないため。
-      // 一度送ろうとしたものも動かしてよい（先に届いていれば、uid で見分けて2回目は無視される）
-      const pendingShare = lastShare(c.group);
-      if (pendingShare?.op.kind === 'share' && pendingShare.op.scope === 'family') moveToEnd(pendingShare);
+      // 共有を押したあとに書いた分は、新しい版に入れ替え、消した分は抜く。別の端末から届いた版は足さない
+      const pressed = lastShare(c.group);
+      if (pressed?.op.kind === 'share' && pressed.op.scope === 'family') {
+        const now = shown.get(c.group) ?? new Map(pressed.shown);
+        if (op.kind === 'put') now.set(c.id, op.uid);
+        else now.delete(c.id);
+        shown.set(c.group, now);
+      }
+    }
+    // 「家族にする」は、いつもまとまりの変更の最後に送る。届いたときの画面にない中身を、家族に見せないため。
+    // 一度送ろうとしたものも動かしてよい（先に届いていれば、uid で見分けて2回目は無視される）
+    for (const [group, now] of shown) {
+      const p = lastShare(group)!;
+      // 押したあとに上限を超えたら、入らない分は付けない。サーバーが断るので、本人に伝わる
+      p.shown = [...now].slice(0, LIMITS.shown);
+      moveToEnd(p);
     }
     tx.put('meta', { k: 'n', v: n });
     return [...added];
+  }
+
+  /** いま画面にある、そのまとまりの件の版。まだ送れていない書き込みは、その uid が版になる */
+  async #shown(tx: Tx, group: string, outbox: Pending[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    for (const i of await tx.itemsOf(group)) if (!i.deleted) out.set(i.id, i.ver);
+    for (const { op } of outbox) {
+      if (op.group !== group) continue;
+      if (op.kind === 'put') out.set(op.id, op.uid);
+      if (op.kind === 'delete') out.delete(op.id);
+    }
+    return out;
   }
 
   /** online の動き：サーバーが受け取るまで待つ。だめなら取り消して、はっきり断る */
@@ -684,7 +718,7 @@ export class Cloud {
       this.#emit(false);
       throw new CloudError('unregistered');
     }
-    const res = await this.#ask<SyncResponse>('/v1/sync', { token, now: this.#now(), ops: sent.map((p) => p.op), tab: this.#tab }, me.key);
+    const res = await this.#ask<SyncResponse>('/v1/sync', { token, now: this.#now(), ops: sent.map(toOp), tab: this.#tab }, me.key);
     if (res.status === 'rewound') {
       if (token === null) throw new CloudError('server');
       await this.#recover(me, token);

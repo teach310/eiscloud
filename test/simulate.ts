@@ -191,6 +191,12 @@ class Simulation {
       const results = (reply as { results?: OpResult[] }).results;
       if (!results) return;
       body.ops.forEach((op, i) => {
+        // 断りすぎない。断るのは、押した画面になかった中身が本当にあるときだけ（控えから戻したあとは、それだけで断ることがある）
+        if (op.kind === 'share' && results[i]!.status === 'unseen' && !this.rewound) {
+          const atPress = this.pressed.get(d.store)?.get(op.group) ?? new Set();
+          const live = this.w.app.db.all<{ data: string }>('SELECT data FROM items WHERE group_id = ? AND deleted = 0', op.group);
+          assert.ok(live.some((x) => { const v = JSON.parse(x.data) as string; return !atPress.has(v) || !before.get(op.group)!.screen.has(v); }), '見えている中身だけなのに、共有を断った');
+        }
         if (results[i]!.status !== 'ok') return;
         if (op.kind === 'delete' && this.rewound) this.removedLater.set(op.uid, { at: `${op.group}/${op.id}`, rev: op.base, ver: op.baseVer });
         const b = before.get(op.group)!;

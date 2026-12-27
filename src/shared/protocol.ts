@@ -17,6 +17,8 @@ export const LIMITS = {
   opsPerRequest: 200,
   /** 1つの共有の切り替えで取り消せる、前の共有の数 */
   cancels: 100,
+  /** 共有に付けられる版の数。送る量が sendBytes に収まる大きさにする */
+  shown: 20_000,
   /** 1回の返事に入れる行数と量の目安（最低1行は入れる） */
   pageRows: 500,
   pageBytes: 1024 * 1024,
@@ -61,7 +63,12 @@ export interface ShareOp extends OpBase {
   kind: 'share';
   scope: Scope;
   base: number;
-  /** 共有を押したとき、画面がどこまで届いていたか（そのときの同期の印）。まだ何も届いていなければ null */
+  /**
+   * 「家族」にするとき、押した画面にあった版（ver）を全部。まだ送っていない書き込みは、その uid が版になる。
+   * サーバーは、家族にまだ見えていない版が1つでもここになければ断る。「自分だけ」にするときは空
+   */
+  shown: string[];
+  /** 共有を押したときの同期の印。控えから戻す前に押したかどうかだけに使う。まだ何も届いていなければ null */
   seen: string | null;
   /** 送ったかもしれないが取り消した共有の uid。サーバーは、あとから届いても無視する */
   cancels: string[];
