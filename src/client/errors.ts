@@ -1,0 +1,37 @@
+import type { HeldReason } from './store.ts';
+
+export type CloudErrorCode =
+  | 'offline' // つながらない。オンラインだけの動きでは「書けていない」の意味
+  | 'unregistered' // 登録していないか、外された
+  | 'bad_code' // 登録番号が違うか、期限切れ
+  | 'try_later' // 登録番号の間違いが続いている
+  | 'wrong_person' // この端末には別の人のデータが残っている
+  | 'scope' // 確認した共有の状態と、いまの状態が違う
+  | 'too_large'
+  | 'full' // サーバーに、ファイルを置く場所がない
+  | 'device_full' // 端末に、ファイルを置く場所がない
+  | 'stopped' // オンラインだけの動きで、書き終える前に stopFile で取りやめた
+  | 'server'
+  | HeldReason;
+
+export class CloudError extends Error {
+  readonly code: CloudErrorCode;
+  constructor(code: CloudErrorCode) {
+    super(code);
+    this.name = 'CloudError';
+    this.code = code;
+  }
+}
+/** 「オンラインだけ」の動きで書けなかった */
+export class NotSavedError extends CloudError {
+  /** 送ったが返事がなかった。サーバーには入っているかもしれない */
+  readonly maybeSaved: boolean;
+  /** 同じ変更をもう一度送る。前の分が届いていても二重にならない */
+  readonly retry: () => Promise<void>;
+  constructor(code: CloudErrorCode, maybeSaved: boolean, retry: () => Promise<void>) {
+    super(code);
+    this.name = 'NotSavedError';
+    this.maybeSaved = maybeSaved;
+    this.retry = retry;
+  }
+}

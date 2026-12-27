@@ -1,6 +1,7 @@
-import { type Store, type StoredItem, TABLES, type Tx } from './store.ts';
+import { type Bodies, type Store, type StoredItem, TABLES, type Tx } from './store.ts';
 
 const VERSION = 1;
+const BODIES = 'bodies';
 
 const done = <T>(req: IDBRequest<T>): Promise<T> =>
   new Promise((resolve, reject) => {
@@ -23,9 +24,28 @@ export class IdbStore implements Store {
         const table = req.result.createObjectStore(t, { keyPath: 'k' });
         if (t === 'items') table.createIndex('group', 'group');
       }
+      req.result.createObjectStore(BODIES);
     };
     return new IdbStore(await done(req));
   }
+
+  /** ほかの表とは別のトランザクションにする。大きな中身を書いている間も、同期を待たせない */
+  async #body<T>(mode: 'readonly' | 'readwrite', use: (table: IDBObjectStore) => IDBRequest<T>[]): Promise<T[]> {
+    const t = this.#db.transaction(BODIES, mode, { durability: 'strict' });
+    const finished = new Promise<void>((resolve, reject) => {
+      t.oncomplete = () => resolve();
+      t.onabort = () => reject(t.error ?? new DOMException('aborted', 'AbortError'));
+    });
+    const reqs = use(t.objectStore(BODIES));
+    await finished;
+    return reqs.map((r) => r.result);
+  }
+  readonly bodies: Bodies = {
+    put: async (k, body) => void (await this.#body('readwrite', (t) => [t.put(body, k)])),
+    get: async (k) => (await this.#body('readonly', (t) => [t.get(k) as IDBRequest<Blob | undefined>]))[0],
+    keys: async () => (await this.#body('readonly', (t) => [t.getAllKeys()]))[0] as string[],
+    del: async (keys) => void (await this.#body('readwrite', (t) => keys.map((k) => t.delete(k)))),
+  };
 
   async tx<T>(mode: 'readonly' | 'readwrite', fn: (tx: Tx) => Promise<T>): Promise<T> {
     // strict: 書けたと返す前に、端末のディスクへ書き切る
