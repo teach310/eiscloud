@@ -4,9 +4,9 @@ iCloud のように使える、自宅サーバー。どのサービス（ファ�
 
 このリポジトリにあるのは、その中心の「データの部屋」。画面はない。
 
-- **サーバー**（`src/server/`）：人と端末の登録、データの保存、同期、共有、履歴とゴミ箱
-- **端末側のライブラリ**（`src/client/`）：ブラウザで動く。オフラインで書いた分をためて、つながったら送る
-- **やりとりの型と上限**（`src/shared/`）：両方が使う
+- **サーバー**（`server/`、Rust）：人と端末の登録、データの保存、同期、共有、履歴とゴミ箱
+- **端末側のライブラリ**（`src/client/`、TypeScript）：ブラウザで動く。オフラインで書いた分をためて、つながったら送る
+- **やりとりの型と上限**（`src/shared/`）：端末側が使う。サーバーの `server/src/protocol.rs` は、これと同じにする
 
 ## しくみ
 
@@ -20,12 +20,14 @@ iCloud のように使える、自宅サーバー。どのサービス（ファ�
 
 ## サーバーを動かす
 
-Node 24 が要る。ビルドはない。サーバーの実行に外部のパッケージは使わない。
+Linux で動く。ビルドには Rust 1.101 と C のコンパイラーが要る。できるのは `target/release/eiscloud` の1つだけで、動かすのにほかのものは要らない。
 
 ```sh
-npm run cli -- person add <名前> --admin   # 最初の持ち主を作る。ID が出る
-npm run cli -- code <人のID>               # 端末の登録番号を出す（10分間、1回だけ使える）
-npm start                                  # http://127.0.0.1:8787 で待つ
+npm run build                          # 中身は cargo build --release
+PATH="$PWD/target/release:$PATH"
+eiscloud person add <名前> --admin     # 最初の持ち主を作る。ID が出る
+eiscloud code <人のID>                 # 端末の登録番号を出す（10分間、1回だけ使える）
+eiscloud serve                         # http://127.0.0.1:8787 で待つ
 ```
 
 | 環境変数 | 意味 | 既定 |
@@ -34,7 +36,7 @@ npm start                                  # http://127.0.0.1:8787 で待つ
 | `EISCLOUD_HOST` | 待ち受ける場所 | `127.0.0.1` |
 | `EISCLOUD_PORT` | ポート | `8787` |
 
-ほかのコマンド（端末の一覧、外す、など）は `npm run cli` で出る。サーバーを動かしたまま使える。
+ほかのコマンド（端末の一覧、外す、など）は `eiscloud` だけで打つと出る。サーバーを動かしたまま使える。
 
 データベースを写すときは、ファイルをそのままコピーせず、SQLite の `VACUUM INTO` か backup の機能を使う。戻すときはサーバーを止め、ファイルを置き換え（`-wal` と `-shm` は消す）、起動する。特別な操作は要らない。控えのあとに外した端末は登録が復活するので、もう一度外す。
 
@@ -76,8 +78,11 @@ const lines = await cloud.items('notes', memo);
 ```sh
 npm ci
 npx playwright-core install chromium   # ブラウザのテストに使う
-npm run typecheck
-npm test                               # 30秒ほど
+npm run typecheck                      # TypeScript の型
+npm run check                          # Rust の書き方（cargo fmt、clippy）
+npm test                               # テスト用のビルドと、全部のテスト
 npm run test:long -- --minutes 30      # 長いランダム試験（--rewind で、控えから戻す場合だけ）
 npm run test:long -- --seed 123        # 同じ種なら、必ず同じ結果になる
 ```
+
+開発には Node 24 も要る。テストは TypeScript で書き、本物のサーバーを動かすものと、試験用の実行ファイル（`testkit/`）でサーバーの中を直接呼ぶものがある。`testkit/` は、時刻と乱数を決めたり、控えから戻したりするためのもので、`eiscloud` には入らない。

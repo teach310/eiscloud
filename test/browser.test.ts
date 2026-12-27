@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -8,8 +8,7 @@ import { join, normalize } from 'node:path';
 import { test } from 'node:test';
 import { type BrowserType, type Page, chromium, webkit } from 'playwright-core';
 import type { Cloud, CloudOptions } from '../src/client/index.ts';
-import { App } from '../src/server/app.ts';
-import { requestHandler } from '../src/server/http.ts';
+import { cli, kill, serve, side } from './process.ts';
 
 const SRC = join(import.meta.dirname, '../src');
 declare global {
@@ -25,14 +24,22 @@ globalThis.ready = true;
 
 /** 試験用のページと、クラウドの窓口を、同じ場所から出す */
 async function site(host: string) {
-  const app = new App(':memory:');
-  const api = requestHandler(app, () => undefined);
+  const dir = mkdtempSync(join(tmpdir(), 'eiscloud-'));
+  const file = join(dir, 'x.db');
+  const person = cli(file, 'person', 'add', 'one', '--admin');
+  const { child, port } = await serve(file);
   let cut = false; // 受け取ったあと、返事を返さずに切る
   const server = createServer((req, res) => {
     const path = req.url ?? '/';
     if (path.startsWith('/v1/')) {
-      if (cut) res.writeHead = () => { req.socket.destroy(); return res; };
-      return void api(req, res);
+      const { method, headers } = req;
+      const to = request({ host: '127.0.0.1', port, path, method, headers }, (reply) => {
+        if (cut) return void req.socket.destroy();
+        res.writeHead(reply.statusCode!, reply.headers);
+        reply.pipe(res);
+      });
+      to.on('error', () => req.socket.destroy());
+      return void req.pipe(to);
     }
     if (path === '/') return void res.writeHead(200, { 'content-type': 'text/html' }).end(PAGE);
     if (path.startsWith('/src/') && normalize(path) === path && path.endsWith('.ts')) {
@@ -43,9 +50,14 @@ async function site(host: string) {
   });
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   return {
-    app, url: `http://${host}:${(server.address() as AddressInfo).port}/`,
+    db: side(file), newCode: () => cli(file, 'code', person), url: `http://${host}:${(server.address() as AddressInfo).port}/`,
     setCut: (v: boolean) => (cut = v),
-    close: () => { server.closeAllConnections(); server.close(); app.close(); },
+    close: async () => {
+      server.closeAllConnections();
+      server.close();
+      await kill(child, 'SIGTERM');
+      rmSync(dir, { recursive: true, force: true });
+    },
   };
 }
 const ready = (page: Page) => page.waitForFunction(() => 'ready' in globalThis);
@@ -57,8 +69,6 @@ for (const [name, type] of [['Chromium', chromium], ['WebKit', webkit]] as [stri
 
   test(`${name}：オフラインで書く → 開き直す → つなぐ、が通る`, { skip, timeout: 60_000 }, async () => {
     const s = await site('127.0.0.1');
-    const person = s.app.accounts.addPerson('one', true).id;
-    const newCode = () => s.app.accounts.issueCode(person)!.code;
     const profile = mkdtempSync(join(tmpdir(), 'eiscloud-'));
     let ctx = await type.launchPersistentContext(profile);
     try {
@@ -74,7 +84,7 @@ for (const [name, type] of [['Chromium', chromium], ['WebKit', webkit]] as [stri
         });
         if ((await cloud.sync()) !== 'ok') throw new Error('sync');
         return g;
-      }, newCode());
+      }, s.newCode());
 
       // オフラインで書いて、ブラウザごと終わらせる
       await ctx.setOffline(true);
@@ -84,7 +94,7 @@ for (const [name, type] of [['Chromium', chromium], ['WebKit', webkit]] as [stri
       }, g);
       assert.equal(outcome, 'offline');
       await ctx.close();
-      assert.equal(s.app.db.get<{ n: number }>('SELECT count(*) AS n FROM items')!.n, 1);
+      assert.equal(s.db.get<{ n: number }>('SELECT count(*) AS n FROM items')!.n, 1);
 
       ctx = await type.launchPersistentContext(profile);
       page = await ctx.newPage();
@@ -120,15 +130,15 @@ for (const [name, type] of [['Chromium', chromium], ['WebKit', webkit]] as [stri
       await far.evaluate(async (code) => {
         await cloud.register(code, 'other');
         await cloud.sync();
-      }, newCode());
+      }, s.newCode());
       assert.equal((await view(far)).length, 22);
       assert.deepEqual(await view(page), await view(far));
       assert.deepEqual(await view(tab), await view(far));
       await other.close();
-      assert.equal(s.app.db.get<{ n: number }>('SELECT count(*) AS n FROM versions')!.n, 1);
+      assert.equal(s.db.get<{ n: number }>('SELECT count(*) AS n FROM versions')!.n, 1);
     } finally {
       await ctx.close();
-      s.close();
+      await s.close();
       rmSync(profile, { recursive: true, force: true });
     }
   });
@@ -136,7 +146,6 @@ for (const [name, type] of [['Chromium', chromium], ['WebKit', webkit]] as [stri
 
 test('http の LAN のページ（保護されていないページ）でも、オンラインだけの動きが使える', { timeout: 60_000 }, async () => {
   const s = await site('lan.test');
-  const person = s.app.accounts.addPerson('one', true).id;
   const browser = await chromium.launch({ args: ['--host-resolver-rules=MAP lan.test 127.0.0.1'] });
   try {
     const page = await browser.newPage();
@@ -151,8 +160,8 @@ test('http の LAN のページ（保護されていないページ）でも、�
         w.put(g, 'a', 'saved');
         return g;
       });
-    }, s.app.accounts.issueCode(person)!.code);
-    assert.equal(s.app.db.get<{ n: number }>('SELECT count(*) AS n FROM items')!.n, 1);
+    }, s.newCode());
+    assert.equal(s.db.get<{ n: number }>('SELECT count(*) AS n FROM items')!.n, 1);
     await page.context().setOffline(true);
     const code = await page.evaluate((g) => cloud.write((w) => w.put(g, 'a', 'lost')).then(() => 'saved', (e) => (e as { code: string }).code), g);
     assert.equal(code, 'offline');
@@ -166,6 +175,6 @@ test('http の LAN のページ（保護されていないページ）でも、�
     assert.deepEqual(await view(page), [['a', 'saved']]);
   } finally {
     await browser.close();
-    s.close();
+    await s.close();
   }
 });
