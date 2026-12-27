@@ -530,3 +530,44 @@ test('時計が遅れた機械で同じ控えに2回戻しても、1回目のあ
     w.end();
   }
 });
+
+test('送りかけのファイルがある控えに、続けて戻しても、届いていない部分を、届いたことにしない', async () => {
+  const w = new World();
+  w.restore(w.backup());
+  const one = await w.device(w.person('one'));
+  const g = await one.create('notes', 'private');
+  await one.sync();
+  const text = '0123456789'.repeat(5);
+  const id = await one.cloud.addFile(g, new Blob([text]));
+  await one.cloud.write((x) => x.put(g, 'a', 'x', [id]));
+  /** n 個の部分を送ったところで、切れる */
+  const sendSome = async (n: number) => {
+    let left = n;
+    const { send } = one.files;
+    one.files.send = (...a) => (left-- > 0 ? send(...a) : Promise.reject(new Error('offline')));
+    assert.equal(await one.cloud.sendFiles(), 'offline');
+    one.files.send = send;
+  };
+  await sendSome(4);
+  const to = join(w.dir, 'to');
+  prepare(to);
+  good(tool.backup(w.places(to), { new: true }));
+  const restore = () => {
+    w.app.close();
+    assert.equal(tool.restore(w.places(to)).error, null);
+    w.reopen();
+  };
+  // 別の機械に戻し、はじめから少し送ったところで、もう一度戻す
+  w.filesDir = join(w.dir, 'elsewhere');
+  restore();
+  await one.sync();
+  await sendSome(1);
+  restore();
+  await one.sync();
+  assert.equal(await one.cloud.sendFiles(), 'ok');
+  await one.sync();
+  const mac = await w.device(one.person);
+  await mac.sync();
+  assert.equal(await (await mac.cloud.openFile(g, id)).text(), text);
+  w.end();
+});

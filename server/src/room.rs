@@ -1286,6 +1286,8 @@ pub fn restored(db: &Db, now: i64) -> Result<()> {
         db.run("UPDATE files SET at = ?", [now])?;
         db.run("UPDATE strays SET at = ?", [now])?;
         db.run("UPDATE ops SET at = ?", [now])?;
+        // 送りかけは、控えに入れていない。ディスクに同じ名前のものがあっても、どの部分が書けているかは分からないので、はじめから送ってもらう
+        db.run("DELETE FROM parts", [])?;
         // 控えのあとに使った番号が、また使えるようにならないように
         db.run("DELETE FROM codes", [])?;
         // 時計が遅れていると、控えのあとに配った番号を、もう一度配ってしまう
