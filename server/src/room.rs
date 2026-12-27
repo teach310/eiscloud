@@ -1039,7 +1039,7 @@ impl Work<'_> {
             }
             return Ok(Status::Ok);
         }
-        let stamp = stamp.min(self.now);
+        let stamp = stamp.min(self.latest()?);
         let Some(g) = g else {
             let private = scope == Scope::Private;
             self.create_group(&group, &service, if private { stamp } else { 0 })?;
@@ -1053,6 +1053,12 @@ impl Work<'_> {
         }
         self.set_scope(&g, scope, stamp)?;
         Ok(Status::Ok)
+    }
+
+    /// 送り直されたものの時刻として、認める一番遅いもの。時計が遅れた機械に戻すと、いまの時刻は、控えの中の時刻より前のことがある。
+    /// いまの時刻で切り詰めると、控えのあとに「自分だけ」に戻したことが、古い切り替えに負けてしまう。番号は、配ったどの時刻よりも先に進んでいる
+    fn latest(&self) -> Result<i64> {
+        Ok(self.now.max(self.seq()? / 1000))
     }
 
     /// 決まりは docs/design.md の「巻き戻り」の表のとおり
@@ -1072,7 +1078,7 @@ impl Work<'_> {
                     data,
                     deleted,
                     ver,
-                    stamp: stamp(r.get("stamp"))?.min(self.now),
+                    stamp: stamp(r.get("stamp"))?,
                     rev: 0,
                     seq: 0,
                     // 送り直したのは、受け取っただけの端末かもしれない。書いた端末とみなすと、
@@ -1092,6 +1098,7 @@ impl Work<'_> {
             ))
         };
         let Some((mut next, rev, scope, mut files)) = read() else { return Ok(Status::Invalid) };
+        next.stamp = next.stamp.min(self.latest()?);
         // まだ配っていない番号を名乗る版は、ずっと勝ち続けてしまう。正しい端末の番号は、印の high より大きくない
         if next.born > self.seq()? {
             return Ok(Status::Invalid);

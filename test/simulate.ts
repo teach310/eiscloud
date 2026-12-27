@@ -210,6 +210,9 @@ class Simulation {
 
   /** サーバーの目印ごとの、控えの置き場所。作り直したサーバーは、別の場所に控える */
   readonly shelves = new Map<string, string>();
+  /** いまのデータより前の時点の世代。それぞれの世代より前の世代は、before に残す */
+  past = new Set<string>();
+  readonly before = new Map<string, Set<string>>();
   /** 控えのコマンドで控える。途中で止まることもある */
   takeBackup(): void {
     const { r, w } = this;
@@ -227,6 +230,8 @@ class Simulation {
     // 一覧のとおりに、ファイルがある
     const { names, damaged } = tool.list(w.places(to));
     assert.equal(damaged, 0);
+    this.past.add(`${to} ${names[0]!}`);
+    this.before.set(`${to} ${names[0]!}`, new Set(this.past));
     for (const name of names) {
       const c = tool.check(w.places(to), { name });
       assert.deepEqual([c.error, c.badDb, c.bad], [null, false, 0]);
@@ -257,9 +262,16 @@ class Simulation {
       for (const d of this.screens) d.skew += late;
     }
     const generations = [...this.shelves.values()].flatMap((to) => tool.list(w.places(to)).names.map((name) => ({ to, name })));
-    if (generations.length > 0 && r.chance(0.75)) this.restoreFrom(r.pick(r.chance(0.5) ? generations : generations.slice(-1)));
-    else {
+    let older = true;
+    if (generations.length > 0 && r.chance(0.75)) {
+      const g = r.pick(r.chance(0.5) ? generations : generations.slice(-1));
+      this.restoreFrom(g);
+      // 前にもっと古い世代へ戻していると、いまのデータより先に進んだ世代もある。そこで書き直したり消したりしていた件は、その姿になる
+      older = this.past.has(`${g.to} ${g.name}`);
+      this.past = new Set(this.before.get(`${g.to} ${g.name}`));
+    } else {
       w.rebuild();
+      this.past.clear();
       this.lostDisk = true;
     }
     this.rewound = true;
@@ -270,7 +282,9 @@ class Simulation {
       for (let i = 0; i < 20; i++) await this.sync(r.pick(this.screens));
       await this.settle();
       const after = this.live();
-      for (const [at, data] of before) {
+      // 控えのあとに「自分だけ」に戻したことは、戻る
+      for (const [g, scope] of older ? groups : []) if (/^private [1-9]/.test(scope)) assert.match(this.scopes().get(g)!, /^private/, `${g} が「家族」に戻った`);
+      for (const [at, data] of older ? before : []) {
         // 作り直されて「自分だけ」のまま、控えの「家族」に戻った分は、「送れなかった分」に入る（docs/design.md）
         const g = at.split('/')[0]!;
         if (groups.get(g) === 'private 0' && now.get(g)?.startsWith('family')) continue;

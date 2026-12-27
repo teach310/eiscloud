@@ -458,6 +458,9 @@ test('時計が遅れた機械に戻しても、端末の送り直しは断ら�
   // 控えより前、控えと失われた時点の間、の時計
   for (const back of [-400 * DAY, -1000, 5 * DAY]) {
     const { w, to, one, two, g } = await scene();
+    const closed = await one.create('notes', 'family');
+    await one.put(closed, 'a', 'あとで隠す');
+    await all(one, two);
     prepare(to);
     good(tool.backup(w.places(to), { new: true }));
     const saved = w.now;
@@ -465,6 +468,7 @@ test('時計が遅れた機械に戻しても、端末の送り直しは断ら�
     w.restore(w.backup()); // 控えのあとに再起動しているので、番号も進んでいる
     await two.put(g, 'a', '控えのあと');
     await two.put(g, 'new', '新しい');
+    await one.share(closed, 'private');
     await all(two, one);
     const view = await one.view();
     w.app.close();
@@ -478,6 +482,7 @@ test('時計が遅れた機械に戻しても、端末の送り直しは断ら�
     await third.sync();
     await all(one, two, third);
     assert.deepEqual(await two.cloud.held(), []);
+    assert.deepEqual(await two.groups(), [g], '控えのあとに「自分だけ」に戻した');
     assert.deepEqual(await one.view(), { ...view, [`${g}/third`]: '戻したあと' }, `${back}`);
     // もう一度戻しても同じ
     w.now += 1000;
