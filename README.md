@@ -75,7 +75,7 @@ const lines = await cloud.items('notes', memo);
 npm ci
 npx playwright-core install chromium   # ブラウザのテストに使う
 npm run typecheck
-npm test                               # 1分ほど
+npm test                               # 30秒ほど
 npm run test:long -- --minutes 30      # 長いランダム試験
 npm run test:long -- --seed 123        # 同じ種でもう一度
 ```
