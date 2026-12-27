@@ -873,3 +873,48 @@ test('「家族」の間に消した件は、「自分だけ」の間に作り�
   assert.deepEqual((await phone.cloud.trash()).items.map((i) => i.data), ['secret']);
   w.end();
 });
+
+test('控えのあとに「自分だけ」で作り直して消した件を、持ち主が送り直しても、家族への返事は1バイトも変わらない', async () => {
+  const replies = async (secret: boolean): Promise<string[]> => {
+    const w = new World(random(9));
+    const [one, two] = [w.person('one'), w.person('two')];
+    const [phone, other] = [await w.device(one), await w.device(two)];
+    const [g, elsewhere] = [await phone.create('notes', 'family'), await phone.create('notes', 'private')];
+    await phone.put(g, 'c', 'known');
+    await settle(phone, other);
+    await phone.remove(g, 'c');
+    await settle(phone, other);
+    const saved = w.backup();
+    other.offline = true;
+    await phone.share(g, 'private');
+    await phone.sync();
+    const at = secret ? g : elsewhere;
+    await phone.put(at, 'c', 'SECRET');
+    await phone.sync();
+    await phone.remove(at, 'c');
+    await phone.sync();
+    w.restore(saved);
+    const from = w.replies.length;
+    // 持ち主の印だけが先に戻り、共有の切り替えは、まだ戻っていない時点
+    const token = (await phone.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v;
+    const mark = (await phone.store.tx('readonly', (tx) => tx.itemsOf(at))).find((i) => i.id === 'c')!;
+    assert.equal(mark.deleted, true);
+    const { k: _, mark: _m, seq: _s, ...item } = mark as typeof mark & { k: string; mark: number };
+    w.call('/v1/recover', phone.key, { token, tab: null, groups: [], items: [{ ...item, scope: 'private' }] });
+    let n = 0;
+    const sync = (...ops: object[]) =>
+      w.call('/v1/sync', other.key, { token: null, tab: null, now: w.now, ops: ops.map((o) => ({ uid: `probe${n++}`, at: 1, base: 0, baseVer: null, group: g, id: 'c', ...o })) });
+    sync();
+    sync({ kind: 'delete' });
+    w.call('/v1/history', other.key, { group: g, id: 'c', before: null });
+    w.call('/v1/trash', other.key, { before: null });
+    sync({ kind: 'put', scope: 'family', data: 1 });
+    sync();
+    const out = w.replies.slice(from).filter((r) => r.person === two).map((r) => r.text);
+    w.end();
+    return out;
+  };
+  const [none, some] = [await replies(false), await replies(true)];
+  assert.ok(none.length === 6 && none[1]!.includes('"deleted":true'));
+  assert.deepEqual(some, none);
+});

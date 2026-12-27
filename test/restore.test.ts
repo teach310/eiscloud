@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { copyFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { LIMITS } from '../src/shared/protocol.ts';
 import { DAY, type Device, MIN, World } from './harness.ts';
@@ -1110,4 +1111,104 @@ test('隠した消した印がある件に、家族が、履歴に残る古い�
   for (const d of [phone, other]) assert.ok(!(`${g}/x` in (await d.view())));
   assert.deepEqual((await other.cloud.history(g, 'x')).versions.map((v) => v.data), ['newer', 'old']);
   w.end();
+});
+
+test('戻す前にいまの版だったものは、だれも書いていなければ、何回戻しても、いまの版のまま', async () => {
+  for (const at of ['直したあと', '印のあと'] as const) for (const late of [true, false]) for (const first of ['持ち主', '家族'] as const) for (const how of ['同じ控えに2回', '戻したあとの控えに戻す', '再起動'] as const) {
+    const name = [at, late, first, how].join();
+    const { w, phone, mac, other, g } = await setup();
+    // 家族が先に書いても、届くのは最後
+    other.offline = late;
+    if (late) await other.put(g, 'x', 'latest');
+    w.now += 10 * MIN;
+    await phone.put(g, 'x', 'by owner');
+    await phone.sync();
+    let saved = w.backup();
+    w.now += MIN;
+    await phone.remove(g, 'x');
+    await phone.share(g, 'private');
+    await phone.sync();
+    await phone.share(g, 'family');
+    await phone.sync();
+    if (at === '印のあと') saved = w.backup();
+    other.offline = false;
+    await other.sync();
+    if (!late) await other.put(g, 'x', 'latest');
+    await phone.put(g, 'after', 1);
+    await settle(other, phone, mac);
+    const before = await phone.view();
+    assert.equal(before[`${g}/x`], 'latest');
+    for (let times = 0; times < 2; times++) {
+      copyFileSync(saved, `${saved}-${times}`); // 控えのファイルは、戻すとそのまま使われる
+      w.restore(`${saved}-${times}`);
+      w.now += 10 * MIN;
+      await settle(...(first === '家族' ? [other, phone, mac] : [phone, mac, other]));
+      assert.deepEqual(await phone.view(), before, `${name} ${times + 1}回`);
+      if (how === '戻したあとの控えに戻す') saved = w.backup();
+      if (how === '再起動') w.restore(w.backup());
+    }
+    // 戻したあとに書いた分とは、書いた時刻で比べる
+    await mac.put(g, 'x', 'after restore');
+    await settle(mac, phone, other);
+    assert.equal((await phone.view())[`${g}/x`], 'after restore', name);
+    w.end();
+  }
+});
+
+test('控えのあとに消した件は、持ち主の端末が覚えていれば、家族の古い画面からも、持ち主の別の端末からも生き返らない', async () => {
+  for (const mark of [false, true]) for (const via of ['そのまま消す', '自分だけにして消す', '書き直してから消す'] as const) for (const back of ['family', 'private'] as const) for (const first of ['家族', '持ち主', '持ち主の別の端末'] as const) for (const macSaw of [false, true]) {
+    const name = [mark, via, back, first, macSaw].join();
+    const { w, phone, mac, other, g } = await setup();
+    if (mark) {
+      // 控えに、前の消した印が残っている
+      await phone.put(g, 'n', 'v0');
+      await settle(phone, other);
+      await phone.remove(g, 'n');
+      await settle(phone, other);
+    }
+    if (back === 'private') await phone.share(g, 'private');
+    await settle(phone, mac, other);
+    const saved = w.backup();
+    if (back === 'private') await phone.share(g, 'family');
+    await phone.put(g, 'n', 'v1');
+    await settle(phone, mac, other);
+    other.offline = true;
+    mac.offline = !macSaw;
+    if (via !== 'そのまま消す') await phone.share(g, 'private');
+    if (via === '書き直してから消す') await phone.put(g, 'n', 'SECRET');
+    await phone.sync();
+    if (macSaw) await mac.sync(); // 書き直した版を、画面に出したまま
+    mac.offline = true;
+    await phone.remove(g, 'n');
+    await phone.sync();
+    w.restore(saved);
+    other.offline = mac.offline = false;
+    await settle(...{ 家族: [other, phone, mac], 持ち主: [phone, other, mac], 持ち主の別の端末: [mac, phone, other] }[first]);
+    for (const d of [phone, mac, other]) assert.ok(!(`${g}/n` in (await d.view())), name);
+    // 中身は残っていて、戻せる
+    assert.ok((await phone.cloud.history(g, 'n')).versions.some((v) => v.data === 'v1'), name);
+    assertNoSecret(w, other.person);
+    w.end();
+  }
+});
+
+test('控えから戻したあとに届いた古い書き込みと、失われた新しい版は、どちらが先につないでも、書いた時刻で比べる', async () => {
+  for (const older of ['失われた版', '戻したあとに届く版'] as const) for (const first of ['書いた端末', '別の端末'] as const) {
+    const { w, phone, mac, g } = await setup();
+    const saved = w.backup();
+    mac.offline = true;
+    if (older === '戻したあとに届く版') await mac.put(g, 'x', 'arrives late');
+    w.now += 10 * MIN;
+    await phone.put(g, 'x', 'lost');
+    await phone.sync();
+    w.now += 10 * MIN;
+    if (older === '失われた版') await mac.put(g, 'x', 'arrives late');
+    w.restore(saved);
+    mac.offline = false;
+    await settle(...(first === '書いた端末' ? [phone, mac] : [mac, phone]));
+    const [win, lose] = older === '失われた版' ? ['arrives late', 'lost'] : ['lost', 'arrives late'];
+    for (const d of [phone, mac]) assert.equal((await d.view())[`${g}/x`], win, `${older} ${first}`);
+    assert.ok((await phone.cloud.history(g, 'x')).versions.some((v) => v.data === lose));
+    w.end();
+  }
 });

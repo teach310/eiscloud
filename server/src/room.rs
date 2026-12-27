@@ -108,6 +108,10 @@ impl Item {
     fn known_next(&self) -> Option<String> {
         if self.fam && !self.deleted { Some(self.ver.clone()) } else { self.known.clone() }
     }
+    /// 消した印が、この版を消したか、消す前に置き換えたもの
+    fn replaced(&self, ver: &str) -> bool {
+        [&self.was, &self.known].into_iter().any(|v| v.as_deref() == Some(ver))
+    }
     /// 家族には、件がないのと同じに見せる「消した印」か
     fn hidden_from(&self, person: &str, g: &Group) -> bool {
         self.deleted && g.owner != person && !(self.fam && g.scope == Scope::Family)
@@ -120,9 +124,10 @@ impl Item {
             out,
             r#"{{"t":"item","group":"{group}","id":"{id}","deleted":{deleted},"data":{data},"ver":"{ver}","stamp":{stamp},"rev":{rev},"seq":{seq},"was":"#
         );
-        match &self.was {
-            Some(was) => drop(write!(out, "\"{was}\"")),
-            None => out.push_str("null"),
+        // 家族に知らせるのは、家族が見ていた版を消したことだけ
+        match if mine { &self.was } else { &self.known } {
+            Some(was) if self.deleted => drop(write!(out, "\"{was}\"")),
+            _ => out.push_str("null"),
         }
         if let Some(known) = self.known.as_ref().filter(|_| mine && self.deleted) {
             let _ = write!(out, r#","known":"{known}""#);
@@ -783,6 +788,17 @@ impl Work<'_> {
         })
     }
 
+    /// サーバーにある消した印に、持ち主の端末が覚えていた、もっと新しい印の中身を移す。家族への返事は変えない
+    fn remember(&self, mark: &Item) -> Result<()> {
+        self.next()?; // これも控えから戻すと失われるので、番号を進めて気づけるようにする
+        self.db.run(
+            "UPDATE items SET was = coalesce(?1, was), known = coalesce(?2, known), born = ?3, recovered = 1
+             WHERE group_id = ?4 AND id = ?5 AND deleted = 1",
+            params![mark.was, mark.known, mark.born, mark.group, mark.id],
+        )?;
+        Ok(())
+    }
+
     fn write_result(&self, op: &Op<'_>, status: Status, out: &mut String) -> Result<()> {
         let _ = write!(out, r#"{{"uid":"{}","status":"{}""#, op.uid, status.as_str());
         if status != Status::Invalid {
@@ -1068,10 +1084,15 @@ impl Work<'_> {
 
         if next.deleted {
             match cur {
-                Some(cur) if !cur.deleted && visible && Some(&cur.ver) == next.was.as_ref() => {
+                Some(cur) if !cur.deleted && visible && next.replaced(&cur.ver) => {
                     let stamp = next.stamp.max(cur.stamp + 1);
                     self.bury(&g, cur, &next.ver, stamp, true, next.born)?;
+                    if mine {
+                        self.remember(&next)?;
+                    }
                 }
+                // 控えにあった古い印に、そのあとに消した版のことを足す。古い画面の端末から生き返らせないため
+                Some(cur) if cur.deleted && mine && next.born > cur.born => self.remember(&next)?,
                 // サーバーにない件の印は、あとから届く同じ版を消すために残す。家族が知らない件かもしれないので、家族には渡さない
                 None if mine => {
                     let n = self.next()?;
@@ -1089,8 +1110,7 @@ impl Work<'_> {
         if let Some(cur) = cur {
             let waiting = self.has_version(&next.group, &next.id, &next.ver)?;
             let hidden = cur.hidden_from(&self.me.person, &g);
-            let gone = cur.was.as_ref() == Some(&next.ver) || (!mine && cur.known.as_ref() == Some(&next.ver));
-            if cur.deleted && (gone || (hidden && waiting)) {
+            if cur.deleted && (cur.replaced(&next.ver) || (hidden && waiting)) {
                 // 消した印だけが先に戻っていた。中身はここで初めて届いたので、ほかの消した件と同じく、ゴミ箱から戻せるようにする
                 if !waiting {
                     self.uses(&mut next, &files)?;
@@ -1106,8 +1126,10 @@ impl Work<'_> {
                 self.save(&Item { rev: n, seq: n, ..next })?;
                 return Ok(Status::Ok);
             }
-            // 送り直された版どうしは、失われる前の番号の順で比べる。stamp は、消した印を越えるために進むことがある
-            let newer = if cur.recovered { next.born > cur.born } else { next.stamp > cur.stamp };
+            // next の番号はサーバーが知らないので、控えのあとに付いたもの。番号は時刻の順に進むので、いまの版より大きければ新しい。
+            // stamp は、消した印を越えるために進んだり、隠した印のあとで戻ったりするので、当てにしない。
+            // いまの版が、戻したあとに書かれたものなら、番号はいつも大きい。そのときだけ stamp で比べる
+            let newer = next.born > cur.born || (!cur.recovered && next.stamp > cur.stamp);
             // 履歴にあるのに、いまの版より新しいのは、家族の端末が先に、見えないまとまりの履歴へ戻した版。
             // まとまりが見える端末が同じ版を送ってきたら、いまの版にする
             if waiting && (!visible || !newer) {
