@@ -261,7 +261,7 @@ test('サーバーの中で失敗しても、そのリクエストだけが 500 
   assert.equal((await send([{ uid: 'g', kind: 'group', group, service: 'notes', at: 0 }])).status, 200);
   const before = s.db.all('SELECT * FROM ops, devices, items');
   // 受け取り済みの uid で、まとまりの ID が壊れたものが来ると、SQL に渡せずに失敗する
-  const failed = await send([{ uid: 'p', kind: 'put', group, at: 0, scope: 'private', base: 0, baseVer: null, id: 'x', data: 1 }, { uid: 'g', group: true }]);
+  const failed = await send([{ uid: 'p', kind: 'put', group, at: 0, scope: 'private', base: 0, baseVer: null, id: 'x', data: 1 }, { uid: 'g', group: [1] }]);
   assert.deepEqual([failed.status, failed.text], [500, '{"error":"internal"}']);
   assert.deepEqual(s.db.all('SELECT * FROM ops, devices, items'), before);
   assert.equal((await send([])).status, 200);

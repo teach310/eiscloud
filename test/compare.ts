@@ -32,6 +32,12 @@ function scenes(): void {
   send(a, { kind: 'put', id: 'x', data: 'win', uid: 'win' });
   for (const [key, data] of [[b, 'lose1'], [c, 'lose2']] as const) send(key, { kind: 'put', id: 'x', data, at });
   send(a, { kind: 'delete', id: 'x', baseVer: 'win' });
+  // 受け取り済みの uid で、まとまりや件の ID が壊れたもの
+  for (const odd of [undefined, null, true, false, 0, -0, 1.5, '', 'x', group, [], [1], {}, { a: 1 }, { '?1': 1 }]) {
+    for (const kind of ['group', 'share', 'put', 'delete', 'x', undefined]) {
+      for (const bad of [{ group: odd }, { id: odd }, { group: odd, id: odd }]) send(a, { uid: 'win', kind, id: 'x', group, ...bad });
+    }
+  }
   // 1ページの量の目安（1MB）を、ちょうど、1バイト超える、大きく超える
   for (const size of [131072 - 200, 131072 - 199, 200_000]) {
     for (let i = 0; i < 10; i++) send(a, { kind: 'put', id: `${size}-${i}`, data: 'x'.repeat(size - 2) });
@@ -40,6 +46,7 @@ function scenes(): void {
     if (!r.more) break;
     r = w.call('/v1/sync', b, { token: r.token, now: 0, ops: [] }).body as typeof r;
   }
+  w.failures.length = 0;
   w.end();
 }
 try {
