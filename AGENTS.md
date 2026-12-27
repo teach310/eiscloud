@@ -1,13 +1,16 @@
 # このリポジトリで守ること
 
 - 変える前に `docs/design.md` を読む。振る舞いの決まりを変えたら、同じ PR で直す
-- クラウドは `data` の中身を解釈しない。サービスに固有の名前や処理を `src/` に足さない
+- クラウドは `data` の中身を解釈しない。サービスに固有の名前や処理を `src/` と `server/` に足さない
 - 「自分だけ」のデータの手がかり（中身、ID、サービス名）を、家族への返事に入れない。返事に項目を足したら `test/privacy.test.ts` と `test/simulate.ts` で見る
 - 鍵のない相手への返事は、いつも同じ 401。Tailscale などの名乗りのヘッダーで人を決めない
 - ログに、中身、鍵、登録番号、人の名前、ID、エラーの message を書かない
 - 実名、メールアドレス、住所、LAN や Tailscale のアドレス、機器名を、コード、テスト、PR に書かない
 - 待ち受けの既定は 127.0.0.1
-- 依存パッケージは増やさない。要るときは PR に理由を書き、版を固定する
+- 依存パッケージ（npm もクレートも）は増やさない。要るときは PR に理由を書き、版を `=` で固定する
+- サーバーの JSON の読み書きは JavaScript と同じにする（`server/src/json.rs`、`test/json.test.ts`）。上限や ID の形を変えたら、`src/shared/protocol.ts` と `server/src/protocol.rs` の両方を直す
+- リクエストの処理で panic しない。`unsafe` は使わない
+- 試験のための入口は `testkit/` にだけ足す。`server/` に、試験のときだけ動く道を作らない
 - `src/client/` は、http のページでも動くようにする（`crypto.randomUUID`、`navigator.locks` は使えない）
 - IndexedDB のトランザクションの中で、ほかのもの（fetch など）を await しない
-- 出す前に `npm run typecheck` と `npm test`。同期や共有を変えたら `npm run test:long` も回す。テストの並列は2まで
+- 出す前に `npm run typecheck`、`npm run check`、`npm test`。同期や共有を変えたら `npm run test:long` も回す。ビルドとテストの並列は2まで
