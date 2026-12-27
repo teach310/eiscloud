@@ -73,6 +73,9 @@ class Simulation {
   /** 控えから戻したあとに届いた、利用者の削除（uid）と、押したとき画面に出ていた版。削除の変更は、利用者が押したときにしかできない */
   readonly removedLater = new Map<string, { at: string; rev: number; ver: string | null }>();
   rewound = false;
+  /** 断った共有（uid）と、そのうち、押した画面にある中身だけだったもの */
+  readonly refused = new Set<string>();
+  readonly tooStrict: string[] = [];
 
   /**
    * 家族に見えてよいもの。サーバーの表は使わず、利用者の画面と操作だけから決める。
@@ -191,11 +194,15 @@ class Simulation {
       const results = (reply as { results?: OpResult[] }).results;
       if (!results) return;
       body.ops.forEach((op, i) => {
-        // 断りすぎない。断るのは、押した画面になかった中身が本当にあるときだけ（控えから戻したあとは、それだけで断ることがある）
-        if (op.kind === 'share' && results[i]!.status === 'unseen' && !this.rewound) {
+        // 断りすぎない。断るのは、押した画面になかった中身が本当にあるときだけ（控えから戻したあとは、それだけで断ることがある）。
+        // 断った返事が届かず、同じ共有がもう一度来たら、前と同じ結果を返すだけなので見ない。
+        // ここで例外を投げると、端末には「つながらない」と見えてしまうので、記録しておいて、あとで調べる
+        if (op.kind === 'share' && results[i]!.status === 'unseen' && !this.rewound && !this.refused.has(op.uid)) {
+          this.refused.add(op.uid);
           const atPress = this.pressed.get(d.store)?.get(op.group) ?? new Set();
           const live = this.w.app.db.all<{ data: string }>('SELECT data FROM items WHERE group_id = ? AND deleted = 0', op.group);
-          assert.ok(live.some((x) => { const v = JSON.parse(x.data) as string; return !atPress.has(v) || !before.get(op.group)!.screen.has(v); }), '見えている中身だけなのに、共有を断った');
+          const seen = (v: string) => atPress.has(v) && before.get(op.group)!.screen.has(v);
+          if (live.every((x) => seen(JSON.parse(x.data) as string))) this.tooStrict.push(op.uid);
         }
         if (results[i]!.status !== 'ok') return;
         if (op.kind === 'delete' && this.rewound) this.removedLater.set(op.uid, { at: `${op.group}/${op.id}`, rev: op.base, ver: op.baseVer });
@@ -213,6 +220,7 @@ class Simulation {
     };
   }
   checkReplies(): void {
+    assert.deepEqual(this.tooStrict, [], '押した画面にある中身だけなのに、共有を断った');
     for (const { person, path, text: raw } of this.w.replies.splice(0)) {
       this.summary.update(raw);
       const text = raw.replace(SIGNATURE, '$1');
