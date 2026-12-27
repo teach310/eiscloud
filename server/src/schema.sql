@@ -42,7 +42,7 @@ CREATE TABLE items (
 );
 CREATE INDEX items_seq ON items(seq);
 
--- 前の版、消す直前の版（trash）、同時に直して負けた版（lost）
+-- 前の版、消す直前の版（trash。1 は「家族」、2 は「自分だけ」の間に消した）、同時に直して負けた版（lost）
 CREATE TABLE versions (
   n INTEGER PRIMARY KEY,
   group_id TEXT NOT NULL, id TEXT NOT NULL,

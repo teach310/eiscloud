@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use rusqlite::{Row, params};
+use rusqlite::{Row, ToSql, params};
 
 use crate::accounts::Caller;
 use crate::crypto::{base64url, same, sign};
@@ -19,6 +19,8 @@ use crate::protocol::{
 /// 受け取り済みの印を残す長さ。端末の最後の送信分は、これを過ぎても消さない
 const OPS_KEEP_MS: i64 = 400 * 24 * 60 * 60 * 1000;
 const HISTORY_ROWS: i64 = 100;
+/// 返事に付ける、ファイル1つ分の大きさの目安
+const FILE_ROW: usize = 160;
 
 pub struct Group {
     id: String,
@@ -303,15 +305,35 @@ struct Weights {
     total: i64,
 }
 impl Weights {
-    /// この変更の結果まで入れた見積もり。返事が大きくなりすぎるなら None。はじめの1つは、いつも入れる
+    /// この変更の結果まで入れた見積もり。返事が大きくなりすぎるなら None。はじめの1つは、いつも入れる。
+    /// 切れた所から分かってしまうので、返事に付けないものの大きさは数えない
     fn with(&self, w: &Work<'_>, op: &Object<'_>) -> Result<Option<Weight>> {
         let (Some(group), Some(id)) = (text(op.get("group")), text(op.get("id"))) else { return Ok(Some(None)) };
-        let find = |sql: &str| w.db.get(sql, [&group, &id], |r| r.get::<_, Option<i64>>(0)).map(|n| n.flatten().unwrap_or(0));
-        let now = find("SELECT octet_length(data) FROM items WHERE group_id = ? AND id = ?")?;
+        let Some(g) = w.group(&group)?.filter(|g| g.visible_to(&w.me.person)) else { return Ok(Some(None)) };
+        let theirs = g.owner != w.me.person;
+        let find = |sql: &str, more: &[&dyn ToSql]| {
+            let args: Vec<&dyn ToSql> = [&group as &dyn ToSql, &id].into_iter().chain(more.iter().copied()).collect();
+            w.db.get(sql, args.as_slice(), |r| r.get::<_, Option<i64>>(0)).map(|n| n.flatten().unwrap_or(0))
+        };
+        let now = find(
+            &format!(
+                "SELECT octet_length(data) + {FILE_ROW} * files FROM items WHERE group_id = ? AND id = ? AND (deleted = 0 OR fam >= ?)"
+            ),
+            &[&theirs],
+        )?;
         let next = match op.get("data") {
-            Some(data) => i64::try_from(data.size()).unwrap_or(MAX_SAFE),
+            Some(data) => {
+                let files = op.get("files").and_then(|v| v.array(FILES)).map_or(0, |list| list.len());
+                i64::try_from(data.size() + files * FILE_ROW).unwrap_or(MAX_SAFE)
+            }
             // 消そうとして、見ていない直しがいまの版になることがある
-            None => find("SELECT max(octet_length(data)) FROM versions WHERE group_id = ? AND id = ? AND lost = 1")?,
+            None => find(
+                &format!(
+                    "SELECT max(octet_length(data) + {FILE_ROW} * files) FROM versions
+                     WHERE group_id = ? AND id = ? AND lost = 1 AND fam >= ? AND kept_at > ?"
+                ),
+                &[&theirs, &(w.now - KEEP_MS)],
+            )?,
         };
         let at = (group, id);
         let (count, known) = self.items.get(&at).copied().unwrap_or_default();
@@ -497,7 +519,7 @@ impl Work<'_> {
         )?;
         Ok(())
     }
-    fn keep(&self, i: &Item, lost: bool, trash: bool) -> Result<()> {
+    fn keep(&self, i: &Item, lost: bool, trash: i64) -> Result<()> {
         if i.data.is_some() {
             self.db.run(
                 "INSERT INTO versions (group_id, id, data, ver, stamp, rev, device, person, fam, lost, trash, kept_at, files)
@@ -517,7 +539,7 @@ impl Work<'_> {
     /// 負けた版を履歴に入れる。件の番号も進めて、「この負けをまだ知らない端末」を見分けられるようにする
     fn keep_loser(&self, cur: Item, loser: Item) -> Result<()> {
         let n = self.next()?;
-        self.keep(&Item { rev: n, seq: n, born: n, ..loser }, true, false)?;
+        self.keep(&Item { rev: n, seq: n, born: n, ..loser }, true, 0)?;
         self.save(&Item { rev: n, seq: n, ..cur })
     }
 
@@ -667,8 +689,10 @@ impl Work<'_> {
                 self.keep_loser(cur, mine)?;
                 return Ok(Status::Ok);
             }
-            self.keep(&cur, !saw, false)?;
-            mine.stamp = wrote.max(cur.stamp + 1);
+            self.keep(&cur, !saw, 0)?;
+            // 「自分だけ」の間に消したことは家族に見えないので、時刻からも分からないように、ない件と同じにする
+            let hidden = cur.deleted && !cur.fam && g.owner != self.me.person;
+            mine.stamp = if hidden { wrote } else { wrote.max(cur.stamp + 1) };
         }
         let n = self.next()?;
         self.save(&Item { rev: n, seq: n, born: n, ..mine })?;
@@ -693,7 +717,7 @@ impl Work<'_> {
         let n = self.next()?;
         if let Some(rival) = rival {
             self.db.run("DELETE FROM versions WHERE n = ?", [rival.n])?;
-            self.keep(&cur, false, false)?;
+            self.keep(&cur, false, 0)?;
             self.save(&Item {
                 data: Some(rival.data),
                 ver: rival.ver,
@@ -715,7 +739,7 @@ impl Work<'_> {
         Ok(Status::Ok)
     }
     fn bury(&self, g: &Group, cur: Item, ver: &str, stamp: i64, recovered: bool, born: i64) -> Result<()> {
-        self.keep(&cur, false, true)?;
+        self.keep(&cur, false, if g.scope == Scope::Family { 1 } else { 2 })?;
         let n = self.next()?;
         self.save(&Item {
             data: None,
@@ -872,12 +896,12 @@ impl Work<'_> {
         let mut found: Vec<(i64, i64, Found)> = groups.into_iter().map(|g| (g.seq, 200, Found::Group(g))).collect();
         // 中身は大きいので、入れると決まった分だけを読む
         found.extend(self.db.all(
-            "SELECT i.seq, i.group_id, i.id, coalesce(length(i.data), 0) + 160 * i.files
+            "SELECT i.seq, i.group_id, i.id, coalesce(length(i.data), 0) + ?5 * i.files
              FROM items i JOIN groups g ON g.id = i.group_id
              WHERE i.seq > ?1 AND (g.owner = ?2 OR (g.scope = 'family' AND (i.deleted = 0 OR i.fam = 1)))
                AND (i.deleted = 0 OR i.seq > ?3)
              ORDER BY i.seq LIMIT ?4",
-            params![seq, self.me.person, floor, limit],
+            params![seq, self.me.person, floor, limit, FILE_ROW as i64],
             |r| Ok((r.get(0)?, r.get::<_, i64>(3)? + 200, Found::Item { group: r.get(1)?, id: r.get(2)? })),
         )?);
         found.sort_by_key(|(seq, ..)| *seq);
@@ -1038,7 +1062,7 @@ impl Work<'_> {
                 // 消した印だけが先に戻っていた。中身はここで初めて届いたので、ほかの消した件と同じく、ゴミ箱から戻せるようにする
                 if !waiting {
                     self.uses(&mut next, &files)?;
-                    self.keep(&Item { fam: !mine, ..next }, false, true)?;
+                    self.keep(&Item { fam: !mine, ..next }, false, 1)?;
                 }
                 return Ok(Status::Ok);
             }
@@ -1062,7 +1086,7 @@ impl Work<'_> {
             if waiting {
                 self.db.run("DELETE FROM versions WHERE group_id = ? AND id = ? AND ver = ?", [&next.group, &next.id, &next.ver])?;
             }
-            self.keep(&cur, false, false)?;
+            self.keep(&cur, false, 0)?;
         } else if narrowed {
             return Ok(Status::ScopeChanged);
         }
@@ -1108,9 +1132,10 @@ pub fn trash(db: &Db, now: i64, me: &Caller, before: Option<i64>) -> Result<Stri
             "SELECT {VERSION}, g.service, g.scope FROM versions v
              JOIN items i ON i.group_id = v.group_id AND i.id = v.id
              JOIN groups g ON g.id = v.group_id
-             WHERE v.trash = 1 AND i.deleted = 1 AND v.kept_at > ?1 AND v.n < ?2
-               AND (g.owner = ?3 OR (g.scope = 'family' AND i.fam = 1 AND v.fam = 1))
-               AND v.n = (SELECT max(n) FROM versions w WHERE w.group_id = v.group_id AND w.id = v.id AND w.trash = 1)
+             WHERE v.trash > 0 AND i.deleted = 1 AND v.kept_at > ?1 AND v.n < ?2
+               AND (g.owner = ?3 OR (g.scope = 'family' AND v.trash = 1 AND v.fam = 1))
+               AND v.n = (SELECT max(n) FROM versions w WHERE w.group_id = v.group_id AND w.id = v.id
+                 AND (w.trash = 1 OR (w.trash = 2 AND g.owner = ?3)))
              ORDER BY v.n DESC LIMIT ?4"
         ),
         params![now - KEEP_MS, before.unwrap_or(MAX_SAFE), me.person, HISTORY_ROWS],
@@ -1135,7 +1160,7 @@ fn cut<T>(rows: &[T], version: fn(&T) -> &Version, next: &mut Option<i64>) -> us
     let mut bytes = 0;
     let mut count = 0;
     for r in rows {
-        bytes += length(&version(r).data) + 160 * usize::try_from(version(r).files).unwrap_or(0);
+        bytes += length(&version(r).data) + FILE_ROW * usize::try_from(version(r).files).unwrap_or(0);
         if count > 0 && i64::try_from(bytes).unwrap_or(i64::MAX) > PAGE_BYTES {
             break;
         }

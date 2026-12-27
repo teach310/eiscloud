@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CloudError } from '../src/client/index.ts';
 import { LIMITS, type Op } from '../src/shared/protocol.ts';
-import { Device, MIN, World } from './harness.ts';
+import { Device, MIN, World, random } from './harness.ts';
 
 async function family() {
   const w = new World();
@@ -738,5 +738,106 @@ test('「自分だけ」の間に消した件の印は、その件を消そう�
   await other.sync();
   assertNever(w, other.person, ['"deleted"', '"x"'], since);
   assert.deepEqual(await other.view(), {});
+  w.end();
+});
+
+/**
+ * 家族に見えないものだけが違う2つの世界で、家族が同じことを尋ねたときの、返事の全部。
+ * size は、見えないものの大きさ。null なら、そこには何もなく、同じ数の変更が、家族の知らないまとまりに入っている
+ */
+async function repliesWith(size: number | null): Promise<string[]> {
+  const w = new World(random(7));
+  const [one, two] = [w.person('one'), w.person('two')];
+  const [phone, mac, other] = [await w.device(one), await w.device(one), await w.device(two)];
+  const secret = 'x'.repeat(size ?? 10);
+  const [unseen, shared, elsewhere] = [await phone.create('notes', 'family'), await phone.create('notes', 'family'), await phone.create('notes', 'private')];
+  for (const g of [unseen, shared]) for (const id of ['a', 'b', 'c']) await phone.put(g, id, 'known');
+  await phone.remove(shared, 'c');
+  await settle(phone, mac, other);
+  for (const g of [unseen, shared]) await phone.share(g, 'private');
+  await settle(phone, mac, other);
+
+  /** 見えないものを置く場所。なければ、家族の知らないまとまりに置く */
+  const at = (g: string) => (size === null ? elsewhere : g);
+  if (size === null) for (const id of ['a', 'b', 'c']) await phone.put(elsewhere, id, 'known');
+  else for (const id of ['a', 'b', 'c']) await phone.put(elsewhere, `${id}2`, 'known');
+  await settle(phone, mac);
+  // もう見えないまとまり：書き直した件、消した件、新しい件、ファイル
+  await phone.put(at(unseen), 'a', secret);
+  await phone.remove(at(unseen), 'b');
+  await phone.put(at(unseen), 'new', secret);
+  const file = await phone.cloud.addFile(at(unseen), new Blob([secret.slice(0, 500)]));
+  await phone.cloud.write((x) => x.put(at(unseen), 'file', secret, [file]));
+  await phone.sync();
+  await phone.cloud.sendFiles();
+  // また見せるまとまり：「自分だけ」の間の前の版、同時に直して負けた版、消した件
+  await phone.put(at(shared), 'hidden', secret);
+  await phone.put(at(shared), 'hidden2', secret);
+  await settle(phone, mac);
+  mac.offline = true;
+  await mac.put(at(shared), 'hidden2', `${secret}lost`);
+  await phone.put(at(shared), 'hidden2', 'now');
+  await phone.sync();
+  mac.offline = false;
+  await settle(mac, phone);
+  for (const id of ['hidden', 'hidden2']) await phone.remove(at(shared), id);
+  await settle(phone, mac);
+  await phone.share(shared, 'family');
+  await settle(phone, mac);
+
+  const from = w.replies.length;
+  let n = 0;
+  const base = () => ({ uid: `probe${n++}`, at: w.now, base: 0, baseVer: null });
+  const ask = (path: string, body: object) => w.call(path, other.key, body);
+  const sync = (...ops: object[]) => ask('/v1/sync', { token: null, tab: null, now: w.now, ops });
+  const mine = `${two}.${'0'.repeat(32)}`;
+  sync({ ...base(), kind: 'group', group: mine, service: 'notes' });
+  // 詰め物の量を変えながら、最後の1つが返事に入るかを見る
+  for (const [group, id] of [[unseen, 'a'], [unseen, 'b'], [unseen, 'new'], [unseen, 'file'], [shared, 'hidden'], [shared, 'hidden2'], [shared, 'c'], [shared, 'a']] as const) {
+    for (const pad of [1, 300, 5_000, 60_000, 150_000]) {
+      let left = LIMITS.pageBytes - pad;
+      const fill: object[] = [];
+      for (; left > 0; left -= 200_000) fill.push({ ...base(), kind: 'put', group: mine, id: `fill${fill.length}`, scope: 'private', data: 'x'.repeat(Math.min(left, 200_000) - 2) });
+      sync(...fill, { ...base(), kind: 'delete', group, id });
+    }
+    ask('/v1/history', { group, id, before: null });
+    ask('/v1/files/begin', { group, id: file, size: secret.length, hash: null, lost: null, ask: true });
+  }
+  ask('/v1/trash', { before: null });
+  // 消したことが見えない件に、古い時刻で書く
+  for (const id of ['hidden', 'hidden2', 'nothing']) sync({ ...base(), at: 1, kind: 'put', group: shared, id, scope: 'family', data: 1 });
+  await other.sync();
+  const out = w.replies.slice(from).filter((r) => r.person === two).map((r) => `${r.path} ${r.text}`);
+  w.end();
+  return out;
+}
+test('家族に見えない件があるか、どれだけ大きいかで、家族への返事は1バイトも変わらない', async () => {
+  const none = await repliesWith(null);
+  assert.ok(none.length > 50);
+  for (const size of [1, 4_000, 200_000]) {
+    const got = await repliesWith(size);
+    assert.equal(got.length, none.length);
+    got.forEach((text, i) => assert.ok(text === none[i], `大きさ ${size}：${i} 番目の返事が違う\n${text.slice(0, 300)}\n${none[i]!.slice(0, 300)}`));
+  }
+});
+
+test('「家族」の間に消した件は、「自分だけ」の間に作り直して消しても、家族のゴミ箱に残る', async () => {
+  const { w, phone, other } = await family();
+  const g = await phone.create('notes', 'family');
+  await phone.put(g, 'a', 'shown');
+  await phone.sync();
+  await phone.remove(g, 'a');
+  await settle(phone, other);
+  const before = await other.cloud.trash();
+  assert.equal(before.items[0]!.data, 'shown');
+  await phone.share(g, 'private');
+  await phone.put(g, 'a', 'secret');
+  await phone.sync();
+  await phone.remove(g, 'a');
+  await phone.sync();
+  await phone.share(g, 'family');
+  await settle(phone, other);
+  assert.deepEqual(await other.cloud.trash(), before);
+  assert.deepEqual((await phone.cloud.trash()).items.map((i) => i.data), ['secret']);
   w.end();
 });
