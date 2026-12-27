@@ -64,7 +64,7 @@ export class App {
         return r ? ok(r) : BAD_REQUEST;
       }
       case '/v1/recover': {
-        if (typeof b['token'] !== 'string' || !isObjectList(b['groups']) || !isObjectList(b['items']) || !isObjectList(b['drop']) || !isCursor(b['list'])) return BAD_REQUEST;
+        if (typeof b['token'] !== 'string' || !isObjectList(b['groups']) || !isObjectList(b['items'])) return BAD_REQUEST;
         const r = this.room.recover(me, b as unknown as RecoverRequest);
         return r ? ok(r) : { status: 409, body: { error: 'not_rewound' } };
       }

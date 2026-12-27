@@ -1,5 +1,5 @@
 import {
-  type CodeResponse, type DeviceInfo, type GroupRow, type HistoryResponse, type ItemRef, type ItemRow, LIMITS,
+  type CodeResponse, type DeviceInfo, type GroupRow, type HistoryResponse, type ItemRow, LIMITS,
   type MeResponse,
   type Op, type Person, type RecoverGroup, type RecoverItem, type RecoverRequest, type RecoverResponse, type RegisterResponse, type Scope, type SyncResponse,
   type TrashResponse, type VersionRow, byteLength, encodeData, isGroupId, isItemId, isScope, isService, ownerOf,
@@ -356,7 +356,11 @@ export class Cloud {
     return out;
   }
 
-  async #commit(me: Me, changes: Change[], also?: (tx: Tx) => Promise<void>): Promise<void> {
+  /**
+   * check は書く直前に、同じトランザクションで呼ぶ。used は、この書き込みで用が済む「送れなかった分」のキー。
+   * online の動きでは、サーバーが受け取ってから消す。先に消すと、失敗したときに中身がなくなる
+   */
+  async #commit(me: Me, changes: Change[], check?: (tx: Tx) => Promise<void>, used?: string): Promise<void> {
     if (this.#online) {
       const first = await this.#store.tx('readonly', (tx) => meta<string | null>(tx, 'token', null));
       if (first === null) this.#assertSynced(await this.sync());
@@ -364,11 +368,12 @@ export class Cloud {
     const added = await this.#store.tx('readwrite', async (tx) => {
       // 同じ人が別のタブで登録し直しただけなら、続けて書ける
       if ((await this.#registered(tx))?.person !== me.person) throw new CloudError('unregistered');
-      await also?.(tx);
+      await check?.(tx);
+      if (used !== undefined && !this.#online) tx.del('held', used);
       return this.#enqueue(tx, changes);
     });
     this.#emit();
-    if (this.#online) await this.#flush(this.#me ?? me, added);
+    if (this.#online) await this.#flush(this.#me ?? me, added, used);
     else if (this.#stop) void this.sync();
   }
   #assertSynced(outcome: SyncOutcome): void {
@@ -476,7 +481,7 @@ export class Cloud {
   }
 
   /** online の動き：サーバーが受け取るまで待つ。だめなら取り消して、はっきり断る */
-  async #flush(me: Me, added: Pending[]): Promise<void> {
+  async #flush(me: Me, added: Pending[], used?: string): Promise<void> {
     const outcome = await this.sync();
     const mine = new Set(added.map((p) => p.op.uid));
     const { left, held } = await this.#writeAs(me, async (tx) => {
@@ -484,6 +489,7 @@ export class Cloud {
       const held = (await tx.all('held')).filter((h) => mine.has(h.k));
       left.forEach((p) => tx.del('outbox', p.k));
       held.forEach((h) => tx.del('held', h.k));
+      if (used !== undefined && left.length === 0 && held.length === 0) tx.del('held', used);
       return { left, held };
     });
     if (left.length > 0 || held.length > 0) this.#emit();
@@ -493,7 +499,7 @@ export class Cloud {
     const retry = async (): Promise<void> => {
       await this.#writeAs(me, async (tx) => left.forEach((p) => tx.put('outbox', p)));
       this.#emit();
-      await this.#flush(me, left);
+      await this.#flush(me, left, used);
     };
     throw new NotSavedError(code, left.some((p) => p.tried), retry);
   }
@@ -510,8 +516,8 @@ export class Cloud {
     );
   }
   /**
-   * 「家族にする」を取りやめたまとまりの ID。押したときの画面になかった中身（別の端末で書いた分）があったので、
-   * 「自分だけ」のままにしてある。本人が中身を見て、もう一度 share すると共有される。
+   * 「家族にする」を取りやめたまとまりの ID。押したときの画面になかった中身（別の端末で書いた分）があったか、
+   * サーバーを控えから戻したので、「自分だけ」のままにしてある。本人が中身を見て、もう一度 share すると共有される。
    */
   async blockedShares(service?: string): Promise<string[]> {
     return this.#store.tx('readonly', async (tx) => {
@@ -526,7 +532,7 @@ export class Cloud {
   async resendHeld(key: string, scope: Scope): Promise<void> {
     const h = await this.#getHeld(key);
     if (h.reason !== 'scope_changed') throw new CloudError(h.reason);
-    await this.#commitAs(h.group, h.id, h.data, scope, async (tx) => tx.del('held', key));
+    await this.#commitAs(h.group, h.id, h.data, scope, key);
   }
   /** 新しい「自分だけ」のまとまりに入れ直す。新しいまとまりの ID を返す */
   async saveHeldAsNew(key: string): Promise<string> {
@@ -540,7 +546,8 @@ export class Cloud {
         { kind: 'group', group, service: h.service },
         { kind: 'put', group, id: h.id, data: h.data },
       ],
-      async (tx) => tx.del('held', key),
+      undefined,
+      key,
     );
     return group;
   }
@@ -553,14 +560,13 @@ export class Cloud {
     if (!h) throw new CloudError('not_found');
     return h;
   }
-  async #commitAs(group: string, id: string, data: unknown, scope: Scope, also?: (tx: Tx) => Promise<void>): Promise<void> {
+  async #commitAs(group: string, id: string, data: unknown, scope: Scope, used?: string): Promise<void> {
     if (!this.#me) throw new CloudError('unregistered');
     await this.#commit(this.#me, [{ kind: 'put', group, id, data, approved: scope }], async (tx) => {
       const g = (await this.#view(tx)).get(group);
       if (!g) throw new CloudError('not_found');
       if (g.scope !== scope) throw new CloudError('scope');
-      await also?.(tx);
-    });
+    }, used);
   }
 
   // ---- 履歴とゴミ箱（つながっているときだけ） ----
@@ -739,6 +745,10 @@ export class Cloud {
   async #putGroup(tx: Tx, row: GroupRow, mark: number, fromResult: boolean): Promise<void> {
     const old = await tx.get('groups', row.group);
     if (old && row.seq <= old.seq) return tx.put('groups', { ...old, mark });
+    if (row.scope === 'family') {
+      // 別の端末から共有された。取りやめたことを、もう伝えなくてよい
+      for (const h of await tx.all('held')) if (h.kind === 'share' && h.group === row.group) tx.del('held', h.k);
+    }
     const mine = row.owner === this.person;
     // 家族のまとまりは、共有され直すたびに中身を丸ごと受け取り直す。
     // 「自分だけ」の間に消えた件は、そのことが家族には届かないため
@@ -767,7 +777,7 @@ export class Cloud {
 
   /**
    * サーバーが古い時点に戻っていたとき。この端末が持っているものを全部送り直してから、はじめから受け取り直す。
-   * 途中で切れたら最初からやり直す（同じものを2回送っても1回分になる）。順番の理由は RecoverRequest にある。
+   * 途中で切れたら最初からやり直す（同じものを2回送っても1回分になる）。
    */
   async #recover(me: Me, token: string): Promise<void> {
     const { groups, items } = await this.#store.tx('readonly', async (tx) => ({
@@ -777,23 +787,35 @@ export class Cloud {
     const known = new Map(groups.map((g) => [g.k, g]));
     const stuck: Held[] = [];
     const send = async (part: Partial<RecoverRequest>): Promise<RecoverResponse> => {
-      const body: RecoverRequest = { token, groups: [], items: [], list: null, drop: [], tab: this.#tab, ...part };
+      const body: RecoverRequest = { token, groups: [], items: [], tab: this.#tab, ...part };
       const reply = await this.#call('/v1/recover', body, me.key);
       if (reply.status === 401) throw new CloudError('unregistered');
       if (reply.status !== 200) throw new CloudError('server');
       return reply.body as RecoverResponse;
     };
 
-    const entry = (g: StoredGroup, open: boolean): RecoverGroup => ({
-      group: g.k, service: g.service, scope: g.scope, stamp: g.stamp, rev: g.rev, open,
-    });
-    for (const part of chunks(groups.map((g) => entry(g, false)))) await send({ groups: part });
+    for (const part of chunks(groups)) {
+      const res = await send({
+        groups: part.map((g): RecoverGroup => ({ group: g.k, service: g.service, scope: g.scope, stamp: g.stamp, rev: g.rev })),
+      });
+      res.groups.forEach((status, n) => {
+        const g = part[n]!;
+        if (status !== 'unseen') return;
+        stuck.push({
+          k: `r-${g.k}`, kind: 'share', service: g.service, group: g.k, id: '', data: null, scope: 'family', reason: status, wroteAt: g.stamp,
+        });
+      });
+    }
 
     for (const part of chunks(items.filter((i) => known.has(i.group)))) {
-      const list: RecoverItem[] = part.map((i: StoredItem) => ({
-        group: i.group, id: i.id, deleted: i.deleted, data: i.data, ver: i.ver, stamp: i.stamp, rev: i.rev,
-        scope: known.get(i.group)!.scope,
-      }));
+      const list = part.map((i: StoredItem): RecoverItem => {
+        const g = known.get(i.group)!;
+        return {
+          group: i.group, id: i.id, deleted: i.deleted, data: i.data, ver: i.ver, was: i.was, stamp: i.stamp, rev: i.rev,
+          // 受け取り直しの途中で、まとまりだけが新しいと、この件が「家族」になる前のものか分からない
+          scope: g.mark === i.mark ? g.scope : 'private',
+        };
+      });
       const res = await send({ items: list });
       res.items.forEach((status, n) => {
         const i = list[n]!;
@@ -805,34 +827,20 @@ export class Cloud {
       });
     }
 
-    const have = new Set(items.map((i) => i.k));
-    const gone: ItemRef[] = [];
-    for (let after: number | null = 0; after !== null; ) {
-      const page = await send({ list: after });
-      gone.push(...page.ids.filter((i) => known.has(i.group) && !have.has(itemKey(i.group, i.id))));
-      after = page.next;
-    }
-    for (const part of chunks(gone)) await send({ drop: part });
-
-    const open = groups.filter((g) => g.owner === me.person && g.scope === 'family');
-    for (const part of chunks(open)) {
-      const res = await send({ groups: part.map((g) => entry(g, true)) });
-      res.groups.forEach((status, n) => {
-        const g = part[n]!;
-        if (status !== 'unseen') return;
-        stuck.push({
-          k: `r-${g.k}`, kind: 'share', service: g.service, group: g.k, id: '', data: null, scope: 'family', reason: status, wroteAt: g.stamp,
-        });
-      });
-    }
-    await this.#restart(me, token, (await send({})).token, stuck);
+    await this.#restart(me, token, (await send({})).token, { stuck });
   }
 
   /** はじめから受け取り直す。受け取り終えるまで、いまあるものは画面に出し続け、最後に、届かなかったものを消す */
-  async #restart(me: Me, from: string | null, token: string, stuck: Held[] = []): Promise<void> {
+  async #restart(me: Me, from: string | null, token: string, rewound?: { stuck: Held[] }): Promise<void> {
     await this.#writeAs(me, async (tx) => {
       if ((await meta<string | null>(tx, 'token', null)) !== from) return;
-      for (const h of stuck) tx.put('held', h);
+      if (rewound) {
+        for (const h of rewound.stuck) tx.put('held', h);
+        // いま画面にあるのは、失われた時点の姿。まだ届いていない共有も、受け取り終える前に押す共有も、
+        // 失われた時点の印を付けて、サーバーに断ってもらう。seen は受け取りの途中だと古く、失われていないことがある
+        tx.put('meta', { k: 'seen', v: from });
+        for (const p of await tx.all('outbox')) if (p.op.kind === 'share') tx.put('outbox', { ...p, op: { ...p.op, seen: from } });
+      }
       for (const g of await tx.all('groups')) tx.put('groups', { ...g, seq: 0 });
       for (const i of await tx.all('items')) tx.put('items', { ...i, seq: 0 });
       tx.put('meta', { k: 'mark', v: (await meta(tx, 'mark', 0)) + 1 });

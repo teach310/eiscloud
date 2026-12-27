@@ -43,7 +43,7 @@ CREATE TABLE items (
   recovered INTEGER NOT NULL, -- 控えから戻したあと、端末から送り直された版か
   born INTEGER NOT NULL,      -- いまの中身になったときの rev。送り直された版では、失われる前の番号
   landed INTEGER NOT NULL,    -- いまの中身が、このサーバーに入ったときの rev
-  said TEXT NOT NULL,         -- 書いた人の画面では、どちらの共有だったか
+  was TEXT,                   -- 消した件なら、消した版の ver
   UNIQUE (group_id, id)
 );
 CREATE INDEX items_seq ON items(seq);

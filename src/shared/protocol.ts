@@ -113,6 +113,8 @@ export interface ItemRow {
   stamp: number;
   rev: number;
   seq: number;
+  /** 消した件なら、消した版の ver。控えから戻したあとに、同じ版だけを消し直すのに使う */
+  was: string | null;
 }
 export type Row = GroupRow | GoneRow | ItemRow;
 
@@ -120,7 +122,8 @@ export type Row = GroupRow | GoneRow | ItemRow;
  * not_found    : そのまとまりが見えない（ない場合と区別しない）
  * forbidden    : 共有を切り替えられるのは持ち主だけ
  * scope_changed: 「自分だけ」のつもりで書いたが、いまは「家族」になっている
- * unseen       : 「家族」にすると、押した人の画面になかった中身まで見えてしまう
+ * unseen       : 「家族」にしなかった。押した人の画面になかった中身まで見えてしまうか、控えから戻す前の共有だった。
+ *                本人が中身を見て、もう一度押せばよい
  * invalid      : 形や大きさがおかしい
  */
 export type OpStatus = 'ok' | 'not_found' | 'forbidden' | 'scope_changed' | 'unseen' | 'invalid';
@@ -157,8 +160,6 @@ export interface RecoverGroup {
   scope: Scope;
   stamp: number;
   rev: number;
-  /** 中身を送り終えたので、「家族」にしてよい。これがない「家族」では、まだ見せない */
-  open: boolean;
 }
 export interface RecoverItem {
   group: string;
@@ -166,35 +167,22 @@ export interface RecoverItem {
   deleted: boolean;
   data: unknown;
   ver: string;
+  was: string | null;
   stamp: number;
   rev: number;
   /** この端末が知っている共有の状態 */
   scope: Scope;
 }
-/**
- * 送り直しの順番：共有の状態（自分だけ）→ 中身 → この端末にない件を消す → 「家族」にする。
- * 中身より先に「家族」にすると、控えに残っている、共有する前の中身が家族に見えてしまう。
- */
+/** まとまりを先に送り、中身をあとに送る。「家族」だったまとまりも、送り直しでは「家族」にしない */
 export interface RecoverRequest extends FromTab {
   token: string;
   groups: RecoverGroup[];
   items: RecoverItem[];
-  /** 自分のまとまりにある件の ID を尋ねる。前のページの next か、はじめは 0 */
-  list: number | null;
-  /** list で返ってきたが、この端末にはない件。控えのあとに消されたもの */
-  drop: ItemRef[];
-}
-export interface ItemRef {
-  group: string;
-  id: string;
 }
 export interface RecoverResponse {
-  /** 送った順の結果 */
+  /** 送った順の結果。「家族」のはずのまとまりが「自分だけ」のままなら unseen */
   groups: OpStatus[];
   items: OpStatus[];
-  /** list への返事。この端末が受け取っていたはずの件だけが入る */
-  ids: ItemRef[];
-  next: number | null;
   /** 送り終えたら、この印ではじめから受け取り直す */
   token: string;
 }
