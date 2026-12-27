@@ -4,8 +4,13 @@ members = ["server", "testkit"]
 # ふつうにビルドすると、本番のサーバーだけができる。試験用の入口（testkit）は入らない
 default-members = ["server"]
 
-[workspace.lints.rust]
-unsafe_code = "forbid"
+[workspace.package]
+rust-version = "1.101"
+
+# テストは、この形で作ったものを相手にする。桁あふれの検査は残し、試験が長くなりすぎないだけ速くする
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
 
 [profile.release]
 lto = true

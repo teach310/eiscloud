@@ -5,6 +5,8 @@
 //! - 受ける形: 見出しの長さ、本文の長さ、見出し（JSON）、本文
 //! - 返す形: status（1 は失敗で、中身はその種類）、中身の長さ、次の乱数の状態、中身
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::process::ExitCode;

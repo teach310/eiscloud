@@ -3,7 +3,6 @@
 use std::convert::Infallible;
 use std::future::pending;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full};
@@ -14,7 +13,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::{interval, sleep, timeout};
 
 use crate::app::{App, REGISTER, ROUTES, Reply};
@@ -165,7 +164,7 @@ pub async fn run(db: String, host: &str, port: u16, stop: impl Future<Output = (
     log::listening(port);
 
     let (stopping, stopped) = watch::channel(false);
-    let open = Arc::new(AtomicUsize::new(0));
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let accept = async {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -173,14 +172,12 @@ pub async fn run(db: String, host: &str, port: u16, stop: impl Future<Output = (
                 sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            if open.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
-                continue;
-            }
-            open.fetch_add(1, Ordering::Relaxed);
-            let (worker, stopped, open) = (worker.clone(), stopped.clone(), open.clone());
+            // 接続が終わると、panic した場合も、席が返る
+            let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
+            let (worker, stopped) = (worker.clone(), stopped.clone());
             tokio::spawn(async move {
                 connection(stream, worker, stopped).await;
-                open.fetch_sub(1, Ordering::Relaxed);
+                drop(slot);
             });
         }
     };
@@ -202,12 +199,7 @@ pub async fn run(db: String, host: &str, port: u16, stop: impl Future<Output = (
 
     drop(listener);
     let _ = stopping.send(true);
-    let _ = timeout(CLOSING, async {
-        while open.load(Ordering::Relaxed) > 0 {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    let _ = timeout(CLOSING, slots.acquire_many(MAX_CONNECTIONS as u32)).await;
     // 残った接続が worker を持っていなければ、データベースを閉じ終えるまで待つ
     if Arc::into_inner(worker).is_some() {
         let _ = thread.join();

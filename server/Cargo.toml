@@ -2,10 +2,8 @@
 name = "eiscloud"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 publish = false
-
-[lints]
-workspace = true
 
 # 版は = で固定する。足すときは、理由を PR に書く
 [dependencies]
