@@ -145,6 +145,7 @@ async fn connection(stream: TcpStream, worker: Arc<Worker>, mut stop: watch::Rec
         .timer(TokioTimer::new())
         .header_read_timeout(HEADERS)
         .max_buf_size(HEADER_BYTES)
+        // これだけを外さない。外すと、切れた接続の席が仕事の終わる前に返り、本文を持った仕事が待ち行列にたまり続ける
         .half_close(true)
         .serve_connection(TokioIo::new(stream), service);
     tokio::pin!(conn);
