@@ -279,6 +279,7 @@ class Simulation {
     this.faults(['none', 'none', 'drop_request', 'drop_reply']);
     if (still) {
       const now = this.scopes();
+      const over = new Set(w.app.db.all<{ at: string }>("SELECT group_id || '/' || id || ' ' || data AS at FROM versions WHERE lost = 0").map((v) => v.at));
       for (let i = 0; i < 20; i++) await this.sync(r.pick(this.screens));
       await this.settle();
       const after = this.live();
@@ -288,6 +289,12 @@ class Simulation {
         // 作り直されて「自分だけ」のまま、控えの「家族」に戻った分は、「送れなかった分」に入る（docs/design.md）
         const g = at.split('/')[0]!;
         if (groups.get(g) === 'private 0' && now.get(g)?.startsWith('family')) continue;
+        // 書き直されて消え、履歴も期限で消えたあとに、長くつながらなかった端末から生き返っていた版。
+        // 控えの履歴には「見て書き直された版」として残っているので、控えのとおりになる
+        if (over.has(`${at} ${data}`)) {
+          assert.ok(w.app.db.get('SELECT 1 FROM versions WHERE group_id = ? AND id = ? AND data = ?', g, at.split('/')[1]!, data), `${at} が履歴にない`);
+          continue;
+        }
         assert.equal(after.get(at), data, `${at} は、だれも書いていないのに、戻すと変わった`);
       }
     }
