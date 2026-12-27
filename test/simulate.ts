@@ -105,6 +105,8 @@ class Simulation {
   readonly meant = new Set<string>();
   /** 押したが、まだ届いていない「家族にする」。画面（store）とまとまりごとに、押したとき画面にあったもの */
   readonly pressed = new Map<unknown, Map<string, Set<string>>>();
+  /** 共有を押したあとに、その端末で書き直したか消した中身。押した画面にあった版には数えない（まとまり/件/中身） */
+  readonly dropped = new Map<unknown, Set<string>>();
 
   /** 送信中に全部消した端末の、消す直前の画面。送信はもう出ているので、届いたときはこちらで見る */
   leaving: { store: unknown; screens: Map<string, Set<string>> } | null = null;
@@ -251,6 +253,7 @@ class Simulation {
     this.show(d, ...(await flat(SERVICES.map((x) => d.cloud.items(x, group)))).map((i) => `${i.group}/${i.id}/${String(i.data)}`));
     for (const v of this.shown.get(d.store)!) if (v.startsWith(`${group}/${id}/`)) this.removed.add(v);
     await d.remove(group, id);
+    this.replaced(d, group, id);
   }
 
   /** 同じデータベースのまま、サーバーを起動し直す */
@@ -523,6 +526,14 @@ class Simulation {
     const key = d.store;
     if (!this.pressed.has(key)) this.pressed.set(key, new Map());
     this.pressed.get(key)!.set(group, seen);
+    for (const v of this.dropped.get(key) ?? []) if (v.startsWith(`${group}/`)) this.dropped.get(key)!.delete(v);
+  }
+  /** その件の、いままでに画面に出た中身を、押した画面から外す。now は、いま書いた中身 */
+  replaced(d: Device, group: string, id: string, now?: string): void {
+    const gone = this.dropped.get(d.store) ?? new Set();
+    this.dropped.set(d.store, gone);
+    for (const v of this.shown.get(d.store) ?? []) if (v.startsWith(`${group}/${id}/`)) gone.add(v);
+    if (now !== undefined) gone.delete(`${group}/${id}/${now}`);
   }
   wrote(d: Device, group: string, ...what: string[]): void {
     const seen = this.pressed.get(d.store)?.get(group);
@@ -555,9 +566,10 @@ class Simulation {
         if (op.kind === 'share' && results[i]?.status === 'unseen' && !this.rewound && !this.refused.has(op.uid) && !this.stopped.has(op.group)) {
           this.refused.add(op.uid);
           const atPress = this.pressed.get(d.store)?.get(op.group) ?? new Set();
-          const live = this.w.app.db.all<{ data: string }>('SELECT data FROM items WHERE group_id = ? AND deleted = 0', op.group);
+          const live = this.w.app.db.all<{ id: string; data: string }>('SELECT id, data FROM items WHERE group_id = ? AND deleted = 0', op.group);
           const seen = (v: string) => atPress.has(v) && before.get(op.group)!.screen.has(v);
-          if (live.every((x) => seen(JSON.parse(x.data) as string))) this.tooStrict.push(op.uid);
+          const dropped = (x: { id: string; data: string }) => this.dropped.get(d.store)?.has(`${op.group}/${x.id}/${JSON.parse(x.data) as string}`);
+          if (live.every((x) => seen(JSON.parse(x.data) as string) && !dropped(x))) this.tooStrict.push(op.uid);
         }
         if (results[i] && results[i].status !== 'no_file') this.inOrder(d, op);
         if (results[i]?.status !== 'ok') return;
@@ -630,6 +642,7 @@ class Simulation {
     this.w.now += 11;
     await d.cloud.write((x) => x.put(group, id, token, files));
     this.show(d, `${group}/${id}/${token}`);
+    this.replaced(d, group, id, token);
     this.mayVanish.delete(token); // ここまで来たら「書けた」と返している
     const after = new Set(await waiting());
     this.used(d, files);
