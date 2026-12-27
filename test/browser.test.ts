@@ -8,16 +8,27 @@ import { join, normalize } from 'node:path';
 import { test } from 'node:test';
 import { type BrowserType, type Page, chromium, webkit } from 'playwright-core';
 import type { Cloud, CloudOptions } from '../src/client/index.ts';
+import { LIMITS } from '../src/shared/protocol.ts';
 import { cli, kill, serve, side } from './process.ts';
 
 const SRC = join(import.meta.dirname, '../src');
 declare global {
   var cloud: Cloud;
   var openCloud: (o?: CloudOptions) => Promise<void>;
+  /** 決まった並びの中身を作る */
+  var makeBytes: (size: number) => Blob;
+  var digest: (b: Blob) => Promise<string>;
 }
 const PAGE = `<!doctype html><script type="module">
 import { Cloud } from '/src/client/index.ts';
+import { sha256 } from '/src/client/sha256.ts';
 globalThis.openCloud = async (o) => { globalThis.cloud = await Cloud.open(o); };
+globalThis.makeBytes = (size) => {
+  const a = new Uint32Array(size / 4);
+  for (let i = 0, x = 1; i < a.length; i++) a[i] = x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+  return new Blob([a]);
+};
+globalThis.digest = async (b) => sha256(new Uint8Array(await b.arrayBuffer()));
 await openCloud();
 globalThis.ready = true;
 </script>`;
@@ -27,7 +38,9 @@ async function site(host: string) {
   const dir = mkdtempSync(join(tmpdir(), 'eiscloud-'));
   const file = join(dir, 'x.db');
   const person = cli(file, 'person', 'add', 'one', '--admin');
-  const { child, port } = await serve(file);
+  const { child, port } = await serve(file, 0, { EISCLOUD_FREE_GB: '0' });
+  /** 届いて、預かったと返した部分の番号 */
+  const parts: number[] = [];
   let cut = false; // 受け取ったあと、返事を返さずに切る
   const server = createServer((req, res) => {
     const path = req.url ?? '/';
@@ -35,8 +48,10 @@ async function site(host: string) {
       const { method, headers } = req;
       const to = request({ host: '127.0.0.1', port, path, method, headers }, (reply) => {
         if (cut) return void req.socket.destroy();
+        if (path === '/v1/files/part' && reply.statusCode === 200) parts.push(Number(headers['x-part']));
         res.writeHead(reply.statusCode!, reply.headers);
-        reply.pipe(res);
+        // 途中で閉じられるように、部分の返事は少し遅らせる
+        setTimeout(() => reply.pipe(res), path === '/v1/files/part' ? 200 : 0);
       });
       to.on('error', () => req.socket.destroy());
       return void req.pipe(to);
@@ -51,7 +66,7 @@ async function site(host: string) {
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   return {
     db: side(file), newCode: () => cli(file, 'code', person), url: `http://${host}:${(server.address() as AddressInfo).port}/`,
-    setCut: (v: boolean) => (cut = v),
+    parts, setCut: (v: boolean) => (cut = v),
     close: async () => {
       server.closeAllConnections();
       server.close();
@@ -144,6 +159,68 @@ for (const [name, type] of [['Chromium', chromium], ['WebKit', webkit]] as [stri
   });
 }
 
+test('Chromium：大きなファイルを送る途中で閉じ、開き直すと、続きから送る', { timeout: 120_000 }, async () => {
+  const s = await site('127.0.0.1');
+  const profile = mkdtempSync(join(tmpdir(), 'eiscloud-'));
+  const [size, count] = [10 * LIMITS.partBytes, 10];
+  let ctx = await chromium.launchPersistentContext(profile);
+  const other = await chromium.launch();
+  try {
+    let page = await ctx.newPage();
+    await page.goto(s.url);
+    await ready(page);
+    const { g, id, hash } = await page.evaluate(async ([code, size]) => {
+      await cloud.register(code, 'browser');
+      const g = await cloud.write((w) => w.createGroup('notes', 'private'));
+      const blob = makeBytes(size);
+      const id = await cloud.addFile(g, blob);
+      await cloud.write((w) => w.put(g, 'a', 'with file', [id]));
+      cloud.start();
+      return { g, id, hash: await digest(blob) };
+    }, [s.newCode(), size] as const);
+    while (s.parts.length < 3) await new Promise((done) => setTimeout(done, 5));
+    await ctx.close();
+    const before = [...s.parts];
+    assert.ok(before.length < count, '途中で閉じられなかった');
+    assert.equal(s.db.get<{ n: number }>('SELECT count(*) AS n FROM uses')!.n, 0);
+
+    ctx = await chromium.launchPersistentContext(profile);
+    page = await ctx.newPage();
+    await page.goto(s.url);
+    await ready(page);
+    const [waiting] = await page.evaluate(() => cloud.files());
+    assert.equal(waiting!.state, 'waiting');
+    assert.ok(waiting!.done >= (before.length - 1) * LIMITS.partBytes && waiting!.done < size);
+    // 閉じたタブがまだ送っているかもしれないので、少し待ってから引き継ぐ
+    await page.evaluate(async () => {
+      cloud.start();
+      while ((await cloud.pendingCount()) > 0) await new Promise((done) => setTimeout(done, 100));
+    });
+    // 預かったと返した部分は、1回ずつしか送っていない
+    assert.deepEqual([...s.parts].sort((a, b) => a - b), Array.from({ length: count }, (_, i) => i));
+
+    const far = await other.newPage();
+    await far.goto(s.url);
+    await ready(far);
+    const open = ([g, id]: readonly [string, string]) => cloud.openFile(g, id).then(digest);
+    await far.evaluate(async (code) => {
+      await cloud.register(code, 'other');
+      await cloud.sync();
+    }, s.newCode());
+    assert.equal(await far.evaluate(open, [g, id] as const), hash);
+    // 一度開いたものは、開き直したあとも、つながっていなくても開ける
+    await far.reload();
+    await ready(far);
+    await far.context().setOffline(true);
+    assert.equal(await far.evaluate(open, [g, id] as const), hash);
+  } finally {
+    await other.close();
+    await ctx.close();
+    await s.close();
+    rmSync(profile, { recursive: true, force: true });
+  }
+});
+
 test('http の LAN のページ（保護されていないページ）でも、オンラインだけの動きが使える', { timeout: 60_000 }, async () => {
   const s = await site('lan.test');
   const browser = await chromium.launch({ args: ['--host-resolver-rules=MAP lan.test 127.0.0.1'] });
@@ -162,6 +239,16 @@ test('http の LAN のページ（保護されていないページ）でも、�
       });
     }, s.newCode());
     assert.equal(s.db.get<{ n: number }>('SELECT count(*) AS n FROM items')!.n, 1);
+    // ファイルも送って、受け取れる。crypto.subtle がないので、自前の SHA-256 で確認する
+    const [sent, got] = await page.evaluate(async ([g, size]) => {
+      const blob = makeBytes(size);
+      const id = await cloud.addFile(g, blob);
+      await cloud.write((w) => w.put(g, 'a', 'saved', [id]));
+      await openCloud({ mode: 'online' });
+      await cloud.sync();
+      return [await digest(blob), await digest(await cloud.openFile(g, id))];
+    }, [g, LIMITS.partBytes + 1024] as const);
+    assert.equal(got, sent);
     await page.context().setOffline(true);
     const code = await page.evaluate((g) => cloud.write((w) => w.put(g, 'a', 'lost')).then(() => 'saved', (e) => (e as { code: string }).code), g);
     assert.equal(code, 'offline');
