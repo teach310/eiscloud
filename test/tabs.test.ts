@@ -185,6 +185,85 @@ test('オンラインだけの画面が、別の端末の削除で生き返っ�
   w.end();
 });
 
+test('オンラインだけの画面で、送る間に別のタブが登録し直しても、「書けなかった」と返した共有はあとから送られない', async () => {
+  const w = new World();
+  const open = lanTabs(w, w.person('one'));
+  const [tab1, tab2] = [await open(), await open()];
+  const other = await w.device(w.person('two'));
+  const g = await tab1.create('notes', 'private');
+  await tab1.put(g, 'x', 'SECRET');
+  tab1.onArrive = async () => {
+    tab1.onArrive = null;
+    await tab2.cloud.forget();
+    await tab2.register();
+    throw new Error('offline'); // 共有はサーバーに届かなかった
+  };
+  await assert.rejects(tab1.share(g, 'family'), { code: 'unregistered' });
+  assert.equal(await tab1.cloud.pendingCount(), 0);
+  for (const d of [tab1, other]) await d.sync();
+  assert.deepEqual(await other.view(), {});
+  assert.equal((await tab1.cloud.groups('notes'))[0]!.scope, 'private');
+  w.end();
+});
+
+test('オンラインだけの画面で失敗した変更は、別の人が登録し直したあとに retry しても送られない', async () => {
+  for (const noticed of [false, true]) {
+    const w = new World();
+    const [one, two] = [w.person('one'), w.person('two')];
+    const open = lanTabs(w, one);
+    const [tab1, tab2] = [await open(), await open()];
+    const g = await tab1.create('notes', 'private');
+    tab1.fault = () => 'drop_request';
+    const lost: NotSavedError[] = [];
+    for (const write of [() => tab1.put(g, 'x', 'SECRET'), () => tab1.share(g, 'family'), () => tab1.create('SECRET'.toLowerCase(), 'private')]) {
+      await assert.rejects(write(), (e: NotSavedError) => lost.push(e) > 0 && e.code === 'offline');
+    }
+    tab1.fault = () => 'none';
+    await tab2.cloud.forget();
+    await tab2.cloud.register(code(w, two), 'test');
+    if (noticed) await tab1.sync(); // 人が替わったことに、もう気づいている
+    const sent: unknown[] = [];
+    tab1.onArrive = async (_, body) => (sent.push(...((body as { ops?: unknown[] }).ops ?? [])), () => undefined);
+    for (const e of lost) await assert.rejects(e.retry(), { code: 'unregistered' });
+    assert.equal(await tab1.cloud.pendingCount(), 0);
+    for (const d of [tab1, tab2]) await d.sync();
+    assert.deepEqual(sent, []); // 次の人の鍵で、前の人の中身を送っていない
+    assert.deepEqual([await tab1.groups(), await tab2.groups()], [[], []]);
+    assert.deepEqual(w.app.db.all<{ scope: string }>('SELECT scope FROM groups').map((x) => x.scope), ['private']);
+    assert.deepEqual(w.app.db.all('SELECT id FROM items'), []);
+    w.end();
+  }
+});
+
+test('オンラインだけの画面で、重なった2つの書き込みが失敗したら、どちらも「書けなかった」と返す', async () => {
+  const w = new World();
+  const tab = await lanTabs(w, w.person('one'))();
+  const g = await tab.create('notes', 'private');
+  let second: Promise<void> | null = null;
+  tab.onArrive = async () => {
+    tab.onArrive = null;
+    second = assert.rejects(tab.put(g, 'y', 'B'), { code: 'offline' }); // 1つ目を送っている間に書く
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    throw new Error('offline');
+  };
+  await assert.rejects(tab.put(g, 'x', 'A'), { code: 'offline' });
+  await second!;
+  assert.deepEqual([await tab.cloud.pendingCount(), await tab.view()], [0, {}]);
+  w.end();
+});
+
+test('オンラインだけの画面で、同じ人が別のタブで登録し直したあとの書き込みは、届いたら成功を返す', async () => {
+  const w = new World();
+  const open = lanTabs(w, w.person('one'));
+  const [tab1, tab2] = [await open(), await open()];
+  const g = await tab1.create('notes', 'private');
+  await tab2.register();
+  await tab1.put(g, 'x', 'mine');
+  await tab2.sync();
+  assert.deepEqual(await tab2.view(), { [`${g}/x`]: 'mine' });
+  w.end();
+});
+
 test('オンラインだけの画面で「送れなかった分」を送り直して失敗しても、中身は手元に残る', async () => {
   const w = new World();
   const one = w.person('one');

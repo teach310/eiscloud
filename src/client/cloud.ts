@@ -367,15 +367,16 @@ export class Cloud {
       const first = await this.#store.tx('readonly', (tx) => meta<string | null>(tx, 'token', null));
       if (first === null) this.#assertSynced(await this.sync());
     }
-    const added = await this.#store.tx('readwrite', async (tx) => {
+    const { now, added } = await this.#store.tx('readwrite', async (tx) => {
       // 同じ人が別のタブで登録し直しただけなら、続けて書ける
-      if ((await this.#registered(tx))?.person !== me.person) throw new CloudError('unregistered');
+      const now = await this.#registered(tx);
+      if (now?.person !== me.person) throw new CloudError('unregistered');
       await check?.(tx);
       if (used !== undefined && !this.#online) tx.del('held', used);
-      return this.#enqueue(tx, changes);
+      return { now, added: await this.#enqueue(tx, changes) };
     });
     this.#emit();
-    if (this.#online) await this.#flush(this.#me ?? me, added, used);
+    if (this.#online) await this.#flush(now, added, used);
     else if (this.#stop) void this.sync();
   }
   #assertSynced(outcome: SyncOutcome): void {
@@ -518,15 +519,18 @@ export class Cloud {
   async #flush(me: Me, added: Pending[], used?: string): Promise<void> {
     const outcome = await this.sync();
     const mine = new Set(added.map((p) => p.op.uid));
-    const { left, held } = await this.#writeAs(me, async (tx) => {
+    // 登録が変わっていても取り消す。「書けなかった」と返した変更が残ると、登録し直したあとに送られてしまう
+    const { left, held, same } = await this.#store.tx('readwrite', async (tx) => {
+      const same = (await this.#registered(tx))?.key === me.key;
       const left = (await tx.all('outbox')).filter((p) => mine.has(p.op.uid));
       const held = (await tx.all('held')).filter((h) => mine.has(h.k));
       left.forEach((p) => tx.del('outbox', p.k));
       held.forEach((h) => tx.del('held', h.k));
-      if (used !== undefined && left.length === 0 && held.length === 0) tx.del('held', used);
-      return { left, held };
+      if (same && used !== undefined && left.length === 0 && held.length === 0) tx.del('held', used);
+      return { left, held, same };
     });
     if (left.length > 0 || held.length > 0) this.#emit();
+    if (!same) throw new CloudError('unregistered');
     if (held[0]) throw new CloudError(held[0].reason);
     if (left.length === 0) return;
     const code = outcome === 'offline' || outcome === 'unregistered' ? outcome : 'server';
