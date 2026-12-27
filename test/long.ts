@@ -17,7 +17,8 @@ if (values.seed !== undefined) {
   console.log('通った');
 } else {
   const until = Date.now() + Number(values.minutes) * 60_000;
-  const kinds: SimOptions[] = [{ steps }, { steps, longGaps: true }, { steps, rewind: true }];
+  const all: SimOptions[] = [{ steps }, { steps, longGaps: true }, { steps, rewind: true }];
+  const kinds = values.rewind ? [all[2]!] : values.gaps ? [all[1]!] : all;
   let seed = Math.floor(Math.random() * 1e9);
   let rounds = 0;
   for (; Date.now() < until; seed++, rounds++) await simulate(seed, kinds[rounds % kinds.length]!);

@@ -2,8 +2,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { App } from '../src/server/app.ts';
+import { type RandomBytes, secureRandom } from '../src/server/db.ts';
 import { Cloud, type CloudOptions } from '../src/client/index.ts';
-import { MemoryStore } from '../src/client/store.ts';
+import { MemoryStore, type Store } from '../src/client/store.ts';
 
 export const MIN = 60_000;
 export const DAY = 24 * 60 * MIN;
@@ -19,8 +20,15 @@ export class World {
   readonly replies: { person: string; path: string; text: string }[] = [];
   #files = 0;
 
-  constructor(path = ':memory:') {
-    this.app = new App(path, () => this.now);
+  readonly random: RandomBytes;
+
+  /** random を渡すと、ID も鍵もそこから作る */
+  constructor(random: RandomBytes = secureRandom) {
+    this.random = random;
+    this.app = this.#open(':memory:');
+  }
+  #open(path: string): App {
+    return new App(path, () => this.now, this.random);
   }
   file(): string {
     return join(this.dir, `${this.#files++}.db`);
@@ -47,7 +55,7 @@ export class World {
   }
   restore(from: string): void {
     this.app.close();
-    this.app = new App(from, () => this.now);
+    this.app = this.#open(from);
   }
   async device(person: string, options: CloudOptions = {}): Promise<Device> {
     const d = new Device(this, person, options);
@@ -65,7 +73,7 @@ export class Device {
   readonly world: World;
   readonly person: string;
   readonly #options: CloudOptions;
-  readonly store = new MemoryStore();
+  readonly store: Store;
   cloud!: Cloud;
   /** 端末の時計のずれ */
   skew = 0;
@@ -73,6 +81,8 @@ export class Device {
   /** この端末の鍵。ライブラリを通さない問い合わせを試すのに使う */
   key = '';
   fault: () => Fault = () => 'none';
+  /** サーバーに届く直前に呼ぶ。返した関数は、サーバーが処理した直後に呼ぶ */
+  onArrive: ((path: string, body: unknown) => Promise<(reply: unknown) => void>) | null = null;
   /** 返事が届いてから、ライブラリが処理するまでの間に割り込む */
   afterReply: (() => Promise<void>) | null = null;
 
@@ -80,6 +90,7 @@ export class Device {
     this.world = world;
     this.person = person;
     this.#options = options;
+    this.store = options.store ?? new MemoryStore();
   }
   /** アプリを開き直す。端末に残したものだけが引き継がれる */
   async reopen(): Promise<void> {
@@ -87,11 +98,14 @@ export class Device {
       store: this.store,
       mergeMs: 0,
       now: () => this.world.now + this.skew,
+      newId: () => this.world.random(16).toString('hex'),
       transport: async (path, key, body) => {
         const fault = this.offline ? 'drop_request' : this.fault();
         if (fault === 'drop_request') throw new Error('offline');
         if (key) this.key = key;
+        const arrived = await this.onArrive?.(path, body);
         const reply = this.world.call(path, key, body);
+        arrived?.(reply.body);
         if (fault === 'drop_reply') throw new Error('offline');
         await this.afterReply?.();
         return reply;
@@ -147,6 +161,7 @@ export function random(seed: number) {
   return {
     chance: (p: number): boolean => next() < p,
     int: (n: number): number => Math.floor(next() * n),
+    bytes: (size: number): Buffer => Buffer.from(Array.from({ length: size }, () => Math.floor(next() * 256))),
     pick: <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)]!,
   };
 }

@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { KeyStore } from '../src/client/index.ts';
+import { MemoryStore } from '../src/client/store.ts';
+import { Device, World } from './harness.ts';
+
+/** 同じブラウザの、もう1つのタブ */
+async function tabOf(d: Device): Promise<Device> {
+  const t = new Device(d.world, d.person, { store: d.store });
+  await t.reopen();
+  return t;
+}
+/** 端末に残さない動きのタブ。鍵だけを共有する */
+function lanTabs(w: World, person: string) {
+  let me: ReturnType<KeyStore['load']> = null;
+  const keys: KeyStore = { load: () => me, save: (v) => void (me = v) };
+  return async (): Promise<Device> => {
+    const t = new Device(w, person, { mode: 'online', keys, store: new MemoryStore() });
+    await t.reopen();
+    if (!me) await t.register();
+    return t;
+  };
+}
+const code = (w: World, person: string) => w.app.accounts.issueCode(person)!.code;
+
+test('forget で消したデータは、開いている別のタブの同期や書き込みで戻らず、次に登録した人にも見えない', async () => {
+  const w = new World();
+  const two = w.person('two');
+  const tab1 = await w.device(w.person('one'));
+  const g = await tab1.create('notes', 'private');
+  await tab1.put(g, 'x', 'SECRET');
+  await tab1.sync();
+  const tab2 = await tabOf(tab1);
+  await tab2.sync();
+  await tab1.cloud.forget();
+  await assert.rejects(tab2.put(g, 'y', 'SECRET'), { code: 'unregistered' });
+  await assert.rejects(tab2.create('notes', 'private'), { code: 'unregistered' });
+  assert.equal(await tab2.cloud.sync(), 'unregistered');
+  assert.deepEqual([await tab1.view(), tab2.cloud.person, await tab1.cloud.pendingCount()], [{}, null, 0]);
+  await tab1.cloud.register(code(w, two), 'x');
+  await assert.rejects(tab2.put(g, 'y', 'SECRET')); // 二人目が登録したあとも、前の人として書けない
+  tab1.offline = true;
+  await tab1.cloud.sync();
+  assert.deepEqual(await tab1.view(), {});
+  tab1.offline = false;
+  await tab1.sync();
+  await tab2.sync();
+  assert.deepEqual([await tab1.view(), await tab2.view(), tab2.cloud.person], [{}, {}, two]);
+  w.end();
+});
+
+test('送信中に forget しても、別の人が登録しても、遅れて届いた返事は書き込まれない', async () => {
+  for (const next of ['なし', '同じタブで別の人', '別のタブで別の人']) for (const rewound of [false, true]) {
+    const w = new World();
+    const two = w.person('two');
+    const tab1 = await w.device(w.person('one'));
+    const tab2 = await tabOf(tab1);
+    const g = await tab1.create('notes', 'private');
+    const saved = w.backup();
+    await tab1.put(g, 'x', 'SECRET');
+    if (rewound) {
+      await tab1.sync();
+      w.restore(saved); // 送り直しの途中で消された場合
+    }
+    let calls = 0;
+    tab1.afterReply = async () => {
+      if (++calls !== (rewound ? 4 : 1)) return;
+      tab1.afterReply = null;
+      await tab2.cloud.forget();
+      if (next !== 'なし') await (next === '同じタブで別の人' ? tab1 : tab2).cloud.register(code(w, two), 'x');
+      // このあとの同期で消えるのを、確認の前に起こさない
+      tab1.offline = true;
+    };
+    await tab1.cloud.sync();
+    assert.equal(tab1.afterReply, null);
+    assert.deepEqual([await tab1.view(), await tab1.cloud.pendingCount(), await tab1.cloud.held()], [{}, 0, []], next);
+    const left = await tab1.store.tx('readonly', async (tx) => JSON.stringify([await tx.all('items'), await tx.all('groups'), await tx.all('outbox')]));
+    assert.equal(left, '[[],[],[]]');
+    w.end();
+  }
+});
+
+test('オンラインだけの動きで、2つ目のタブを開いても、「自分だけ」に戻したものは前のタブから消える', async () => {
+  const w = new World();
+  const phone = await w.device(w.person('one'));
+  const open = lanTabs(w, w.person('two'));
+  const t1 = await open();
+  const g = await phone.create('notes', 'family');
+  await phone.put(g, 'x', 'shared');
+  await phone.sync();
+  await t1.sync();
+  const t0 = await open();
+  await t0.sync();
+  await phone.share(g, 'private');
+  await phone.sync();
+  const t2 = await open();
+  for (let i = 0; i < 2; i++) await t2.sync(); // 新しいタブが先に進む
+  for (const t of [t0, t1]) {
+    await t.sync();
+    assert.deepEqual([await t.view(), await t.groups()], [{}, []]);
+  }
+  w.end();
+});
+
+test('オンラインだけの動きで、別のタブが forget したり、別の人が登録したりしたら、前の人のデータを出さない', async () => {
+  const w = new World();
+  const one = w.person('one');
+  const two = w.person('two');
+  const open = lanTabs(w, one);
+  const t1 = await open();
+  const g = await t1.create('notes', 'private');
+  await t1.put(g, 'x', 'SECRET');
+  const t2 = await open();
+  await t2.sync();
+  await t1.cloud.forget();
+  await assert.rejects(t2.put(g, 'y', 'z'));
+  assert.equal(await t2.cloud.sync(), 'unregistered');
+  assert.deepEqual(await t2.view(), {});
+  const t3 = await open(); // 同じ人がまた登録する
+  await t3.sync();
+  await t3.cloud.forget();
+  await t2.cloud.register(code(w, two), 'x');
+  await t3.sync();
+  assert.deepEqual([await t3.view(), t3.cloud.person], [{}, two]);
+  w.end();
+});
+
+test('オンラインだけの動きで、返事が切れて画面に出ていない書き込みは、共有しても家族に見えない', async () => {
+  const w = new World();
+  const lan = await lanTabs(w, w.person('one'))();
+  const other = await w.device(w.person('two'));
+  const g = await lan.create('notes', 'private');
+  lan.fault = () => 'drop_reply';
+  await assert.rejects(lan.put(g, 'x', 'SECRET'), { code: 'offline', maybeSaved: true });
+  lan.fault = () => 'none';
+  assert.deepEqual(await lan.view(), {});
+  await assert.rejects(lan.share(g, 'family'), { code: 'unseen' });
+  assert.deepEqual(await lan.view(), { [`${g}/x`]: 'SECRET' }); // 届いていたことが、ここで分かる
+  await lan.remove(g, 'x');
+  await lan.share(g, 'family');
+  await other.sync();
+  assert.deepEqual([await other.groups(), await other.view(), (await other.cloud.trash()).items], [[g], {}, []]);
+  w.end();
+});
+
+test('オンラインだけの動きで、別のタブの、まだ見ていない書き込みを消したり、共有したりしない', async () => {
+  const w = new World();
+  const open = lanTabs(w, w.person('one'));
+  const other = await w.device(w.person('two'));
+  const t1 = await open();
+  const g = await t1.create('notes', 'private');
+  await t1.put(g, 'x', 'v1');
+  const t2 = await open();
+  await t2.sync();
+  await t1.put(g, 'x', 'SECRET');
+  await assert.rejects(t2.share(g, 'family'), { code: 'unseen' });
+  await other.sync();
+  assert.deepEqual(await other.groups(), []);
+  await t1.put(g, 'x', 'v3');
+  await t2.remove(g, 'x');
+  await t1.sync();
+  assert.deepEqual(await t1.view(), { [`${g}/x`]: 'v3' });
+  w.end();
+});

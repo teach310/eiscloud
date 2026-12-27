@@ -106,7 +106,7 @@ async function start() {
   return { ...running, accounts, logs, url, post, join: join1 };
 }
 const bearer = (key: string) => ({ authorization: `Bearer ${key}` });
-const EMPTY_SYNC = { token: null, now: 0, ops: [] };
+const EMPTY_SYNC = { token: null, tab: null, now: 0, ops: [] };
 
 test('登録のない相手には、何を尋ねられても同じ返事をする。名乗りのヘッダーは効かない', async () => {
   const s = await start();
@@ -181,23 +181,37 @@ test('壊れた入力や大きすぎる入力で落ちず、ほかの変更も�
     { token: null, now: 0, ops: [{ uid: '../x' }] },
     { token: null, now: 0, ops: Array.from({ length: LIMITS.opsPerRequest + 1 }, (_, i) => ({ uid: `u${i}` })) },
   ]) assert.equal((await send(body)).status, 400);
-  for (const token of ['', 'x', '1:2:3', 'a:9999999999999999:9999999999999999:0:b', "';--:1:1:0:x"]) {
-    assert.equal((await send({ token, now: 0, ops: [] })).text, '{"status":"rewound"}');
+  const real = (JSON.parse((await send(EMPTY_SYNC)).text) as { token: string }).token;
+  for (const token of ['', 'x', '1:2:3', "';--:1:1:0:x", real.replace(/:\d+:/, ':1:'), real.slice(0, -2), `${real}x`]) {
+    assert.equal((await send({ token, now: 0, ops: [] })).status, 400, token);
   }
+  // ほかの人に渡した印も使えない
+  const { key: theirs } = await s.join(s.accounts.addPerson('two', false).id);
+  assert.equal((await s.post('/v1/sync', { token: real, now: 0, ops: [] }, bearer(theirs))).status, 400);
+  assert.equal((await send({ ...EMPTY_SYNC, tab: '../x' })).status, 400);
   for (const path of ['/v1/recover', '/v1/history', '/v1/trash', '/v1/codes', '/v1/devices/remove']) {
     for (const body of [[], { token: 1, before: 'x', group: 1 }, { token: 'x', groups: [1], items: 1, before: {} }]) {
       assert.equal((await send(body, path)).status, 400, path);
     }
   }
-  const junk = { token: 'x', groups: [{}, { group: 5 }], items: [{}, { group: `${p.id}.${'0'.repeat(32)}`, id: 'x', ver: 'v', stamp: -1 }] };
-  assert.deepEqual(JSON.parse((await send(junk, '/v1/recover')).text).items, ['invalid', 'invalid']);
+  const recover = { token: real, groups: [], items: [], drop: [], list: null };
+  assert.equal((await send(recover, '/v1/recover')).status, 409);
+  s.app.db.run("UPDATE meta SET value = 1 WHERE key = 'seq'"); // 控えから戻したのと同じ状態にする
+  const junk = {
+    ...recover, list: -5, drop: [{}, { group: 1, id: {} }, { group: `${p.id}.${'0'.repeat(32)}`, id: 'x' }],
+    groups: [{}, { group: 5 }], items: [{}, { group: `${p.id}.${'0'.repeat(32)}`, id: 'x', ver: 'v', stamp: -1 }],
+  };
+  const answered = JSON.parse((await send(junk, '/v1/recover')).text) as { groups: string[]; items: string[] };
+  assert.deepEqual([answered.groups, answered.items], [['invalid', 'invalid'], ['invalid', 'invalid']]);
   assert.equal((await send(`"${'x'.repeat(LIMITS.bodyBytes)}"`).catch(() => ({ status: 413 }))).status, 413);
 
   const group = `${p.id}.${'a'.repeat(32)}`;
   const put = { kind: 'put', group, at: 0, scope: 'private', base: 0, baseVer: null };
   const nest = (n: number) => JSON.parse('['.repeat(n) + ']'.repeat(n)) as unknown;
   const ops = [
-    { uid: 'a', kind: 'group', group, service: 'notes', scope: 'private', at: 0 },
+    { uid: 'a', kind: 'group', group, service: 'notes', at: 0 },
+    { uid: 'z', kind: 'share', group, scope: 'private', at: 0, base: 0, seen: 5, cancels: [] },
+    { uid: 'y', kind: 'share', group, scope: 'private', at: 0, base: 0, seen: null, cancels: ['a', {}] },
     { ...put, uid: 'b', id: 'x', data: 'x'.repeat(LIMITS.dataBytes) }, { ...put, uid: 'c', id: '../x', data: 1 },
     { ...put, uid: 'd', id: 'x' }, { ...put, uid: 'e', id: 'x', data: 1, base: -1 }, { ...put, uid: 'f', id: 'x', data: 1, at: '0' },
     { ...put, uid: 'g', kind: 'explode' }, { uid: 'h' }, { ...put, uid: 'i', id: 'x', data: 1, scope: 'public' },
@@ -207,7 +221,7 @@ test('壊れた入力や大きすぎる入力で落ちず、ほかの変更も�
   ];
   const { results } = JSON.parse((await send({ token: null, now: -1e300, ops })).text) as { results: { uid: string; status: string }[] };
   assert.equal(results.filter((r) => r.status === 'ok').map((r) => r.uid).join(''), 'ajkl');
-  assert.equal(results.filter((r) => r.status === 'invalid').length, 9);
+  assert.equal(results.filter((r) => r.status === 'invalid').length, 11);
   // 返事を作れないほど深いものが、紛れ込んで全体を止めない
   const abyss = `{"token":null,"now":0,"ops":[${JSON.stringify({ ...put, uid: 'n', id: 'abyss' }).slice(0, -1)},"data":${'['.repeat(100_000)}${']'.repeat(100_000)}}]}`;
   assert.match((await send(abyss)).text, /"uid":"n","status":"invalid"/);

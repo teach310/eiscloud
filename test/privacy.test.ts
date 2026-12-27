@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CloudError } from '../src/client/index.ts';
-import { Device, World } from './harness.ts';
+import { LIMITS } from '../src/shared/protocol.ts';
+import { Device, MIN, World } from './harness.ts';
 
 async function family() {
   const w = new World();
@@ -38,9 +39,9 @@ test('「自分だけ」のデータは、中身も ID もサービス名も、�
     const base = { group, id, at: w.now, base: 0, baseVer: null };
     await other.cloud.history(group, id);
     w.call('/v1/sync', keyOf(other), {
-      token: null, now: w.now, ops: [
+      token: null, tab: null, now: w.now, ops: [
         { ...base, uid: 'u1', kind: 'put', data: 1, scope: 'family' }, { ...base, uid: 'u2', kind: 'delete' },
-        { ...base, uid: 'u3', kind: 'share', scope: 'family' }, { ...base, uid: 'u4', kind: 'group', service: 'diary', scope: 'family' },
+        { ...base, uid: 'u3', kind: 'share', scope: 'family', seen: null, cancels: [] }, { ...base, uid: 'u4', kind: 'group', service: 'diary' },
         { ...base, uid: 'u5', kind: 'put', data: 1, scope: 'private' },
       ].map((o) => ({ ...o, uid: o.uid + (group === g ? 'a' : 'b') })),
     });
@@ -187,11 +188,11 @@ test('家族は直せるが、共有は切り替えられない。他人の名�
   await settle(other, phone);
   assert.deepEqual(await phone.view(), { [`${g}/x`]: 'fixed', [`${g}/y`]: 'added' });
   await assert.rejects(other.share(g, 'private'), code('forbidden'));
-  const base = { at: w.now, base: Number.MAX_SAFE_INTEGER };
+  const base = { at: w.now, base: Number.MAX_SAFE_INTEGER, seen: null, cancels: [] };
   const { body } = w.call('/v1/sync', keyOf(other), {
-    token: null, now: w.now, ops: [
+    token: null, tab: null, now: w.now, ops: [
       { ...base, uid: 'a', kind: 'share', group: g, scope: 'private' },
-      { ...base, uid: 'b', kind: 'group', group: `${one}.${'1'.repeat(32)}`, service: 'notes', scope: 'family' },
+      { ...base, uid: 'b', kind: 'group', group: `${one}.${'1'.repeat(32)}`, service: 'notes' },
     ],
   });
   assert.deepEqual((body as { results: { status: string }[] }).results.map((r) => r.status), ['forbidden', 'not_found']);
@@ -305,9 +306,13 @@ test('切り替えと送信がほぼ同時でも、どちらが先に届いて�
       assert.deepEqual((await phone.cloud.held()).map((h) => h.data), ['SECRET']);
       assert.deepEqual(await other.view(), { [`${g}/x`]: 'plain' });
     } else {
-      // 先に入っていたものは、持ち主が共有した中身の一部
+      // 共有を押した画面に、先に入っていたものはまだ出ていなかった。共有を取りやめ、見てから押し直してもらう
       assert.deepEqual(await phone.cloud.held(), []);
-      assert.deepEqual(await other.view(), { [`${g}/x`]: 'SECRET' });
+      assertNever(w, two, ['SECRET']);
+      assert.deepEqual([await other.view(), await mac.cloud.blockedShares()], [{}, [g]]);
+      await mac.share(g, 'family');
+      await settle(mac, other, phone);
+      assert.deepEqual([await other.view(), await mac.cloud.blockedShares()], [{ [`${g}/x`]: 'SECRET' }, []]);
     }
 
     // 家族の書き込みと「自分だけ」への切り替え
@@ -347,5 +352,225 @@ test('「自分だけ」の間に負けた版が、家族が消したときに�
   await settle(other, phone, mac);
   assert.deepEqual(await other.view(), {});
   assertNever(w, two, ['SECRET']);
+  w.end();
+});
+
+// ---- 「家族にする」が届くまでの間 ----
+
+test('共有が届く前に消した行と、書き直す前の中身は、家族の画面、履歴、ゴミ箱のどこにも出ない', async () => {
+  for (const mergeMs of [0, MIN]) for (const order of ['直す→共有→直す', '共有→直す', '共有→戻す→直す→共有', '家族で作る→直す', '送れなかった共有→直す', '送れなかった共有→戻す→直す→共有']) {
+    const { w, one, two, other } = await family();
+    const phone = await w.device(one, { mergeMs });
+    const g = await phone.create('notes', order.startsWith('家族') ? 'family' : 'private');
+    await phone.put(g, 'line', 'SECRET-LINE');
+    await phone.put(g, 'memo', 'SECRET-MEMO');
+    if (!order.startsWith('家族')) await settle(phone, other);
+    w.now += 10 * MIN;
+    const tried = async () => {
+      phone.fault = () => 'drop_request';
+      await phone.cloud.sync();
+      phone.fault = () => 'none';
+    };
+    const clean = async () => {
+      await phone.remove(g, 'line');
+      await phone.put(g, 'memo', 'clean');
+    };
+    if (order.startsWith('直す')) await clean();
+    if (!order.startsWith('家族')) await phone.share(g, 'family');
+    if (order.startsWith('送れなかった')) await tried();
+    if (order.includes('戻す')) {
+      await phone.share(g, 'private');
+      await phone.sync();
+      await other.sync();
+      assert.deepEqual(await other.groups(), [], order);
+    }
+    await clean();
+    if (order.includes('戻す')) await phone.share(g, 'family');
+    await settle(phone, other);
+    assert.deepEqual(await other.view(), { [`${g}/memo`]: 'clean' }, order);
+    await other.cloud.history(g, 'memo');
+    await other.cloud.history(g, 'line');
+    await other.cloud.trash();
+    assertNever(w, two, ['SECRET']);
+    assert.deepEqual(await phone.view(), { [`${g}/memo`]: 'clean' }, order);
+    w.end();
+  }
+});
+
+test('共有を押してからたくさん消し、送信が途中で切れても、消した行は家族に見えない', async () => {
+  const { w, two, phone, other } = await family();
+  const g = await phone.create('notes', 'private');
+  await phone.cloud.write((x) => { for (let i = 0; i < 250; i++) x.put(g, `i${i}`, `SECRET${i}`); });
+  await settle(phone, other);
+  await phone.share(g, 'family');
+  await phone.cloud.write((x) => { for (let i = 0; i < 250; i++) x.remove(g, `i${i}`); });
+  let calls = 0;
+  phone.fault = () => (++calls > 1 ? 'drop_request' : 'none');
+  await phone.cloud.sync();
+  await other.sync();
+  phone.fault = () => 'none';
+  await settle(phone, other);
+  assert.deepEqual([await other.view(), await other.groups()], [{}, [g]]);
+  await other.cloud.trash();
+  assertNever(w, two, ['SECRET']);
+  w.end();
+});
+
+test('届いたが返事がなかった共有を取り消すと、「自分だけ」に戻る。取り消した共有があとから届いても、家族にならない', async () => {
+  const { w, two, phone, other } = await family();
+  const g = await phone.create('notes', 'private');
+  await phone.put(g, 'x', 'shown');
+  await settle(phone, other);
+  await phone.share(g, 'family');
+  const late = (await phone.store.tx('readonly', (tx) => tx.all('outbox'))).map((p) => p.op);
+  phone.fault = () => 'drop_reply';
+  await phone.cloud.sync();
+  phone.fault = () => 'none';
+  await phone.share(g, 'private');
+  await phone.put(g, 'x', 'SECRET');
+  await settle(phone, other);
+  assert.deepEqual([await other.groups(), await phone.cloud.held()], [[], []]);
+
+  // 届く前に取り消した場合。通信の途中に残っていた前の送信が、あとから届く
+  await phone.share(g, 'family');
+  const [op] = (await phone.store.tx('readonly', (tx) => tx.all('outbox'))).map((p) => p.op);
+  phone.fault = () => 'drop_request';
+  await phone.cloud.sync();
+  phone.fault = () => 'none';
+  await phone.share(g, 'private');
+  await phone.sync();
+  w.call('/v1/sync', phone.key, { token: null, tab: null, now: w.now, ops: [op, ...late] });
+  await settle(phone, other);
+  assert.deepEqual(await other.groups(), []);
+  assertNever(w, two, ['SECRET']);
+  w.end();
+});
+
+test('共有を押したとき画面になかった、別の端末の書き込みがあれば、共有を取りやめて本人に見せる', async () => {
+  const { w, two, phone, mac, other } = await family();
+  const g = await phone.create('notes', 'private');
+  await phone.put(g, 'x', 'plain');
+  await settle(phone, mac, other);
+  await mac.put(g, 'x', 'SECRET-1');
+  await mac.put(g, 'y', 'SECRET-2');
+  await mac.sync(); // phone の画面にはまだ出ていない
+  await phone.share(g, 'family');
+  await phone.put(g, 'z', 'after');
+  await settle(phone, other, mac);
+  assertNever(w, two, ['SECRET']);
+  assert.deepEqual([await phone.cloud.blockedShares('notes'), await phone.cloud.held()], [[g], []]);
+  assert.equal((await phone.cloud.groups('notes'))[0]!.scope, 'private');
+  assert.equal(Object.keys(await phone.view()).length, 3);
+  await phone.reopen();
+  assert.deepEqual(await phone.cloud.blockedShares(), [g]);
+  await phone.remove(g, 'y');
+  await phone.share(g, 'family');
+  assert.deepEqual(await phone.cloud.blockedShares(), []);
+  await settle(phone, other);
+  assert.deepEqual(await other.view(), { [`${g}/x`]: 'SECRET-1', [`${g}/z`]: 'after' });
+  await other.cloud.trash();
+  assertNever(w, two, ['SECRET-2']);
+  w.end();
+});
+
+/** 自分だけのまとまりを、自分の3台が持っているところから始める */
+async function mine() {
+  const w = new World();
+  const one = w.person('one');
+  const [phone, mac, pc] = [await w.device(one), await w.device(one), await w.device(one)];
+  const other = await w.device(w.person('two'));
+  const g = await phone.create('notes', 'private');
+  await phone.put(g, 'x', 'old');
+  for (const d of [phone, mac, pc, other]) await d.sync();
+  return { w, phone, mac, pc, other, g };
+}
+
+test('共有を取り消す前に書いた分も「自分だけ」のつもりとして扱い、別の端末が家族にしていたら手元に残す', async () => {
+  const { w, phone, mac, other, g } = await mine();
+  await phone.share(g, 'family');
+  await phone.put(g, 'x', 'SECRET');
+  await phone.share(g, 'private');
+  await mac.share(g, 'family');
+  for (const d of [mac, phone, other]) await d.sync();
+  assert.deepEqual(await other.view(), { [`${g}/x`]: 'old' });
+  assert.deepEqual((await phone.cloud.held()).map((h) => [h.data, h.reason]), [['SECRET', 'scope_changed']]);
+  w.end();
+});
+
+test('「家族」のつもりで書いても、「自分だけ」に入った分は、見ていない端末から共有しても家族に届かない', async () => {
+  const { w, phone, mac, other, g } = await mine();
+  await phone.share(g, 'family');
+  for (const d of [phone, mac]) await d.sync();
+  await phone.put(g, 'x', 'SECRET');
+  await mac.share(g, 'private');
+  await mac.sync();
+  await phone.sync();
+  await mac.share(g, 'family');
+  for (const d of [mac, other]) await d.sync();
+  assert.deepEqual(await other.view(), {});
+  assert.deepEqual(await mac.cloud.blockedShares(), [g]);
+  w.end();
+});
+
+test('変更を何ページにも分けて受け取る途中で共有を押しても、まだ届いていない中身は家族に見えない', async () => {
+  const { w, phone, mac, pc, other, g } = await mine();
+  await pc.put(g, 'x', 'older edit');
+  await phone.put(g, 'x', 'SECRET');
+  await phone.sync();
+  const many = await phone.create('things', 'private');
+  await phone.cloud.write((t) => {
+    for (let i = 0; i < LIMITS.pageRows; i++) t.put(many, `i${i}`, i);
+  });
+  await phone.sync();
+  await pc.sync(); // x の番号だけが後ろへ動き、mac には最後のページで届く
+  let calls = 0;
+  mac.fault = () => (++calls > 1 ? 'drop_request' : 'none');
+  assert.equal(await mac.cloud.sync(), 'offline');
+  assert.equal((await mac.view())[`${g}/x`], 'old');
+  await mac.share(g, 'family');
+  mac.fault = () => 'none';
+  for (const d of [mac, other]) await d.sync();
+  assert.deepEqual(await other.view(), {});
+  assert.deepEqual(await mac.cloud.blockedShares(), [g]);
+  w.end();
+});
+
+test('「送れなかった分」を2つ続けて送り直しても、まとめられず、先の1つも履歴に残る', async () => {
+  const w = new World();
+  const one = w.person('one');
+  const phone = await w.device(one);
+  const mac = await w.device(one, { mergeMs: MIN });
+  const g = await phone.create('notes', 'private');
+  await phone.put(g, 'x', 'old');
+  for (const d of [phone, mac]) await d.sync();
+  await phone.share(g, 'family');
+  await phone.sync();
+  await mac.put(g, 'x', 'first');
+  w.now += 2 * MIN;
+  await mac.put(g, 'x', 'second');
+  await mac.sync();
+  const held = (await mac.cloud.held()).sort((a, b) => a.wroteAt - b.wroteAt);
+  assert.deepEqual(held.map((h) => h.data), ['first', 'second']);
+  for (const h of held) await mac.cloud.resendHeld(h.k, 'family');
+  await mac.put(g, 'x', 'third');
+  await mac.sync();
+  assert.deepEqual((await mac.cloud.history(g, 'x')).versions.map((v) => v.data), ['second', 'first', 'old']);
+  w.end();
+});
+
+test('負けて履歴に入った自分の書き込みが、別の端末の削除で生き返っても、見ないまま共有しない', async () => {
+  const { w, phone, mac, pc, other, g } = await mine();
+  await phone.put(g, 'x', 'SECRET');
+  await mac.put(g, 'x', 'newer');
+  for (const d of [mac, pc, phone]) await d.sync();
+  await phone.sync();
+  assert.equal((await phone.view())[`${g}/x`], 'newer');
+  await pc.remove(g, 'x');
+  await pc.sync(); // pc が見ていない SECRET が代わりに残る
+  await phone.share(g, 'family');
+  for (const d of [phone, other]) await d.sync();
+  assert.deepEqual(await other.view(), {});
+  assert.deepEqual(await phone.cloud.blockedShares(), [g]);
+  assert.equal((await phone.view())[`${g}/x`], 'SECRET');
   w.end();
 });

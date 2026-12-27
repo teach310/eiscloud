@@ -207,7 +207,7 @@ test('続けて書いた分はまとめて送るが、間にある共有の切�
   await me.share(g, 'private');
   await me.put(g, 'x', 'typing');
   await me.put(g, 'x', 'secret');
-  assert.equal(await me.cloud.pendingCount(), 3);
+  assert.equal(await me.cloud.pendingCount(), 2); // まとまりを作る、最後の1つ
   await me.sync();
   await family.sync();
   assert.deepEqual(await family.view(), {});

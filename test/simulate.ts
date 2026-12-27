@@ -1,32 +1,14 @@
 import assert from 'node:assert/strict';
-import { DAY, type Device, type Fault, MIN, World, random } from './harness.ts';
-import type { Scope } from '../src/client/index.ts';
+import { createHash } from 'node:crypto';
+import { CloudError, NotSavedError, type KeyStore } from '../src/client/index.ts';
+import { MemoryStore } from '../src/client/store.ts';
+import type { Op, OpResult } from '../src/shared/protocol.ts';
+import { DAY, Device, type Fault, MIN, World, random } from './harness.ts';
 
 const SERVICES = ['notes', 'things'] as const;
 const TOKEN = /tok\d+x/g;
 const ITEM = /itm\d+x/g;
 const GROUP = /[0-9a-f]{24}\.[0-9a-f]{32}/g;
-
-/**
- * 「家族に見えてよいもの」を、本体の仕組み（fam の印など）とは別に数えるための仕掛け。
- * まとまりが「家族」の間に、いまの版としてあったものだけを記録する。
- */
-const WATCH = `
-CREATE TABLE exposed (v TEXT PRIMARY KEY);
-CREATE TABLE opened (v TEXT PRIMARY KEY); -- 「家族」のまとまりに直接入った中身
-CREATE TRIGGER watch_put AFTER INSERT ON items WHEN new.deleted = 0 AND (SELECT scope FROM groups WHERE id = new.group_id) = 'family'
-BEGIN
-  INSERT OR IGNORE INTO opened SELECT new.data WHERE new.data NOT IN (SELECT v FROM exposed);
-  INSERT OR IGNORE INTO exposed VALUES (new.data), (new.id), (new.group_id);
-END;
-CREATE TRIGGER watch_share AFTER UPDATE OF scope ON groups WHEN new.scope = 'family'
-BEGIN
-  INSERT OR IGNORE INTO exposed VALUES (new.id);
-  INSERT OR IGNORE INTO exposed SELECT data FROM items WHERE group_id = new.id AND deleted = 0;
-  INSERT OR IGNORE INTO exposed SELECT id FROM items WHERE group_id = new.id AND deleted = 0;
-END;
-CREATE TRIGGER watch_group AFTER INSERT ON groups WHEN new.scope = 'family'
-BEGIN INSERT OR IGNORE INTO exposed VALUES (new.id); END;`;
 
 export interface SimOptions {
   steps: number;
@@ -36,190 +18,367 @@ export interface SimOptions {
   rewind?: boolean;
 }
 
-/** ランダムな操作、順番、切断、時計のずれ、サーバーの再起動。最後に全部つないで、あるべき姿かを見る */
-export async function simulate(seed: number, opts: SimOptions): Promise<void> {
-  const r = random(seed);
-  const w = new World();
-  w.app.db.raw.exec(WATCH);
-  const people = [w.person('one'), w.person('two')];
-  const devices: Device[] = [];
-  for (const p of people) for (let i = 0; i < 2; i++) devices.push(await w.device(p, { mergeMs: 0 }));
-  for (const d of devices) {
-    d.skew = r.pick([0, 0, 3 * MIN, -DAY, 400 * DAY]);
-    d.fault = () => r.pick<Fault>(['none', 'none', 'none', 'drop_request', 'drop_reply']);
-  }
-
-  const groups: string[] = [];
-  const written = new Map<string, { by: string; scope: Scope }>();
-  const allowed = new Set<string>();
-  let n = 0;
-  const owner = (g: string): string => g.split('.')[0]!;
-
-  const collectAllowed = (): void => {
-    // 「自分だけ」のつもりで書いたものが、本人が共有を切り替えたのでもないのに「家族」に入っていないか
-    for (const { v } of w.app.db.all<{ v: string }>('SELECT v FROM opened')) {
-      const t = v.replaceAll('"', '');
-      assert.ok(allowed.has(t) || written.get(t)!.scope === 'family', `${t} が、黙って家族に入った`);
-    }
-    w.app.db.run('DELETE FROM opened');
-    for (const { v } of w.app.db.all<{ v: string }>('SELECT v FROM exposed')) allowed.add(v.replaceAll('"', ''));
-  };
-  /** 新しく返した分に、相手に見えてはいけないものがないか */
-  const checkReplies = (): void => {
-    collectAllowed();
-    for (const { person, path, text } of w.replies.splice(0)) {
-      for (const t of text.match(TOKEN) ?? []) {
-        const src = written.get(t)!;
-        const ok = src.by === person || allowed.has(t) || src.scope === 'family' || ownsToken(person, t);
-        assert.ok(ok, `${path}: ${t} が漏れた`);
-      }
-      for (const i of text.match(ITEM) ?? []) {
-        assert.ok(allowed.has(i) || owner(itemGroup.get(i)!) === person || itemBy.get(i) === person, `${path}: ${i} が漏れた`);
-      }
-      for (const g of text.match(GROUP) ?? []) assert.ok(owner(g) === person || allowed.has(g), `${path}: まとまりの ID が漏れた`);
-    }
-  };
-  const itemGroup = new Map<string, string>();
-  const itemBy = new Map<string, string>();
-  const newItem = (d: Device, g: string): string => {
-    const id = `itm${n++}x`;
-    itemGroup.set(id, g);
-    itemBy.set(id, d.person);
-    return id;
-  };
-  const tokenGroups = new Map<string, Set<string>>();
-  const ownsToken = (person: string, t: string): boolean => [...(tokenGroups.get(t) ?? [])].some((g) => owner(g) === person);
-  const token = (d: Device, g: string, scope: Scope): string => {
-    const t = `tok${n++}x`;
-    written.set(t, { by: d.person, scope });
-    tokenGroups.set(t, new Set([g]));
-    return t;
-  };
-
-  const act = async (d: Device): Promise<void> => {
-    w.now += r.int(5 * MIN);
-    const views = (await Promise.all(SERVICES.map((s) => d.cloud.groups(s)))).flat();
-    const items = (await Promise.all(SERVICES.map((s) => d.cloud.items(s)))).flat();
-    const g = views.length > 0 ? r.pick(views) : null;
-    const roll = r.int(100);
-    if (!g || roll < 6) {
-      groups.push(await d.create(r.pick(SERVICES), r.pick(['private', 'family'])));
-    } else if (roll < 24) {
-      await d.put(g.group, newItem(d, g.group), token(d, g.group, g.scope));
-    } else if (roll < 48 && items.length > 0) {
-      const i = r.pick(items);
-      await d.put(i.group, i.id, token(d, i.group, i.scope));
-    } else if (roll < 58 && items.length > 0) {
-      const i = r.pick(items);
-      await d.remove(i.group, i.id);
-    } else if (roll < 66 && g.mine) {
-      await d.share(g.group, g.scope === 'family' ? 'private' : 'family');
-    } else if (roll < 70) {
-      await d.reopen();
-    } else if (roll < 74 && groups.length > 0) {
-      // 見えないはずのまとまりの履歴も、わざと尋ねる
-      const ids = [...itemGroup.keys()];
-      const id = ids.length > 0 ? r.pick(ids) : 'itm0x';
-      await d.cloud.history(itemGroup.get(id) ?? r.pick(groups), id).catch(() => undefined);
-    } else if (roll < 78) {
-      const trash = await d.cloud.trash().catch(() => null);
-      const v = trash?.items[0];
-      const at = v && views.find((x) => x.group === v.group);
-      if (v && at && r.chance(0.5)) await d.cloud.write((x) => x.put(v.group, v.id, token(d, v.group, at.scope)));
-    } else if (roll < 82) {
-      const h = (await d.cloud.held())[0];
-      if (h && h.reason === 'scope_changed' && r.chance(0.6)) {
-        const at = views.find((x) => x.group === h.group);
-        if (at) {
-          await d.cloud.resendHeld(h.k, at.scope);
-          written.set(String(h.data), { by: d.person, scope: at.scope });
-        }
-      } else if (h && h.reason === 'not_found') {
-        const fresh = await d.cloud.saveHeldAsNew(h.k);
-        groups.push(fresh);
-        tokenGroups.get(String(h.data))!.add(fresh);
-        written.set(String(h.data), { by: d.person, scope: 'private' });
-      }
-    } else if (opts.longGaps && roll < 84) {
-      w.now += r.int(45) * DAY;
-      w.app.room.sweep();
-    } else {
-      await d.cloud.sync();
-    }
-  };
-  const run = async (steps: number): Promise<void> => {
-    // 端末ごとにしばらく続けて動かし、オフラインの期間を作る
-    for (let i = 0; i < steps; ) {
-      const d = r.pick(devices);
-      d.offline = r.chance(0.5);
-      for (let k = r.int(8); k >= 0 && i < steps; k--, i++) {
-        await act(d);
-        checkReplies();
-      }
-      d.offline = false;
-    }
-  };
-  const settle = async (): Promise<void> => {
-    for (const d of devices) d.fault = () => 'none';
-    for (let i = 0; i < 3; i++) for (const d of devices) await d.sync();
-    checkReplies();
-  };
-  const locals = async (): Promise<string[]> => {
-    const out: string[] = [];
-    for (const d of devices) {
-      out.push(...Object.values(await d.view()).map(String), ...(await d.cloud.held()).map((h) => String(h.data)));
-    }
-    return out;
-  };
-
+/**
+ * ランダムな操作、順番、切断、時計のずれ、複数のタブ、端末のデータの全消し、サーバーの巻き戻り。
+ * 最後に全部つないで、あるべき姿かを見る。途中で起きたこと全部の要約（同じ種なら同じ）を返す。
+ */
+export async function simulate(seed: number, opts: SimOptions): Promise<string> {
+  const w = new World(random(seed ^ 0x5bd1e995).bytes); // ID と鍵も種から作る。並び順が ID で決まる所がある
   try {
-    let mustKeep: string[] = [];
-    if (opts.rewind) {
-      await run(Math.floor(opts.steps / 3));
-      const saved = w.backup();
-      await run(Math.floor(opts.steps / 3));
-      if (r.chance(0.5)) await settle();
-      collectAllowed();
-      mustKeep = await locals();
-      w.restore(saved);
-      for (const d of devices) d.fault = () => r.pick<Fault>(['none', 'none', 'drop_request', 'drop_reply']);
-      await run(Math.floor(opts.steps / 3));
-    } else {
-      await run(opts.steps);
-    }
-    await settle();
-    await assertSettled(w, devices, opts, written, mustKeep);
+    return await new Simulation(seed, opts, w).run();
   } catch (e) {
-    throw new Error(`種 ${seed} で失敗（再現: npm run test:long -- --seed ${seed}${opts.longGaps ? ' --gaps' : ''}${opts.rewind ? ' --rewind' : ''} --steps ${opts.steps}）`, { cause: e });
+    const flags = `${opts.longGaps ? ' --gaps' : ''}${opts.rewind ? ' --rewind' : ''} --steps ${opts.steps}`;
+    throw new Error(`種 ${seed} で失敗（再現: npm run test:long -- --seed ${seed}${flags}）`, { cause: e });
   } finally {
     w.end();
   }
 }
 
-async function assertSettled(
-  w: World, devices: Device[], opts: SimOptions, written: Map<string, unknown>, mustKeep: string[],
-): Promise<void> {
-  const rows = w.app.db.all<{ g: string; id: string; data: string; scope: string; owner: string }>(
-    `SELECT i.group_id AS g, i.id, i.data, g.scope, g.owner FROM items i JOIN groups g ON g.id = i.group_id WHERE i.deleted = 0`,
-  );
-  const allGroups = w.app.db.all<{ id: string; scope: string; owner: string }>('SELECT id, scope, owner FROM groups ORDER BY id');
-  for (const d of devices) {
-    assert.equal(await d.cloud.pendingCount(), 0);
-    assert.deepEqual(await d.groups(), allGroups.filter((g) => g.scope === 'family' || g.owner === d.person).map((g) => g.id));
-    const want = rows.filter((x) => x.scope === 'family' || x.owner === d.person);
-    assert.deepEqual(
-      await d.view(),
-      Object.fromEntries(want.map((x) => [`${x.g}/${x.id}`, JSON.parse(x.data)] as const).sort(([a], [b]) => (a < b ? -1 : 1))),
-    );
+const ownerOf = (group: string): string => group.split('.')[0]!;
+const flat = <T>(lists: Promise<T[]>[]): Promise<T[]> => Promise.all(lists).then((l) => l.flat());
+
+class Simulation {
+  readonly opts: SimOptions;
+  readonly w: World;
+  readonly r: ReturnType<typeof random>;
+  /** 画面の数だけある。端末に残す動きでは、同じ端末のタブが1つの store を共有する */
+  readonly screens: Device[] = [];
+  readonly online = new Set<Device>();
+  readonly summary = createHash('sha256');
+  mergeMs = 0;
+  mayForget = true;
+  n = 0;
+
+  readonly groups: string[] = [];
+  /** 中身（token）と件（item）ごとの、書いた人と、入ったまとまり */
+  readonly by = new Map<string, string>();
+  readonly inGroups = new Map<string, Set<string>>();
+  /** 「送れなかった分」を、本人が送り直した・新しい件にした回数 */
+  readonly resent = new Map<string, number>();
+  /** なくなってよい中身：まとめで置き換えた、本人が端末から全部消した、「書けていない」と返した */
+  readonly mayVanish = new Set<string>();
+
+  /**
+   * 家族に見えてよいもの。サーバーの表は使わず、利用者の画面と操作だけから決める。
+   * 1. 持ち主が「家族にする」を押したとき画面にあり、それがサーバーに届いたときにも画面にあった中身
+   *    （押したあと、届く前に、押した画面で書いた分も、届いたとき画面にあれば入る）
+   * 2. すでに「家族」のまとまりに、「家族」の画面で書いた中身
+   */
+  readonly allowed = new Set<string>();
+  /** 押したが、まだ届いていない「家族にする」。画面（store）とまとまりごとに、押したとき画面にあったもの */
+  readonly pressed = new Map<unknown, Map<string, Set<string>>>();
+
+  /** 送信中に全部消した端末の、消す直前の画面。送信はもう出ているので、届いたときはこちらで見る */
+  leaving: { store: unknown; screens: Map<string, Set<string>> } | null = null;
+
+  constructor(seed: number, opts: SimOptions, w: World) {
+    this.opts = opts;
+    this.w = w;
+    this.r = random(seed);
   }
 
-  const stored = [...rows.map((x) => x.data), ...w.app.db.all<{ data: string }>('SELECT data FROM versions').map((v) => v.data)]
-    .map((s) => String(JSON.parse(s)));
-  assert.equal(new Set(stored).size, stored.length, '同じ書き込みが二重に入っている');
-  if (opts.longGaps) return;
-  const held = (await Promise.all(devices.map((d) => d.cloud.held()))).flat().map((h) => String(h.data));
-  const somewhere = new Set([...stored, ...held]);
-  // 書いたものは、いまの版、履歴、「送れなかった分」のどれかに必ずある。
-  // 控えから戻したときは、その時点で端末の画面にあったものについて見る（履歴はサーバーにしかない）
-  for (const t of opts.rewind ? mustKeep : written.keys()) assert.ok(somewhere.has(t), `${t} が消えた`);
+  async run(): Promise<string> {
+    const { w, r, opts } = this;
+    this.mergeMs = r.pick([0, MIN]);
+    for (const p of [w.person('one'), w.person('two')]) {
+      for (let i = 0; i < 2; i++) {
+        const d = await w.device(p, { mergeMs: this.mergeMs });
+        const tab = new Device(w, p, { store: d.store, mergeMs: this.mergeMs });
+        await tab.reopen();
+        d.skew = tab.skew = r.pick([0, 0, 3 * MIN, -DAY, 400 * DAY]);
+        this.screens.push(d, tab);
+      }
+      let me: ReturnType<KeyStore['load']> = null;
+      const keys: KeyStore = { load: () => me, save: (v) => void (me = v) };
+      for (let i = 0; i < 2; i++) {
+        const lan = new Device(w, p, { mode: 'online', keys, store: new MemoryStore() });
+        await lan.reopen();
+        if (!me) await lan.register();
+        this.screens.push(lan);
+        this.online.add(lan);
+      }
+    }
+    for (const d of this.screens) d.onArrive = (path, body) => this.arrive(d, path, body as { ops: Op[] });
+    this.faults(['none', 'none', 'none', 'drop_request', 'drop_reply']);
+
+    let mustKeep: string[] = [];
+    const part = Math.floor(opts.steps / (opts.rewind ? 3 : 1));
+    await this.go(part);
+    if (opts.rewind) {
+      const saved = w.backup();
+      await this.go(part);
+      if (r.chance(0.5)) await this.settle();
+      this.checkReplies();
+      mustKeep = await this.onScreens();
+      w.restore(saved);
+      this.mayForget = false; // 残っているのがその端末だけかもしれないので、戻したあとは消さない
+      this.faults(['none', 'none', 'drop_request', 'drop_reply']);
+      await this.go(part);
+    }
+    await this.settle();
+    await this.assertSettled(opts.rewind ? mustKeep : [...this.by.keys()].filter((k) => k.startsWith('tok')));
+    for (const t of ['groups', 'items', 'versions', 'boots']) this.summary.update(JSON.stringify(w.app.db.all(`SELECT * FROM ${t}`)));
+    return this.summary.digest('hex');
+  }
+
+  faults(kinds: Fault[]): void {
+    for (const d of this.screens) d.fault = () => this.r.pick(kinds);
+  }
+
+  // ---- 見えてよいものを数える ----
+
+  async onScreen(d: Device, group: string): Promise<Set<string>> {
+    if (this.leaving?.store === d.store) return this.leaving.screens.get(group) ?? new Set();
+    const items = (await flat(SERVICES.map((s) => d.cloud.items(s, group)))).flatMap((i) => [i.id, String(i.data)]);
+    return new Set(items);
+  }
+  press(d: Device, group: string, seen: Set<string>): void {
+    const key = d.store;
+    if (!this.pressed.has(key)) this.pressed.set(key, new Map());
+    this.pressed.get(key)!.set(group, seen);
+  }
+  wrote(d: Device, group: string, ...what: string[]): void {
+    const seen = this.pressed.get(d.store)?.get(group);
+    for (const v of what) seen?.add(v);
+  }
+  /** 変更がサーバーに届く瞬間。届く前の画面と、処理する前後の共有の状態を見る */
+  async arrive(d: Device, path: string, body: { ops: Op[] }): Promise<(reply: unknown) => void> {
+    if (path !== '/v1/sync') return () => undefined;
+    const now = (g: string) => this.w.app.db.get<{ scope: string; seq: number }>('SELECT scope, seq FROM groups WHERE id = ?', g);
+    const isFamily = (g: string) => now(g)?.scope === 'family';
+    const before = new Map<string, { family: boolean; seq: number | undefined; screen: Set<string> }>();
+    for (const op of body.ops) {
+      if (!before.has(op.group)) before.set(op.group, { family: false, seq: undefined, screen: await this.onScreen(d, op.group) });
+    }
+    for (const [g, b] of before) {
+      b.family = isFamily(g);
+      b.seq = now(g)?.seq;
+    }
+    return (reply) => {
+      const results = (reply as { results?: OpResult[] }).results;
+      if (!results) return;
+      body.ops.forEach((op, i) => {
+        if (results[i]!.status !== 'ok') return;
+        const b = before.get(op.group)!;
+        const { family, screen } = b;
+        // 1回の送信の中で何度か切り替わることがある。番号が同じままなら、別の端末の新しい切り替えに負けていて、何も変わっていない
+        if (op.kind === 'share' && now(op.group)?.seq !== b.seq) b.family = op.scope === 'family';
+        if (op.kind === 'put' && op.scope === 'family' && family) [op.group, op.id, String(op.data)].forEach((v) => this.allowed.add(v));
+        if (op.kind === 'share' && op.scope === 'family' && !family && isFamily(op.group)) {
+          const atPress = this.pressed.get(d.store)?.get(op.group) ?? new Set();
+          this.allowed.add(op.group);
+          for (const v of screen) if (atPress.has(v)) this.allowed.add(v);
+        }
+      });
+    };
+  }
+  checkReplies(): void {
+    for (const { person, path, text } of this.w.replies.splice(0)) {
+      this.summary.update(text);
+      const mine = (v: string) => this.by.get(v) === person || [...this.inGroups.get(v)!].some((g) => ownerOf(g) === person);
+      for (const v of [...(text.match(TOKEN) ?? []), ...(text.match(ITEM) ?? [])]) assert.ok(this.allowed.has(v) || mine(v), `${path}: ${v} が漏れた`);
+      for (const g of text.match(GROUP) ?? []) assert.ok(ownerOf(g) === person || this.allowed.has(g), `${path}: まとまりの ID が漏れた`);
+    }
+  }
+
+  // ---- 操作 ----
+
+  make(kind: 'tok' | 'itm', d: Device, group: string): string {
+    const v = `${kind}${this.n++}x`;
+    this.by.set(v, d.person);
+    this.inGroups.set(v, new Set([group]));
+    return v;
+  }
+  async put(d: Device, group: string, id: string): Promise<void> {
+    const waiting = async () =>
+      d.store.tx('readonly', async (tx) => (await tx.all('outbox')).flatMap(({ op }) => (op.kind === 'put' ? [String(op.data)] : [])));
+    const before = await waiting();
+    const token = this.make('tok', d, group);
+    // 「家族」で作ろうとして失敗し、送り直した場合は、作ったときに ID が分からず、まだ記録していない
+    const views = await flat(SERVICES.map((s) => d.cloud.groups(s)));
+    if (!this.pressed.get(d.store)?.has(group) && views.some((v) => v.group === group && v.scope === 'family')) this.press(d, group, new Set());
+    this.wrote(d, group, id, token);
+    this.mayVanish.add(token);
+    await d.put(group, id, token);
+    this.mayVanish.delete(token); // ここまで来たら「書けた」と返している
+    const after = new Set(await waiting());
+    for (const t of before) if (!after.has(t)) this.mayVanish.add(t); // 60秒以内の書き直しで、まとめられた
+  }
+  async share(d: Device, group: string, scope: 'private' | 'family'): Promise<void> {
+    if (scope === 'family') this.press(d, group, await this.onScreen(d, group));
+    await d.share(group, scope);
+    if (scope === 'private') this.pressed.get(d.store)?.delete(group);
+  }
+  async sync(d: Device): Promise<void> {
+    if ((await d.cloud.sync()) !== 'unregistered') return;
+    // 端末の全消しや、控えから戻したことで、登録がなくなっていた
+    await this.quietly(d, () => d.register());
+  }
+  async quietly(d: Device, fn: () => Promise<void>): Promise<void> {
+    const { fault, offline } = d;
+    d.fault = () => 'none';
+    d.offline = false;
+    await fn();
+    d.fault = fault;
+    d.offline = offline;
+  }
+
+  async act(d: Device): Promise<void> {
+    const { r, w } = this;
+    w.now += r.int(5 * MIN) * (r.chance(0.5) ? 0.1 : 1); // 60秒のまとめに入る間隔も作る
+    w.now = Math.trunc(w.now);
+    const views = await flat(SERVICES.map((s) => d.cloud.groups(s)));
+    const items = await flat(SERVICES.map((s) => d.cloud.items(s)));
+    const g = views.length > 0 ? r.pick(views) : null;
+    const roll = r.int(100);
+    if (!g || roll < 6) {
+      const scope = r.pick(['private', 'family'] as const);
+      const made = await d.create(r.pick(SERVICES), scope);
+      this.groups.push(made);
+      if (scope === 'family') this.press(d, made, new Set());
+    } else if (roll < 22) {
+      await this.put(d, g.group, this.make('itm', d, g.group));
+    } else if (roll < 44 && items.length > 0) {
+      const i = r.pick(items);
+      await this.put(d, i.group, i.id);
+    } else if (roll < 54 && items.length > 0) {
+      const i = r.pick(items);
+      await d.remove(i.group, i.id);
+    } else if (roll < 64 && g.mine) {
+      await this.share(d, g.group, g.scope === 'family' ? 'private' : 'family');
+    } else if (roll < 66) {
+      const [group] = await d.cloud.blockedShares();
+      if (group && views.some((v) => v.group === group && v.scope === 'private')) await this.share(d, group, 'family');
+    } else if (roll < 69) {
+      if (!this.online.has(d)) await d.reopen();
+    } else if (roll < 74 && this.groups.length > 0) {
+      // 見えないはずのまとまりの履歴も、わざと尋ねる
+      const all = [...this.inGroups].filter(([v]) => v.startsWith('itm'));
+      const [id, groups] = all.length > 0 ? r.pick(all) : ['itm0x', new Set(['x'])];
+      await d.cloud.history(r.pick([...groups]), id).catch(() => undefined);
+    } else if (roll < 78) {
+      const trash = await d.cloud.trash().catch(() => null);
+      const v = trash?.items[0];
+      if (v && views.some((x) => x.group === v.group) && r.chance(0.5)) await this.put(d, v.group, v.id);
+    } else if (roll < 82) {
+      await this.rescue(d, views);
+    } else if (roll < 83 && this.mayForget) {
+      await this.forget(d);
+    } else if (this.opts.longGaps && roll < 85) {
+      w.now += r.int(45) * DAY;
+      w.app.room.sweep();
+    } else {
+      const tab = this.screens.find((x) => x !== d && x.store === d.store);
+      if (tab) tab.offline = d.offline;
+      if (tab && r.chance(0.3)) await Promise.all([this.sync(d), tab.cloud.sync()]);
+      else await this.sync(d);
+      if (tab) tab.offline = false;
+    }
+  }
+  async rescue(d: Device, views: { group: string; scope: 'private' | 'family' }[]): Promise<void> {
+    const [h] = await d.cloud.held();
+    if (!h) return;
+    const token = String(h.data);
+    const at = views.find((x) => x.group === h.group);
+    if (h.reason === 'scope_changed' && at) {
+      this.wrote(d, h.group, h.id, token);
+      this.resent.set(token, (this.resent.get(token) ?? 0) + 1);
+      await d.cloud.resendHeld(h.k, at.scope);
+    } else if (h.reason === 'not_found') {
+      this.resent.set(token, (this.resent.get(token) ?? 0) + 1);
+      const fresh = await d.cloud.saveHeldAsNew(h.k);
+      this.groups.push(fresh);
+      for (const v of [token, h.id]) this.inGroups.get(v)!.add(fresh);
+    }
+  }
+  /** 端末のデータを全部消して、登録し直す。別のタブの同期と重なることもある */
+  async forget(d: Device): Promise<void> {
+    const tab = this.screens.find((x) => x !== d && x.store === d.store);
+    for (const t of await d.store.tx('readonly', async (tx) => [
+      ...(await tx.all('outbox')).map((p) => (p.op.kind === 'put' ? String(p.op.data) : '')),
+      ...(await tx.all('held')).map((h) => String(h.data)),
+    ])) this.mayVanish.add(t);
+    const screens = new Map<string, Set<string>>();
+    for (const g of await d.groups()) screens.set(g, await this.onScreen(d, g));
+    this.leaving = { store: d.store, screens };
+    await Promise.all([tab?.cloud.sync(), d.cloud.forget()]);
+    this.leaving = null;
+    this.pressed.delete(d.store);
+    assert.deepEqual([await d.view(), await d.groups(), await d.cloud.pendingCount()], [{}, [], 0]);
+    await this.quietly(d, () => d.register());
+  }
+
+  async go(steps: number): Promise<void> {
+    const { r } = this;
+    // 端末ごとにしばらく続けて動かし、オフラインの期間を作る
+    for (let i = 0; i < steps; ) {
+      const d = r.pick(this.screens);
+      d.offline = r.chance(0.5);
+      for (let k = r.int(8); k >= 0 && i < steps; k--, i++) {
+        try {
+          await this.act(d);
+        } catch (e) {
+          // 「オンラインだけ」は、だめなら書けないとはっきり返す。残す動きで断ってよいのは、登録がないときだけ
+          if (!(e instanceof CloudError) || !(this.online.has(d) || e.code === 'unregistered')) throw e;
+          if (e instanceof NotSavedError && r.chance(0.5)) await e.retry().catch(() => undefined);
+          else if (e.code === 'unregistered') await this.sync(d);
+        }
+        this.checkReplies();
+      }
+      d.offline = false;
+    }
+  }
+  async settle(): Promise<void> {
+    const faults = this.screens.map((d) => d.fault);
+    for (const d of this.screens) d.fault = () => 'none';
+    for (let i = 0; i < 4; i++) for (const d of this.screens) await this.sync(d);
+    this.checkReplies();
+    this.screens.forEach((d, i) => (d.fault = faults[i]!));
+  }
+  async onScreens(): Promise<string[]> {
+    const held = await flat(this.screens.map((d) => d.cloud.held()));
+    const views = await Promise.all(this.screens.map((d) => d.view()));
+    return [...views.flatMap((v) => Object.values(v)), ...held.map((h) => h.data)].map(String);
+  }
+
+  // ---- 最後の姿 ----
+
+  async assertSettled(mustKeep: string[]): Promise<void> {
+    const { db } = this.w.app;
+    const live = db.all<{ g: string; id: string; data: string; ver: string; scope: string; owner: string }>(
+      `SELECT i.group_id AS g, i.id, i.data, i.ver, g.scope, g.owner FROM items i JOIN groups g ON g.id = i.group_id WHERE i.deleted = 0`,
+    );
+    const groups = db.all<{ id: string; scope: string; owner: string }>('SELECT id, scope, owner FROM groups ORDER BY id');
+    for (const d of this.screens) {
+      const sees = (x: { scope: string; owner: string }) => x.scope === 'family' || x.owner === d.person;
+      assert.equal(await d.cloud.pendingCount(), 0);
+      assert.deepEqual(await d.groups(), groups.filter(sees).map((g) => g.id));
+      const want = live.filter(sees).map((x) => [`${x.g}/${x.id}`, JSON.parse(x.data)] as const);
+      assert.deepEqual(await d.view(), Object.fromEntries(want.sort(([a], [b]) => (a < b ? -1 : 1))));
+    }
+
+    const kept = db.all<{ g: string; id: string; data: string; ver: string }>('SELECT group_id AS g, id, data, ver FROM versions');
+    const all = [...live, ...kept];
+    const twice = (list: string[]) => list.filter((v, i) => list.indexOf(v) !== i);
+    // 1回の書き込み（ver）が、2つの版になっていない。どんな場合も例外はない
+    assert.deepEqual(twice(all.map((x) => x.ver)), [], '同じ書き込みが二重に入っている');
+    // 同じまとまりの画面に、同じ中身が2つ出ていない。これも例外はない
+    assert.deepEqual(twice(live.map((x) => `${x.g} ${x.data}`)), [], '同じまとまりに、同じ中身が2つ見えている');
+    // 同じ中身の数。「送れなかった分」を本人が送り直したり新しい件にしたりすると、そのたびに新しい書き込みになる。
+    // 返事が切れていただけの元の版が、控えから戻したあとに別の端末から戻ると、両方が残る。
+    // その場合に限って、本人が選んだ回数だけ多くてよい
+    const count = new Map<string, number>();
+    for (const x of all) count.set(JSON.parse(x.data) as string, (count.get(JSON.parse(x.data) as string) ?? 0) + 1);
+    for (const [t, c] of count) {
+      const extra = this.opts.rewind ? (this.resent.get(t) ?? 0) : 0;
+      assert.ok(c <= 1 + extra, `${t} が ${c} つある（本人が送り直したのは ${extra} 回）`);
+    }
+
+    if (this.opts.longGaps) return;
+    const held = (await flat(this.screens.map((d) => d.cloud.held()))).map((h) => String(h.data));
+    const somewhere = new Set([...count.keys(), ...held]);
+    // 書いたものは、いまの版、履歴、「送れなかった分」のどれかに必ずある。
+    // 控えから戻したときは、その時点で端末の画面にあったものについて見る（履歴はサーバーにしかない）
+    for (const t of mustKeep) assert.ok(somewhere.has(t) || this.mayVanish.has(t), `${t} が消えた`);
+  }
 }

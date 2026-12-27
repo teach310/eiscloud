@@ -5,6 +5,9 @@ import { DAY, type Device, MIN, World } from './harness.ts';
 const settle = async (...ds: Device[]) => {
   for (let i = 0; i < 2; i++) for (const d of ds) await d.sync();
 };
+const assertNoSecret = (w: World, person: string) => {
+  for (const r of w.replies) assert.ok(r.person !== person || !r.text.includes('SECRET'), `${r.path} に入っている`);
+};
 async function setup() {
   const w = new World();
   const one = w.person('one');
@@ -309,7 +312,267 @@ test('サーバーが失っていないときは、送り直しを受け付け�
   await settle(phone, mac, other);
   assert.ok(!w.replies.slice(from).some((r) => r.path === '/v1/recover' || r.text.includes('rewound')));
   const token = (await phone.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v;
-  assert.equal(w.call('/v1/recover', phone.key, { token, groups: [], items: [] }).status, 409);
+  const body = { token, tab: null, groups: [], items: [], drop: [], list: null };
+  assert.equal(w.call('/v1/recover', phone.key, body).status, 409);
   assert.equal((await phone.view())[`${g}/x`], 'old');
+  w.end();
+});
+
+test('控えのあとに消した・書き直した「自分だけ」の中身は、そのあと共有していても、戻したサーバーから家族に届かない', async () => {
+  for (const who of ['消した端末', '消したあとに登録した端末', '消したことを知らない端末']) for (const between of [false, true]) {
+    const w = new World();
+    const one = w.person('one');
+    const two = w.person('two');
+    const phone = await w.device(one);
+    const mac = await w.device(one);
+    const other = await w.device(two);
+    const g = await phone.create('notes', 'private');
+    await phone.put(g, 'line', 'SECRET-LINE');
+    await phone.put(g, 'memo', 'SECRET-MEMO');
+    await settle(phone, mac, other);
+    const saved = w.backup();
+    if (who === '消したことを知らない端末') {
+      await phone.put(g, 'memo', 'SECRET-MEMO-2');
+      await settle(phone, mac);
+    }
+    await phone.remove(g, 'line');
+    await phone.put(g, 'memo', 'clean');
+    await phone.sync();
+    const tablet = await w.device(one);
+    await tablet.sync();
+    w.now += MIN;
+    await phone.share(g, 'family');
+    await settle(phone, tablet, other);
+    const never = () => {
+      for (const r of w.replies) assert.ok(r.person !== two || !r.text.includes('SECRET'), `${who} ${r.path}`);
+    };
+    never();
+    w.restore(saved);
+    w.now += MIN;
+    const first = { 消した端末: phone, 消したあとに登録した端末: tablet, 消したことを知らない端末: mac }[who]!;
+    if (first === tablet) await tablet.register(); // 控えの時点では、まだ登録されていなかった
+    if (between) first.afterReply = async () => other.sync(); // 送り直しの1往復ごとに、家族の端末がつなぐ
+    await first.sync();
+    first.afterReply = null;
+    await settle(other, first, other, phone, other);
+    if (first !== mac) await settle(mac);
+    for (const d of [other, phone]) assert.deepEqual(await d.view(), { [`${g}/memo`]: 'clean' }, who);
+    await other.cloud.trash();
+    await other.cloud.history(g, 'memo');
+    await other.cloud.history(g, 'line');
+    never();
+    w.end();
+  }
+});
+
+test('戻したサーバーへ別の端末が送り直した「自分だけ」の中身は、まだ見ていない画面から共有しても、家族に届かない', async () => {
+  const { w, phone, mac, other, g } = await setup();
+  await phone.share(g, 'private');
+  await settle(phone, mac, other);
+  const saved = w.backup();
+  await phone.put(g, 'x', 'SECRET');
+  await phone.sync();
+  w.restore(saved);
+  await mac.sync();
+  await phone.sync(); // SECRET が戻る。mac はまだ見ていない
+  assert.equal((await mac.view())[`${g}/x`], 'old');
+  await mac.share(g, 'family');
+  await settle(mac, other);
+  assert.deepEqual(await other.view(), {});
+  assert.deepEqual(await mac.cloud.blockedShares(), [g]);
+  assert.equal((await mac.view())[`${g}/x`], 'SECRET');
+  // 中身を見てから、もう一度押せば共有される
+  await mac.share(g, 'family');
+  await settle(mac, other);
+  assert.equal((await other.view())[`${g}/x`], 'SECRET');
+  w.end();
+});
+
+test('控えのあとの共有を戻すとき、戻したサーバーに見ていない中身が入っていたら、「自分だけ」のままにする', async () => {
+  const { w, phone, mac, other, g } = await setup();
+  await phone.share(g, 'private');
+  await settle(phone, mac, other);
+  const saved = w.backup();
+  await phone.share(g, 'family');
+  await phone.sync();
+  w.restore(saved);
+  await mac.put(g, 'x', 'SECRET');
+  await mac.sync();
+  await settle(phone, other);
+  assert.deepEqual(await other.view(), {});
+  assert.deepEqual(await phone.cloud.blockedShares(), [g]);
+  w.end();
+});
+
+test('返事が届かなかった自分の書き込みを、別の端末が先に戻していても、消せば消える。そのあと共有しても家族に届かない', async () => {
+  const { w, phone, mac, other, g } = await setup();
+  await phone.share(g, 'private');
+  await settle(phone, mac, other);
+  const saved = w.backup();
+  await phone.put(g, 'secret', 'SECRET');
+  phone.fault = () => 'drop_reply';
+  assert.equal(await phone.cloud.sync(), 'offline');
+  phone.fault = () => 'none';
+  await mac.sync();
+  w.restore(saved);
+  await mac.sync();
+  await phone.remove(g, 'secret');
+  await phone.share(g, 'family');
+  await settle(phone, mac, other);
+  for (const d of [phone, mac, other]) assert.deepEqual(await d.view(), { [`${g}/x`]: 'old', [`${g}/y`]: 'removed later' });
+  assert.deepEqual((await other.cloud.trash()).items, []);
+  w.end();
+});
+
+test('戻したサーバーで一度消された件を古い版が生き返らせても、新しい版が届けばそちらになる。共有しても書き直す前の中身は出ない', async () => {
+  const { w, one, phone, mac, other, g } = await setup();
+  const pc = await w.device(one);
+  await phone.share(g, 'private');
+  await settle(phone, mac, pc, other);
+  const saved = w.backup();
+  await phone.put(g, 'x', 'SECRET');
+  await phone.sync();
+  await mac.sync();
+  await phone.put(g, 'x', 'rewritten');
+  await phone.sync();
+  w.restore(saved);
+  await phone.put(g, 'x', 'rewritten again');
+  w.now += DAY;
+  await pc.remove(g, 'x');
+  await pc.sync();
+  await mac.sync(); // 消した人が見ていない直しなので、SECRET が生き返る
+  assert.equal((await mac.view())[`${g}/x`], 'SECRET');
+  await phone.share(g, 'family');
+  await settle(phone, mac, pc, other);
+  for (const d of [phone, mac, pc, other]) assert.equal((await d.view())[`${g}/x`], 'rewritten again');
+  assertNoSecret(w, other.person);
+  w.end();
+});
+
+test('控えのあとに消し、また書いた件は、消したことだけを知る端末が先につないでも残る', async () => {
+  const { w, one, phone, mac, g } = await setup();
+  const saved = w.backup();
+  await mac.remove(g, 'x');
+  await settle(mac, phone);
+  const fresh = await w.device(one);
+  await fresh.sync();
+  await phone.put(g, 'x', 'back');
+  await phone.sync();
+  w.restore(saved);
+  await fresh.register();
+  await fresh.sync();
+  assert.equal((await fresh.view())[`${g}/x`], undefined);
+  await settle(phone, fresh, mac);
+  for (const d of [phone, fresh, mac]) assert.equal((await d.view())[`${g}/x`], 'back');
+  w.end();
+});
+
+test('家族の端末が先に送り直しても、控えのあとに消した「自分だけ」のころの中身は、共有を戻したあとに出てこない', async () => {
+  const { w, phone, mac, other } = await setup();
+  const g = await phone.create('things', 'private');
+  await phone.put(g, 'x', 'SECRET');
+  await settle(phone, mac, other);
+  const saved = w.backup();
+  await phone.put(g, 'x', 'rewritten');
+  await phone.share(g, 'family');
+  await settle(phone, other);
+  await phone.remove(g, 'x');
+  await phone.sync();
+  w.restore(saved);
+  await other.sync();
+  await settle(phone, other, mac);
+  for (const d of [phone, mac, other]) assert.deepEqual(await d.view('things'), {});
+  assertNoSecret(w, other.person);
+  w.end();
+});
+
+test('送り直しの窓口は、家族がほかの人のまとまりを足したり、件を差し込んだりするのに使えない', async () => {
+  const { w, one, phone, other, g } = await setup();
+  await phone.share(g, 'private');
+  await settle(phone, other);
+  const base = { stamp: 1, rev: 1 };
+  const fake = `${one}.${'f'.repeat(32)}`;
+  const real = (await other.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v as string;
+  const phones = (await phone.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v as string;
+  const parts = real.split(':');
+  const forged = [
+    'garbage', real, phones, // でたらめ、失われていない時点の印、ほかの人の印
+    ['AAAAAAAAAAAA', ...parts.slice(1)].join(':'), // 世代だけを書き換えた印
+    [...parts.slice(0, 2), String(Number(parts[2]) + 1e6), ...parts.slice(3)].join(':'), // 番号だけを進めた印
+  ];
+  const before = JSON.stringify([w.app.db.all('SELECT * FROM groups'), w.app.db.all('SELECT * FROM items'), w.app.db.all('SELECT * FROM versions')]);
+  for (const token of forged) {
+    const { status } = w.call('/v1/recover', other.key, {
+      token, tab: null, list: 0, drop: [{ group: g, id: 'x' }],
+      groups: [{ ...base, group: fake, service: 'notes', scope: 'family', open: true }],
+      items: [
+        { ...base, group: fake, id: 'm', ver: 'v1', deleted: false, data: 'FORGED', scope: 'family' },
+        { ...base, group: g, id: 'inj', ver: 'v2', deleted: false, data: 'INJECTED', scope: 'family' },
+      ],
+    });
+    assert.equal(status, 409);
+  }
+  assert.equal(JSON.stringify([w.app.db.all('SELECT * FROM groups'), w.app.db.all('SELECT * FROM items'), w.app.db.all('SELECT * FROM versions')]), before);
+  w.end();
+});
+
+// ---- 返事の切れた書き込みが、控えから戻ったあとに2つの道で戻る場合 ----
+
+test('「送れなかった分」を送り直したあとで、元の版が別の端末から戻っても、画面には1つだけ出る', async () => {
+  for (const macFirst of [true, false]) {
+    const { w, phone, mac, g } = await setup();
+    await phone.share(g, 'private');
+    await settle(phone, mac);
+    await phone.put(g, 'x', 'once'); // 「自分だけ」のつもりで書く
+    const saved = w.backup();
+    phone.fault = () => 'drop_reply';
+    await phone.cloud.sync(); // 届いたが、返事がない
+    phone.fault = () => 'none';
+    await mac.sync();
+    w.restore(saved);
+    w.now += MIN;
+    const third = await w.device(phone.person);
+    await third.sync();
+    await third.share(g, 'family'); // 戻したサーバーで、別の端末が共有した
+    await third.sync();
+    await phone.sync();
+    const [h] = await phone.cloud.held();
+    assert.equal(h!.reason, 'scope_changed');
+    const resend = async () => {
+      await phone.cloud.resendHeld(h!.k, 'family');
+      await phone.sync();
+    };
+    if (!macFirst) await resend();
+    await settle(mac);
+    if (macFirst) await resend();
+    await settle(phone, mac, third);
+    for (const d of [phone, mac, third]) assert.deepEqual(await d.view(), { [`${g}/x`]: 'once', [`${g}/y`]: 'removed later' });
+    w.end();
+  }
+});
+
+test('「送れなかった分」を新しい件にしたあとで、元の版が持ち主の端末から戻ると、本人が作った写しと元の件が1つずつになる', async () => {
+  const w = new World();
+  const phone = await w.device(w.person('one'));
+  const other = await w.device(w.person('two'));
+  const g = await phone.create('notes', 'private');
+  await settle(phone, other);
+  const saved = w.backup();
+  await phone.share(g, 'family');
+  await settle(phone, other);
+  await other.put(g, 'x', 'once');
+  other.fault = () => 'drop_reply';
+  await other.cloud.sync();
+  other.fault = () => 'none';
+  await phone.sync();
+  w.restore(saved);
+  await other.sync(); // 戻したサーバーでは、まだ「自分だけ」
+  const [h] = await other.cloud.held();
+  assert.equal(h!.reason, 'not_found');
+  const fresh = await other.cloud.saveHeldAsNew(h!.k);
+  await settle(other, phone, other);
+  assert.deepEqual(await phone.view(), { [`${g}/x`]: 'once' });
+  assert.deepEqual(Object.values(await other.view()), ['once', 'once']);
+  assert.deepEqual(Object.keys(await other.view()).sort(), [`${fresh}/x`, `${g}/x`].sort());
   w.end();
 });
