@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { LIMITS, type OpResult } from '../src/shared/protocol.ts';
 import { World, random } from './harness.ts';
-import { BAD_NUMBERS, BAD_STRINGS, KEYS, NUMBERS, STRINGS, answer, damage, oddJson } from './odd-json.ts';
+import { BAD_NUMBERS, BAD_STRINGS, KEYS, NUMBERS, STRINGS, answer, damage, oddJson, tiedNumber } from './odd-json.ts';
 
 // 端末は JavaScript で中身を読み書きするので、サーバーの JSON の読み方と書き方も、JavaScript と同じにする。
 // 答えは、この場の JSON.parse と JSON.stringify で作る
@@ -32,7 +32,9 @@ test('中身は、JavaScript が書き直したのと同じ文字で残り、同
   const r = random(Math.floor(Math.random() * 1e9));
   const pairs = KEYS.flatMap((a) => KEYS.map((b) => `{"z":0,${a}:1, ${b} : 2,"3":3}`));
   const many = `{${Array.from({ length: 40 }, (_, i) => `"${(i * 7) % 30}${i % 2 ? 'x' : ''}":${i}`).join()}}`;
-  const texts = [...NUMBERS, ...STRINGS, ...pairs, many, ...Array.from({ length: 1500 }, () => oddJson(r))];
+  assert.equal(answer('729456352558012.25'), '729456352558012.2');
+  const tied = Array.from({ length: 20 }, () => `[${Array.from({ length: 500 }, () => tiedNumber(r)).join()}]`);
+  const texts = [...tied, ...NUMBERS, ...STRINGS, ...pairs, many, ...Array.from({ length: 1500 }, () => oddJson(r))];
   for (let i = 0; i < texts.length; i += 50) assert.ok(put(texts.slice(i, i + 50)).every((s) => s === 'ok'));
   const got = stored();
   texts.forEach((t, i) => assert.equal(got[i], answer(t), t));

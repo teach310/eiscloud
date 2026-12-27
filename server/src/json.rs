@@ -379,7 +379,14 @@ pub fn push_number(out: &mut String, n: f64) {
         out.push('-');
     }
     // 元に戻せる、いちばん短い数字の並びと、桁の位置
-    let shortest = format!("{:e}", n.abs());
+    let mut shortest = format!("{:e}", n.abs());
+    // いちばん短い並びが2つあり、元の数から同じだけ離れているとき、JavaScript は最後の桁が偶数のほうを書く。
+    // 上の書き方は大きいほうを選ぶが、桁数を決めて書かせると偶数のほうになる
+    let after_dot = shortest.split_once('e').map_or(0, |(m, _)| m.len().saturating_sub(2));
+    let even = format!("{:.*e}", after_dot, n.abs());
+    if even != shortest && even.parse() == Ok(n.abs()) {
+        shortest = even;
+    }
     let (mantissa, exponent) = shortest.split_once('e').unwrap_or((&shortest, "0"));
     let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
     let len = i32::try_from(digits.len()).unwrap_or(0);
@@ -585,6 +592,8 @@ mod tests {
             ("0.000001", "0.000001"),
             ("1.5e-7", "1.5e-7"),
             ("5e-324", "5e-324"),
+            ("729456352558012.25", "729456352558012.2"),
+            ("729456352558012.75", "729456352558012.8"),
             (r#""\ud83d\ude00\ud800\/\u0001""#, "\"😀\\ud800/\\u0001\""),
         ] {
             assert_eq!(rewritten(from).as_deref(), Some(to), "{from}");
