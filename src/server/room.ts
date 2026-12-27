@@ -31,7 +31,8 @@ interface ItemRec {
   stamp: number;
   rev: number;
   seq: number;
-  device: string;
+  /** 書いた画面。どの画面にも出ていないはずの版なら null */
+  device: string | null;
   person: string;
   fam: number;
   recovered: number;
@@ -47,7 +48,7 @@ interface VersionRec {
   ver: string;
   stamp: number;
   rev: number;
-  device: string;
+  device: string | null;
   person: string;
   fam: number;
   lost: number;
@@ -224,12 +225,13 @@ export class Room {
     // 控えから戻したあとに送り直された件は、元の番号（born）と、このサーバーに入った番号（landed）が違う。
     // いまのサーバーの印は入った番号と、失われた時点の印は元の番号と比べる
     const at = seen && !this.#isIntact(seen) ? 'born' : 'landed';
+    const keepsData = me.screen === me.device;
     return this.#db
-      .all<{ ver: string }>(
-        `SELECT ver FROM items WHERE group_id = ? AND deleted = 0 AND fam = 0 AND said = 'private' AND ${at} > ? AND device <> ?`,
-        g.id, seen?.seq ?? 0, me.screen === me.device ? me.device : '',
+      .all<{ ver: string; device: string | null }>(
+        `SELECT ver, device FROM items WHERE group_id = ? AND deleted = 0 AND fam = 0 AND said = 'private' AND ${at} > ?`,
+        g.id, seen?.seq ?? 0,
       )
-      .some((i) => !sent.has(i.ver));
+      .some((i) => !sent.has(i.ver) && !(keepsData && i.device === me.device));
   }
 
   // ---- 端末からの変更 ----
@@ -312,9 +314,9 @@ export class Room {
     const stamp = Math.max(wrote, cur.stamp + 1);
     // いまの版には負けたが、消した人がまだ見ていない直しがあれば、それを残す
     const rival = this.#db.get<VersionRec>(
-      `SELECT * FROM versions WHERE group_id = ? AND id = ? AND lost = 1 AND rev > ? AND device <> ? AND kept_at > ?
-         AND ver <> ? AND fam >= ? ORDER BY stamp DESC, n DESC LIMIT 1`,
-      g.id, op.id, op.base, me.screen, this.#now() - KEEP_MS, op.baseVer ?? '', g.scope === 'family' ? 1 : 0,
+      `SELECT * FROM versions WHERE group_id = ? AND id = ? AND lost = 1 AND rev > ? AND device IS NOT ? AND kept_at > ?
+         AND ver IS NOT ? AND fam >= ? ORDER BY stamp DESC, n DESC LIMIT 1`,
+      g.id, op.id, op.base, me.screen, this.#now() - KEEP_MS, op.baseVer, g.scope === 'family' ? 1 : 0,
     );
     const n = this.#next();
     if (rival) {
@@ -322,7 +324,7 @@ export class Room {
       this.#keep(cur, {});
       this.#save({
         // 書いた端末の画面にも、負けたあとは別の版が出ている。まだ誰も見ていないものとして入れる
-        ...cur, data: rival.data, ver: rival.ver, device: '', person: rival.person, fam: rival.fam,
+        ...cur, data: rival.data, ver: rival.ver, device: null, person: rival.person, fam: rival.fam,
         recovered: 0, stamp, rev: n, seq: n, born: n, landed: n, said: 'private',
       });
       return 'ok';

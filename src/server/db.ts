@@ -37,7 +37,8 @@ CREATE TABLE items (
   group_id TEXT NOT NULL REFERENCES groups(id), id TEXT NOT NULL,
   data TEXT, deleted INTEGER NOT NULL,
   ver TEXT NOT NULL, stamp INTEGER NOT NULL, rev INTEGER NOT NULL, seq INTEGER NOT NULL,
-  device TEXT NOT NULL, person TEXT NOT NULL,
+  device TEXT,                -- 書いた画面。どの画面にも出ていないはずの版（負けたあと生き返った）なら NULL。比べるときは IS を使う
+  person TEXT NOT NULL,
   fam INTEGER NOT NULL,       -- この版が「家族」だった間に見えていたか
   recovered INTEGER NOT NULL, -- 控えから戻したあと、端末から送り直された版か
   born INTEGER NOT NULL,      -- いまの中身になったときの rev。送り直された版では、失われる前の番号
@@ -52,7 +53,7 @@ CREATE TABLE versions (
   n INTEGER PRIMARY KEY,
   group_id TEXT NOT NULL, id TEXT NOT NULL,
   data TEXT NOT NULL, ver TEXT NOT NULL, stamp INTEGER NOT NULL, rev INTEGER NOT NULL,
-  device TEXT NOT NULL, person TEXT NOT NULL,
+  device TEXT, person TEXT NOT NULL,
   fam INTEGER NOT NULL, lost INTEGER NOT NULL, trash INTEGER NOT NULL,
   kept_at INTEGER NOT NULL
 );

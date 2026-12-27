@@ -162,3 +162,25 @@ test('オンラインだけの動きで、別のタブの、まだ見ていな�
   assert.deepEqual(await t1.view(), { [`${g}/x`]: 'v3' });
   w.end();
 });
+
+test('オンラインだけの画面が、別の端末の削除で生き返った版を見ないまま共有しても、家族に届かない', async () => {
+  const w = new World();
+  const one = w.person('one');
+  const lan = await lanTabs(w, one)();
+  const [phone, mac, pc] = [await w.device(one), await w.device(one), await w.device(one)];
+  const other = await w.device(w.person('two'));
+  const g = await lan.create('notes', 'private');
+  for (const d of [phone, mac, pc]) await d.sync();
+  await phone.put(g, 'x', 'SECRET');
+  await mac.put(g, 'x', 'newer');
+  for (const d of [mac, pc, phone]) await d.sync(); // SECRET は負けて履歴に入る
+  await lan.sync();
+  assert.deepEqual(await lan.view(), { [`${g}/x`]: 'newer' });
+  await pc.remove(g, 'x');
+  await pc.sync(); // pc が見ていない SECRET が代わりに残る
+  await assert.rejects(lan.share(g, 'family'), { code: 'unseen' });
+  await other.sync();
+  assert.deepEqual([await other.groups(), await other.view()], [[], {}]);
+  assert.deepEqual(await lan.view(), { [`${g}/x`]: 'SECRET' });
+  w.end();
+});
