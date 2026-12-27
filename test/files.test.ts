@@ -1005,3 +1005,41 @@ test('置き場がいっぱいで送り直せないファイルを使う書き�
   await assert.rejects(open(phone, g, id), code('no_file'));
   w.end();
 });
+
+test('見えなくなったまとまりのファイルは、使う書き込みがまだ残っていても、送り終えたら端末から消える', async () => {
+  const { w, phone, other } = await family();
+  const g = await phone.create('notes', 'family');
+  const id = await attach(phone, g, 'a', TEXT);
+  await phone.sync();
+  await phone.cloud.sendFiles();
+  await phone.sync();
+  await other.sync();
+  assert.equal(await (await other.cloud.openFile(g, id)).text(), TEXT);
+  const saved = w.backup();
+  await phone.put(g, 'later', 1);
+  await phone.sync();
+  await other.sync();
+  other.offline = true;
+  // 1回では送り切れない量を先に書き、そのあとで、受け取ったファイルを使う
+  const own = await other.create('notes', 'private');
+  for (let i = 0; i < 6; i++) await other.put(own, `big${i}`, 'x'.repeat(250_000));
+  await other.cloud.write((x) => x.put(g, 'b', 'uses it', [id]));
+  w.restore(saved);
+  await phone.share(g, 'private');
+  await phone.sync();
+  other.offline = false;
+  // まとまりが見えなくなったと分かったところで、通信が切れる
+  other.fault = () => (w.replies.some((r) => r.person === other.person && r.path === '/v1/recover') && w.replies.at(-1)!.text.includes('"gone"') ? 'drop_request' : 'none');
+  await other.cloud.sync();
+  const rows = () => other.store.tx('readonly', (tx) => tx.all('files'));
+  assert.deepEqual((await rows()).map((f) => [f.gone, f.state]), [[true, 'unsent']]);
+  assert.ok((await other.store.tx('readonly', (tx) => tx.all('outbox'))).some((p) => p.op.kind === 'put' && p.op.files));
+  // 切れている間も、ファイルの通り道だけはつながった
+  other.fault = () => 'none';
+  await other.cloud.sendFiles();
+  await other.sync();
+  assert.deepEqual((await other.cloud.held()).map((h) => h.reason), ['not_found']);
+  assert.deepEqual(await rows(), []);
+  assert.deepEqual(await other.store.bodies.keys(), []);
+  w.end();
+});

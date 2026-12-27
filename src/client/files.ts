@@ -345,8 +345,8 @@ export class FileRoom {
     const gone = await this.#host.writeAs(key, async (tx) => {
       const now = await tx.get('files', f.k);
       if (!now || changed(now, f)) return false;
-      const { all } = await filesInUse(tx);
-      if (now.gone && !all.has(now.k)) {
+      // まだ送っていない書き込みが使っていても、まとまりが見えないので、どうせ断られる
+      if (now.gone) {
         tx.del('files', now.k);
         return true;
       }
