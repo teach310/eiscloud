@@ -28,6 +28,8 @@ export const LIMITS = {
   partBytes: 4 * 1024 * 1024,
   /** 1つの版が使えるファイルの数 */
   files: 100,
+  /** 登録のときに言える、前のサーバーの数 */
+  servers: 8,
 } as const;
 
 const ITEM = /^[A-Za-z0-9_-]{1,64}$/;
@@ -216,14 +218,19 @@ export interface RecoverResponse {
   token: string;
 }
 
+/** person は、前に登録していたときの ID、servers は、これまでに登録したサーバーの目印（新しいほうから8つまで）。person は、作り直し用の番号のときだけ使われる */
 export interface RegisterRequest {
   code: string;
   name: string;
+  person: string | null;
+  servers: string[];
 }
 export interface RegisterResponse {
   key: string;
   device: string;
   person: string;
+  /** サーバーの目印。作り直すと変わり、控えから戻しても変わらない。401 の返事の見出し（x-eiscloud）にも入っている */
+  server: string;
 }
 
 export interface Person {

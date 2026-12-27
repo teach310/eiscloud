@@ -30,6 +30,11 @@ pub fn sign(secret: &str, body: &str) -> String {
     base64url(&mac.finalize().into_bytes())
 }
 
+/// サーバーの目印。登録していない相手にも見せてよい。鍵には戻せない
+pub fn server_id(secret: &str) -> String {
+    sha256(&format!("eiscloud server {secret}"))[..32].into()
+}
+
 /// どこまで同じかが、かかる時間に出ない比べ方
 pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && std::hint::black_box(a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y))) == 0

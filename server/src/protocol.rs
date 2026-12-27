@@ -22,10 +22,14 @@ pub const KEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 pub const PART_BYTES: i64 = 4 * 1024 * 1024;
 /// 1つの版が使えるファイルの数
 pub const FILES: usize = 100;
+/// 登録のときに言える、前のサーバーの数
+pub const SERVERS: usize = 8;
 /// 送りかけのファイルを残す長さ
 pub const UPLOAD_KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// JavaScript の `Number.MAX_SAFE_INTEGER`
 pub const MAX_SAFE: i64 = (1 << 53) - 1;
+/// 番号は、時刻（マイクロ秒）から始まる。これは 2112 年で、これを超える番号は、だれも配っていない
+pub const MAX_SEQ: i64 = 1 << 52;
 
 fn is_id(s: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')

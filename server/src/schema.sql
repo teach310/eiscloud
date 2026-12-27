@@ -8,14 +8,19 @@ CREATE TABLE secret (value TEXT NOT NULL);
 CREATE TABLE boots (id TEXT PRIMARY KEY, from_seq INTEGER NOT NULL, to_seq INTEGER) WITHOUT ROWID;
 
 CREATE TABLE people (
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, admin INTEGER NOT NULL, created_at INTEGER NOT NULL
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, admin INTEGER NOT NULL, created_at INTEGER NOT NULL,
+  waiting INTEGER NOT NULL    -- 作り直したサーバーで、家族の端末が持ち主として知っていただけの、まだつないでいない人
 ) WITHOUT ROWID;
 CREATE TABLE devices (
   id TEXT PRIMARY KEY, person TEXT NOT NULL REFERENCES people(id), name TEXT NOT NULL,
-  key_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, batch INTEGER NOT NULL DEFAULT 0
+  key_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, batch INTEGER NOT NULL DEFAULT 0,
+  -- 別のサーバーのデータを持って登録した端末。そのサーバーの印を、失われた時点の印として受け付ける
+  moved INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE TABLE codes (
-  hash TEXT PRIMARY KEY, person TEXT NOT NULL REFERENCES people(id), expires_at INTEGER NOT NULL
+  hash TEXT PRIMARY KEY, person TEXT REFERENCES people(id), expires_at INTEGER NOT NULL,
+  -- person が NULL なら、作り直し用。この名前の人を、端末が覚えている ID で作る
+  name TEXT, admin INTEGER
 ) WITHOUT ROWID;
 
 -- まとまり。共有の状態はここだけにあり、中の件は持たない（切り替えが1行の更新で済む）

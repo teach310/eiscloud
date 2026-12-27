@@ -55,6 +55,8 @@ const RECHECK_BYTES: i64 = PART_BYTES;
 
 struct Server {
     worker: Worker,
+    /// このサーバーの目印
+    id: String,
     disk: Arc<Disk>,
     budget: Budget,
     /// 片づけは1つずつ。古い一覧で、消したあとに届き直した同じ名前のものを消さないように
@@ -510,7 +512,12 @@ async fn serve(server: Arc<Server>, mut req: Request<Incoming>) -> Result<Respon
                 Some(claim) => counted(body, claim),
                 None => Bytes::from(body),
             };
-            (reply.status, Outgoing::Whole(Some(body)), vec![("content-type", "application/json; charset=utf-8".into())])
+            let mut more = vec![("content-type", "application/json; charset=utf-8".into())];
+            // 端末が、「外された」のか「サーバーが作り直された」のかを見分けるのに使う。だれにでも同じ値を返す
+            if reply.status == 401 {
+                more.push(("x-eiscloud", server.id.clone()));
+            }
+            (reply.status, Outgoing::Whole(Some(body)), more)
         }
         Answer::File { body, status, headers } => (status, body, headers),
     };
@@ -578,8 +585,8 @@ pub async fn run(db: String, files: Files, host: &str, port: u16, stop: impl Fut
     let (worker, thread) = Worker::start(move || App::open(&db, files, Box::new(Real))).map_err(|e| e.to_string())?;
     let worker = worker.map_err(|e| format!("データベースを開けません（{}）", e.kind()))?;
     let failed = |Failed(kind)| format!("データベースを使えません（{kind}）");
-    let disk = worker.run(|app| Ok(app.disk.clone())).await.map_err(failed)?;
-    let server = Arc::new(Server { worker, disk, budget: Budget::default(), tidying: Mutex::default() });
+    let (disk, id) = worker.run(|app| Ok((app.disk.clone(), app.room.id().to_owned()))).await.map_err(failed)?;
+    let server = Arc::new(Server { worker, id, disk, budget: Budget::default(), tidying: Mutex::default() });
     server.tidy().await.map_err(failed)?;
     log::listening(port);
 

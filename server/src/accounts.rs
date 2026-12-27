@@ -20,11 +20,15 @@ pub struct Caller {
     pub screen: String,
     pub person: String,
     pub admin: bool,
+    /// 別のサーバーのデータを持って登録した端末か
+    pub moved: bool,
 }
 pub struct Person {
     pub id: String,
     pub name: String,
     pub admin: bool,
+    /// まだつないでいない
+    pub waiting: bool,
 }
 pub struct Device {
     pub id: String,
@@ -37,9 +41,23 @@ pub struct Code {
     pub expires_at: i64,
 }
 pub enum Registered {
-    Done { key: String, device: String, person: String },
+    Done {
+        key: String,
+        device: String,
+        person: String,
+    },
     BadCode,
     Throttled,
+    /// 作り直し用の番号は合っていたが、使えない。番号は使ったことにしない
+    Refused(&'static str),
+}
+/// 端末が、登録のときに言うこと
+#[derive(Default)]
+pub struct Claim {
+    /// 前に登録していたときの、人の ID
+    pub person: Option<String>,
+    /// これまでに登録したサーバーの目印
+    pub servers: Vec<String>,
 }
 
 fn bytes<const N: usize>(outside: &dyn Outside) -> [u8; N] {
@@ -54,37 +72,62 @@ fn new_id(outside: &dyn Outside) -> String {
 }
 
 pub fn authenticate(db: &Db, key: &str) -> Result<Option<Caller>> {
-    db.get("SELECT d.id, d.person, p.admin FROM devices d JOIN people p ON p.id = d.person WHERE d.key_hash = ?", [sha256(key)], |r| {
-        let device: String = r.get(0)?;
-        Ok(Caller { screen: device.clone(), device, person: r.get(1)?, admin: r.get::<_, i64>(2)? == 1 })
-    })
+    db.get(
+        "SELECT d.id, d.person, p.admin, d.moved FROM devices d JOIN people p ON p.id = d.person WHERE d.key_hash = ?",
+        [sha256(key)],
+        |r| {
+            let device: String = r.get(0)?;
+            Ok(Caller { screen: device.clone(), device, person: r.get(1)?, admin: r.get::<_, i64>(2)? == 1, moved: r.get(3)? })
+        },
+    )
 }
 
 pub fn add_person(db: &Db, outside: &dyn Outside, name: &str, admin: bool, id: Option<&str>) -> Result<String> {
     let id = id.map_or_else(|| new_id(outside), str::to_owned);
-    db.run("INSERT INTO people VALUES (?, ?, ?, ?)", params![id, name, admin, outside.now()])?;
+    // まだつないでいない人なら、その人にする
+    if db.run("UPDATE people SET name = ?, admin = ?, waiting = 0 WHERE id = ? AND waiting = 1", params![name, admin, id])? == 0 {
+        db.run("INSERT INTO people VALUES (?, ?, ?, ?, 0)", params![id, name, admin, outside.now()])?;
+    }
     Ok(id)
+}
+/// 作り直したサーバーで、家族の端末が持ち主として知っている人を、名前のないまま足す
+pub fn expect_person(db: &Db, now: i64, id: &str) -> Result<()> {
+    db.run("INSERT OR IGNORE INTO people VALUES (?, '', 0, ?, 1)", params![id, now])?;
+    Ok(())
 }
 
 pub fn people(db: &Db) -> Result<Vec<Person>> {
-    db.all("SELECT id, name, admin FROM people ORDER BY created_at, id", [], |r| {
-        Ok(Person { id: r.get(0)?, name: r.get(1)?, admin: r.get::<_, i64>(2)? == 1 })
+    db.all("SELECT id, name, admin, waiting FROM people ORDER BY created_at, id", [], |r| {
+        Ok(Person { id: r.get(0)?, name: r.get(1)?, admin: r.get::<_, i64>(2)? == 1, waiting: r.get(3)? })
     })
 }
 
 /// 番号を発行する。同じ人の前の番号は使えなくなる。知らない人なら None
 pub fn issue_code(db: &Db, outside: &dyn Outside, person: &str) -> Result<Option<Code>> {
-    // 文字が 32 種類なので、1バイトの余りを取っても偏らない
-    let code: String = bytes::<8>(outside).iter().map(|b| char::from(ALPHABET[usize::from(b % 32)])).collect();
-    let expires_at = outside.now() + CODE_TTL_MS;
+    let (code, out) = new_code(outside);
     db.tx(|| {
-        if !db.has("SELECT 1 FROM people WHERE id = ?", [person])? {
+        if !db.has("SELECT 1 FROM people WHERE id = ? AND waiting = 0", [person])? {
             return Ok(None);
         }
         db.run("DELETE FROM codes WHERE person = ? OR expires_at <= ?", params![person, outside.now()])?;
-        db.run("INSERT INTO codes VALUES (?, ?, ?)", params![sha256(&code), person, expires_at])?;
-        Ok(Some(Code { code: format!("{}-{}", &code[..4], &code[4..]), expires_at }))
+        db.run("INSERT INTO codes VALUES (?, ?, ?, NULL, NULL)", params![sha256(&code), person, out.expires_at])?;
+        Ok(Some(out))
     })
+}
+/// 作り直し用の番号を発行する。使った端末が覚えている ID で、この名前の人を作る。同じ名前の前の番号は使えなくなる
+pub fn issue_rebuild(db: &Db, outside: &dyn Outside, name: &str, admin: bool) -> Result<Code> {
+    let (code, out) = new_code(outside);
+    db.tx(|| {
+        db.run("DELETE FROM codes WHERE (person IS NULL AND name = ?) OR expires_at <= ?", params![name, outside.now()])?;
+        db.run("INSERT INTO codes VALUES (?, NULL, ?, ?, ?)", params![sha256(&code), out.expires_at, name, admin])?;
+        Ok(out)
+    })
+}
+fn new_code(outside: &dyn Outside) -> (String, Code) {
+    // 文字が 32 種類なので、1バイトの余りを取っても偏らない
+    let code: String = bytes::<8>(outside).iter().map(|b| char::from(ALPHABET[usize::from(b % 32)])).collect();
+    let shown = format!("{}-{}", &code[..4], &code[4..]);
+    (code, Code { code: shown, expires_at: outside.now() + CODE_TTL_MS })
 }
 
 /// 番号の打ち間違いを数えながら、端末を登録する
@@ -93,7 +136,8 @@ pub struct Desk {
     bad: Vec<i64>,
 }
 impl Desk {
-    pub fn register(&mut self, db: &Db, outside: &dyn Outside, code: &str, name: &str) -> Result<Registered> {
+    /// id は、このサーバーの目印
+    pub fn register(&mut self, db: &Db, outside: &dyn Outside, id: &str, code: &str, name: &str, claim: &Claim) -> Result<Registered> {
         let now = outside.now();
         self.bad.retain(|t| *t > now - CODE_TTL_MS);
         if self.bad.len() >= MAX_BAD_CODES {
@@ -110,14 +154,28 @@ impl Desk {
             })
             .collect();
         let done = db.tx(|| {
-            let person: Option<String> =
-                db.get("DELETE FROM codes WHERE hash = ? AND expires_at > ? RETURNING person", params![sha256(&code), now], |r| r.get(0))?;
-            let Some(person) = person else { return Ok(None) };
+            let hash = sha256(&code);
+            let found = db.get("SELECT person, name, admin FROM codes WHERE hash = ? AND expires_at > ?", params![hash, now], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<bool>>(2)?))
+            })?;
+            let person = match found {
+                None => return Ok(None),
+                Some((Some(person), ..)) => person,
+                Some((None, name, admin)) => {
+                    let Some(person) = &claim.person else { return Ok(Some(Registered::Refused("no_person"))) };
+                    if db.has("SELECT 1 FROM people WHERE id = ? AND waiting = 0", [person])? {
+                        return Ok(Some(Registered::Refused("person_exists")));
+                    }
+                    add_person(db, outside, &name.unwrap_or_default(), admin.unwrap_or_default(), Some(person))?
+                }
+            };
+            db.run("DELETE FROM codes WHERE hash = ?", [&hash])?;
+            let moved = claim.servers.iter().any(|s| s != id);
             let key = base64url(&bytes::<32>(outside));
             let device = new_id(outside);
             db.run(
-                "INSERT INTO devices (id, person, name, key_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-                params![device, person, name, sha256(&key), now],
+                "INSERT INTO devices (id, person, name, key_hash, created_at, moved) VALUES (?, ?, ?, ?, ?, ?)",
+                params![device, person, name, sha256(&key), now, moved],
             )?;
             Ok(Some(Registered::Done { key, device, person }))
         })?;

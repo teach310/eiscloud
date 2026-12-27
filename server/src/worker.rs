@@ -68,7 +68,7 @@ mod tests {
             let failed = worker
                 .run(|app| {
                     app.db.tx(|| {
-                        app.db.run("INSERT INTO people VALUES ('person-x', 'x', 0, 0)", [])?;
+                        app.db.run("INSERT INTO people VALUES ('person-x', 'x', 0, 0, 0)", [])?;
                         if true { panic!("わざと") } else { Ok(()) }
                     })
                 })

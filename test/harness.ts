@@ -34,7 +34,10 @@ export class World implements Outside {
     this.random = given;
     this.app = this.#open(':memory:');
   }
+  /** いま開いているデータベース。メモリの中なら '' */
+  path = '';
   #open(path: string): Server {
+    this.path = path === ':memory:' ? '' : path;
     return new Server(path, this, { files: this.filesDir ?? join(this.dir, 'files'), ...this.limits });
   }
   bytes(size: number): Buffer {
@@ -46,7 +49,7 @@ export class World implements Outside {
   person(name: string, admin = false): string {
     return this.app.accounts.addPerson(name, admin).id;
   }
-  call(path: string, key: string | null, body: unknown): { status: number; body: unknown } {
+  call(path: string, key: string | null, body: unknown): { status: number; body: unknown; server?: string } {
     this.now += 7; // 同じ時刻に何でも起きることがないように、少しずつ進める
     const { status, text } = this.app.call(path, key ? `Bearer ${key}` : null, Buffer.from(JSON.stringify(body)));
     const reply: unknown = JSON.parse(text);
@@ -55,7 +58,7 @@ export class World implements Outside {
       const { key, person } = reply as { key: string; person: string };
       this.#people.set(key, person);
     } else if (status !== 401) this.replies.push({ person: this.#people.get(key!)!, path, text });
-    return { status, body: reply };
+    return { status, body: reply, ...(status === 401 && { server: this.app.id }) };
   }
   part(key: string, info: { group: string; id: string; n: number; hash: string }, body: Buffer): { status: number; body: unknown } {
     const { status, text } = this.app.part(`Bearer ${key}`, info, body);
@@ -81,6 +84,21 @@ export class World implements Outside {
   restore(from: string): void {
     this.app.close();
     this.app = this.#open(from);
+  }
+  /** 控えのコマンドに渡す場所。to は、控えの置き場所 */
+  places(to: string): { path: string; files: string; to: string; now: number } {
+    if (!this.path) this.restore(this.backup()); // コマンドは、ファイルになったデータベースを読む
+    return { path: this.path, files: this.filesDir ?? join(this.dir, 'files'), to, now: this.now };
+  }
+  /** 控えのコマンドで置き換えたあとに、開き直す */
+  reopen(): void {
+    this.app = this.#open(this.path);
+  }
+  /** 控えなしで作り直す。人も端末の登録も、ファイルもない */
+  rebuild(): void {
+    this.app.close();
+    rmSync(this.filesDir ?? join(this.dir, 'files'), { recursive: true, force: true });
+    this.app = this.#open(this.file());
   }
   async device(person: string, options: CloudOptions = {}): Promise<Device> {
     const d = new Device(this, person, options);
@@ -168,8 +186,11 @@ export class Device {
       };
     },
   };
+  /** サーバーが作り直されて、まだ戻していない人なら、作り直し用の番号で登録する */
   async register(): Promise<void> {
-    await this.cloud.register(this.world.app.accounts.issueCode(this.person)!.code, 'test');
+    const { accounts } = this.world.app;
+    const { code } = accounts.has(this.person) ? accounts.issueCode(this.person)! : accounts.issueRebuild('back');
+    await this.cloud.register(code, 'test');
   }
   put(group: string, id: string, data: unknown): Promise<void> {
     this.world.now += 11;

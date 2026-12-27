@@ -5,7 +5,7 @@ use std::io::Write;
 use crate::db::{Outside, Real};
 
 /// ミリ秒の時刻を、2030-01-02T03:04:05.678Z の形にする
-fn iso(ms: i64) -> String {
+pub(crate) fn iso(ms: i64) -> String {
     let (days, ms) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
     // 3月始まりの暦で数える（うるう日が年の最後に来る）
     let z = days + 719_468;

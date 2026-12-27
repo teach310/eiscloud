@@ -3,12 +3,14 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use crate::accounts::{self, Caller, Desk, Registered};
+use crate::accounts::{self, Caller, Claim, Desk, Registered};
 use crate::db::{Db, Outside, Result};
 use crate::disk::Disk;
 use crate::files::{self, Begin, Files, Finish, Found, Key, Plan, Start};
 use crate::json::{Object, Raw, is_js_space, length, push_string};
-use crate::protocol::{KEEP_MS, MAX_SAFE, NAME_CHARS, OPS_PER_REQUEST, is_file_id, is_group_id, is_hash, is_item_id, is_person_id};
+use crate::protocol::{
+    KEEP_MS, MAX_SAFE, NAME_CHARS, OPS_PER_REQUEST, SERVERS, is_file_id, is_group_id, is_hash, is_item_id, is_person_id,
+};
 use crate::room::{self, Op, Room};
 
 #[derive(Default)]
@@ -191,12 +193,26 @@ impl App {
         let read = || {
             let b = body?.object()?;
             let code = b.get("code")?.string().filter(|c| length(c) <= 32)?.into_owned();
-            Some((code, id(b.get("name"), is_name)?))
+            let claim = Claim {
+                person: id(b.get("person"), is_person_id),
+                servers: b
+                    .get("servers")
+                    .and_then(|v| v.array(SERVERS))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|v| id(Some(v), is_item_id))
+                    .collect(),
+            };
+            Some((code, id(b.get("name"), is_name)?, claim))
         };
-        let Some((code, name)) = read() else { return Ok(Reply::unauthorized()) };
-        Ok(match self.desk.register(&self.db, &*self.outside, &code, &name)? {
-            Registered::Done { key, device, person } => Reply::ok(format!(r#"{{"key":"{key}","device":"{device}","person":"{person}"}}"#)),
+        let Some((code, name, claim)) = read() else { return Ok(Reply::unauthorized()) };
+        Ok(match self.desk.register(&self.db, &*self.outside, self.room.id(), &code, &name, &claim)? {
+            Registered::Done { key, device, person } => {
+                let server = self.room.id();
+                Reply::ok(format!(r#"{{"key":"{key}","device":"{device}","person":"{person}","server":"{server}"}}"#))
+            }
             Registered::BadCode => Reply::unauthorized(),
+            Registered::Refused(why) => Reply::error(409, why),
             Registered::Throttled => Reply::error(429, "try_later"),
         })
     }
@@ -245,7 +261,9 @@ impl App {
                 Err(()) => None,
             },
             "/v1/me" => {
-                let people = join(&accounts::people(db)?, |p, out| {
+                let mut people = accounts::people(db)?;
+                people.retain(|p| !p.waiting);
+                let people = join(&people, |p, out| {
                     let _ = write!(out, r#"{{"id":"{}","name":{}}}"#, p.id, quoted(&p.name));
                 });
                 let Caller { person, device, admin, .. } = &me;

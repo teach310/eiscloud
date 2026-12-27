@@ -3,6 +3,8 @@
 export interface Reply {
   status: number;
   body: unknown;
+  /** 401 のときの、サーバーの目印（x-eiscloud） */
+  server?: string | null;
 }
 export type Transport = (path: string, key: string | null, body: unknown) => Promise<Reply>;
 
@@ -59,7 +61,7 @@ export function httpTransport(url: string): Transport {
       redirect: 'error',
       cache: 'no-store',
     });
-    return { status: res.status, body: await res.json() };
+    return { status: res.status, body: await res.json(), server: res.headers.get('x-eiscloud') };
   };
 }
 

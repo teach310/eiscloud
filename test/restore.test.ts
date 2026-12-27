@@ -1052,10 +1052,12 @@ test('家族の端末がオフラインの間に消し、「自分だけ」に�
       await phone.put(g, 'later', 1);
       await settle(phone, other);
       const token = (await other.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v;
+      // 控えのあとに配られた番号。それより大きい、ありえない番号は断られる
+      const high = Number(String(token).split(':')[2]);
       w.restore(saved);
       const { status, body } = w.call('/v1/recover', other.key, {
         token, tab: null, groups: [],
-        items: [{ group: g, id: 'x', deleted: false, data: old.data, ver: old.ver, was: null, stamp: w.now, rev: 9e15, born: 9e15, scope: 'family' }],
+        items: [{ group: g, id: 'x', deleted: false, data: old.data, ver: old.ver, was: null, stamp: w.now, rev: high, born: high, scope: 'family' }],
       });
       assert.deepEqual([status, (body as { items: string[] }).items], [200, ['ok']]);
       await settle(phone, mac, other);
@@ -1102,10 +1104,11 @@ test('隠した消した印がある件に、家族が、履歴に残る古い�
   await phone.put(g, 'later', 1);
   await settle(phone, other);
   const token = (await other.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v;
+  const high = Number(String(token).split(':')[2]);
   w.restore(saved);
   w.call('/v1/recover', other.key, {
     token, tab: null, groups: [],
-    items: [{ group: g, id: 'x', deleted: false, data: old.data, ver: old.ver, was: null, stamp: w.now, rev: 9e15, born: 9e15, scope: 'family' }],
+    items: [{ group: g, id: 'x', deleted: false, data: old.data, ver: old.ver, was: null, stamp: w.now, rev: high, born: high, scope: 'family' }],
   });
   await settle(phone, other);
   for (const d of [phone, other]) assert.ok(!(`${g}/x` in (await d.view())));

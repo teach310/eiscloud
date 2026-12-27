@@ -816,7 +816,7 @@ async function repliesWith(size: number | null, recover = false): Promise<string
   await phone.sync();
   await other.sync();
   const token = (await other.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v;
-  if (recover) for (const rev of [1, old.rev, w.app.db.get<{ n: number }>('SELECT max(seq) AS n FROM items')!.n, 9e15]) for (const born of new Set([1, rev])) for (const ver of [old.ver, 'made-up']) for (const stamp of [1, w.now]) {
+  if (recover) for (const rev of [1, old.rev, w.app.db.get<{ n: number }>('SELECT max(seq) AS n FROM items')!.n, Number(String(token).split(':')[2]), 9e15]) for (const born of new Set([1, rev])) for (const ver of [old.ver, 'made-up']) for (const stamp of [1, w.now]) {
     for (const deleted of [false, true]) for (const group of [unseen, shared]) {
       copyFileSync(saved, `${saved}-now`); // 控えのファイルは、戻すとそのまま使われる
       w.restore(`${saved}-now`);
