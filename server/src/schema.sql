@@ -38,6 +38,7 @@ CREATE TABLE items (
   born INTEGER NOT NULL,      -- いまの中身になったときの rev。送り直された版では、失われる前の番号
   was TEXT,                   -- 消した件なら、消した版の ver
   files INTEGER NOT NULL,     -- この版が使うファイルの数。中身は uses にある
+  known TEXT,                 -- いまの版より前で、家族に最後に見えていた版の ver
   UNIQUE (group_id, id)
 );
 CREATE INDEX items_seq ON items(seq);

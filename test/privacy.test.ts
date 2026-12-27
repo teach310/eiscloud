@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { copyFileSync } from 'node:fs';
 import { test } from 'node:test';
 import type { CloudError } from '../src/client/index.ts';
 import { LIMITS, type Op } from '../src/shared/protocol.ts';
@@ -745,13 +746,15 @@ test('「自分だけ」の間に消した件の印は、その件を消そう�
  * 家族に見えないものだけが違う2つの世界で、家族が同じことを尋ねたときの、返事の全部。
  * size は、見えないものの大きさ。null なら、そこには何もなく、同じ数の変更が、家族の知らないまとまりに入っている
  */
-async function repliesWith(size: number | null): Promise<string[]> {
+async function repliesWith(size: number | null, recover = false): Promise<string[]> {
   const w = new World(random(7));
   const [one, two] = [w.person('one'), w.person('two')];
   const [phone, mac, other] = [await w.device(one), await w.device(one), await w.device(two)];
   const secret = 'x'.repeat(size ?? 10);
   const [unseen, shared, elsewhere] = [await phone.create('notes', 'family'), await phone.create('notes', 'family'), await phone.create('notes', 'private')];
   for (const g of [unseen, shared]) for (const id of ['a', 'b', 'c']) await phone.put(g, id, 'known');
+  await settle(phone, mac, other);
+  const old = (await other.store.tx('readonly', (tx) => tx.itemsOf(shared))).find((i) => i.id === 'c')!;
   await phone.remove(shared, 'c');
   await settle(phone, mac, other);
   for (const g of [unseen, shared]) await phone.share(g, 'private');
@@ -780,7 +783,10 @@ async function repliesWith(size: number | null): Promise<string[]> {
   await phone.sync();
   mac.offline = false;
   await settle(mac, phone);
-  for (const id of ['hidden', 'hidden2']) await phone.remove(at(shared), id);
+  // 「家族」の間に消した件を、作り直して消す
+  await phone.put(at(shared), 'c', secret);
+  await phone.sync();
+  for (const id of ['hidden', 'hidden2', 'c']) await phone.remove(at(shared), id);
   await settle(phone, mac);
   await phone.share(shared, 'family');
   await settle(phone, mac);
@@ -804,20 +810,46 @@ async function repliesWith(size: number | null): Promise<string[]> {
     ask('/v1/files/begin', { group, id: file, size: secret.length, hash: null, lost: null, ask: true });
   }
   ask('/v1/trash', { before: null });
+  // 控えから戻したサーバーに、失われた時点の印を持つ家族が、好きな時刻と番号で送り直す
+  const saved = w.backup();
+  await phone.put(elsewhere, 'later', 1);
+  await phone.sync();
+  await other.sync();
+  const token = (await other.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v;
+  if (recover) for (const rev of [1, old.rev, w.app.db.get<{ n: number }>('SELECT max(seq) AS n FROM items')!.n, 9e15]) for (const ver of [old.ver, 'made-up']) for (const stamp of [1, w.now]) {
+    for (const deleted of [false, true]) for (const group of [unseen, shared]) {
+      copyFileSync(saved, `${saved}-now`); // 控えのファイルは、戻すとそのまま使われる
+      w.restore(`${saved}-now`);
+      const items = ['a', 'b', 'c', 'new', 'hidden', 'hidden2', 'nothing'].map((id) => ({
+        group, id, deleted, data: deleted ? null : 1, ver: ver === old.ver ? ver : `${ver}-${id}`, was: deleted ? old.ver : null, stamp, rev, scope: 'family',
+      }));
+      const { status } = ask('/v1/recover', { token, tab: null, groups: [], items });
+      assert.equal(status, 200);
+      sync();
+      for (const id of ['c', 'hidden', 'nothing']) {
+        ask('/v1/history', { group, id, before: null });
+        sync({ ...base(), at: 1, kind: 'put', group, id, scope: 'family', data: 2 }, { ...base(), kind: 'delete', group, id });
+      }
+      ask('/v1/trash', { before: null });
+    }
+  }
+  w.restore(saved);
   // 消したことが見えない件に、古い時刻で書く
-  for (const id of ['hidden', 'hidden2', 'nothing']) sync({ ...base(), at: 1, kind: 'put', group: shared, id, scope: 'family', data: 1 });
+  for (const id of ['hidden', 'hidden2', 'c', 'nothing']) sync({ ...base(), at: 1, kind: 'put', group: shared, id, scope: 'family', data: 1 });
   await other.sync();
   const out = w.replies.slice(from).filter((r) => r.person === two).map((r) => `${r.path} ${r.text}`);
   w.end();
   return out;
 }
 test('家族に見えない件があるか、どれだけ大きいかで、家族への返事は1バイトも変わらない', async () => {
-  const none = await repliesWith(null);
-  assert.ok(none.length > 50);
-  for (const size of [1, 4_000, 200_000]) {
-    const got = await repliesWith(size);
-    assert.equal(got.length, none.length);
-    got.forEach((text, i) => assert.ok(text === none[i], `大きさ ${size}：${i} 番目の返事が違う\n${text.slice(0, 300)}\n${none[i]!.slice(0, 300)}`));
+  for (const [recover, sizes] of [[false, [1, 4_000, 200_000]], [true, [1]]] as const) {
+    const none = await repliesWith(null, recover);
+    assert.ok(none.length > 50);
+    for (const size of sizes) {
+      const got = await repliesWith(size, recover);
+      assert.equal(got.length, none.length);
+      got.forEach((text, i) => assert.ok(text === none[i], `大きさ ${size}：${i} 番目の返事が違う\n${text.slice(0, 300)}\n${none[i]!.slice(0, 300)}`));
+    }
   }
 });
 

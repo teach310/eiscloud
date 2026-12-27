@@ -80,6 +80,8 @@ struct Item {
     was: Option<String>,
     /// この版が使うファイルの数
     files: i64,
+    /// いまの版より前で、家族に最後に見えていた版。消したあと、家族の端末から生き返らせないために覚えておく
+    known: Option<String>,
 }
 impl Item {
     fn read(r: &Row<'_>) -> rusqlite::Result<Item> {
@@ -99,9 +101,19 @@ impl Item {
             born: r.get(12)?,
             was: r.get(13)?,
             files: r.get(14)?,
+            known: r.get(15)?,
         })
     }
-    fn write(&self, db: &Db, out: &mut String) -> Result<()> {
+    /// この版を置き換えるときに、次の版へ引き継ぐ known
+    fn known_next(&self) -> Option<String> {
+        if self.fam && !self.deleted { Some(self.ver.clone()) } else { self.known.clone() }
+    }
+    /// 家族には、件がないのと同じに見せる「消した印」か
+    fn hidden_from(&self, person: &str, g: &Group) -> bool {
+        self.deleted && g.owner != person && !(self.fam && g.scope == Scope::Family)
+    }
+    /// 持ち主には、消した件が家族に最後に見えていた版も渡す。控えから戻したあとの送り直しに要る
+    fn write(&self, db: &Db, mine: bool, out: &mut String) -> Result<()> {
         let Item { group, id, deleted, ver, stamp, rev, seq, .. } = self;
         let data = self.data.as_deref().unwrap_or("null");
         let _ = write!(
@@ -111,6 +123,9 @@ impl Item {
         match &self.was {
             Some(was) => drop(write!(out, "\"{was}\"")),
             None => out.push_str("null"),
+        }
+        if let Some(known) = self.known.as_ref().filter(|_| mine && self.deleted) {
+            let _ = write!(out, r#","known":"{known}""#);
         }
         write_uses(db, self.files, (group, id, ver), out)?;
         out.push('}');
@@ -498,7 +513,7 @@ impl Work<'_> {
     }
     fn save(&self, i: &Item) -> Result<()> {
         self.db.run(
-            "INSERT OR REPLACE INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 i.group,
                 i.id,
@@ -514,7 +529,8 @@ impl Work<'_> {
                 i.recovered,
                 i.born,
                 i.was,
-                i.files
+                i.files,
+                i.known
             ],
         )?;
         Ok(())
@@ -568,6 +584,9 @@ impl Work<'_> {
         for id in live {
             self.db.run("UPDATE items SET seq = ?, fam = 1 WHERE group_id = ? AND id = ?", params![self.next()?, g.id, id])?;
         }
+        // 家族の端末は丸ごと受け取り直すので、前に消した件を知らせなくてよい。
+        // 「自分だけ」の間に消した件だけを隠すと、隠したことが分かるので、全部を同じに隠す
+        self.db.run("UPDATE items SET fam = 0 WHERE group_id = ? AND deleted = 1", [&g.id])?;
         Ok(())
     }
 
@@ -680,6 +699,7 @@ impl Work<'_> {
             born: 0,
             was: None,
             files: 0,
+            known: None,
         };
         self.uses(&mut mine, &files)?;
         if let Some(cur) = cur {
@@ -690,9 +710,9 @@ impl Work<'_> {
                 return Ok(Status::Ok);
             }
             self.keep(&cur, !saw, 0)?;
-            // 「自分だけ」の間に消したことは家族に見えないので、時刻からも分からないように、ない件と同じにする
-            let hidden = cur.deleted && !cur.fam && g.owner != self.me.person;
-            mine.stamp = if hidden { wrote } else { wrote.max(cur.stamp + 1) };
+            // 家族に見えない消した印は、時刻からも分からないように、ない件と同じにする
+            mine.stamp = if cur.hidden_from(&self.me.person, g) { wrote } else { wrote.max(cur.stamp + 1) };
+            mine.known = cur.known_next();
         }
         let n = self.next()?;
         self.save(&Item { rev: n, seq: n, born: n, ..mine })?;
@@ -727,6 +747,7 @@ impl Work<'_> {
                 fam: rival.fam,
                 recovered: false,
                 files: rival.files,
+                known: cur.known_next(),
                 stamp,
                 rev: n,
                 seq: n,
@@ -740,6 +761,7 @@ impl Work<'_> {
     }
     fn bury(&self, g: &Group, cur: Item, ver: &str, stamp: i64, recovered: bool, born: i64) -> Result<()> {
         self.keep(&cur, false, if g.scope == Scope::Family { 1 } else { 2 })?;
+        let known = cur.known_next();
         let n = self.next()?;
         self.save(&Item {
             data: None,
@@ -755,6 +777,7 @@ impl Work<'_> {
             born,
             was: Some(cur.ver),
             files: 0,
+            known,
             group: cur.group,
             id: cur.id,
         })
@@ -785,7 +808,7 @@ impl Work<'_> {
         let Some(id) = lookup(op.get("id"), false)? else { return Ok(()) };
         if let Some(i) = self.item(&g.id, &id)?.filter(|i| mine || !i.deleted || i.fam) {
             out.push_str(r#","item":"#);
-            i.write(self.db, out)?;
+            i.write(self.db, mine, out)?;
         }
         Ok(())
     }
@@ -917,7 +940,10 @@ impl Work<'_> {
             }
             match what {
                 Found::Group(g) => self.write_group_row(&g, out)?,
-                Found::Item { group, id } => self.item(&group, &id)?.ok_or(Error::Version)?.write(self.db, out)?,
+                Found::Item { group, id } => {
+                    let mine = owner_of(&group) == self.me.person;
+                    self.item(&group, &id)?.ok_or(Error::Version)?.write(self.db, mine, out)?;
+                }
             }
             bytes += size;
             last = seq;
@@ -1000,6 +1026,7 @@ impl Work<'_> {
             let id = id_like(r.get("id"), is_item_id)?;
             let ver = id_like(r.get("ver"), is_item_id)?;
             let was = id_or_null(r.get("was"))?;
+            let known = r.get("known").map_or(Some(None), |v| id_or_null(Some(v)))?;
             let deleted = r.get("deleted").is_some_and(Raw::truthy);
             let data = if deleted { None } else { Some(encode(r.get("data"))?) };
             Some((
@@ -1012,13 +1039,16 @@ impl Work<'_> {
                     stamp: stamp(r.get("stamp"))?.min(self.now),
                     rev: 0,
                     seq: 0,
-                    device: Some(self.me.screen.clone()),
+                    // 送り直したのは、受け取っただけの端末かもしれない。書いた端末とみなすと、
+                    // この版を見る前に押した削除が「見て消した」ことになり、消えてしまう
+                    device: None,
                     person: self.me.person.clone(),
                     fam: false,
                     recovered: true,
                     born: stamp(r.get("rev"))?,
                     was,
                     files: 0,
+                    known,
                 },
                 scope_of(r.get("scope"))?,
                 if deleted { Vec::new() } else { uses(r.get("files"))? },
@@ -1030,9 +1060,9 @@ impl Work<'_> {
         let mine = g.owner == self.me.person;
         next.fam = g.scope == Scope::Family || !mine;
         let cur = self.item(&next.group, &next.id)?;
-        if let Some(cur) = &cur
-            && (cur.ver == next.ver || self.knows(next.born)?)
-        {
+        // 知っている番号の版は、もう新しい版か、消した印に置き換わっている。件は印だけになっても残るので、
+        // 件がないのに知っている番号を言うのは、家族の作り話だけ。印があるかを教えないように、同じ扱いにする
+        if cur.as_ref().is_some_and(|cur| cur.ver == next.ver) || ((cur.is_some() || !mine) && self.knows(next.born)?) {
             return Ok(Status::Ok);
         }
 
@@ -1058,12 +1088,22 @@ impl Work<'_> {
         let narrowed = mine && scope == Scope::Private && g.scope == Scope::Family;
         if let Some(cur) = cur {
             let waiting = self.has_version(&next.group, &next.id, &next.ver)?;
-            if cur.deleted && cur.was.as_ref() == Some(&next.ver) {
+            let hidden = cur.hidden_from(&self.me.person, &g);
+            let gone = cur.was.as_ref() == Some(&next.ver) || (!mine && cur.known.as_ref() == Some(&next.ver));
+            if cur.deleted && (gone || (hidden && waiting)) {
                 // 消した印だけが先に戻っていた。中身はここで初めて届いたので、ほかの消した件と同じく、ゴミ箱から戻せるようにする
                 if !waiting {
                     self.uses(&mut next, &files)?;
                     self.keep(&Item { fam: !mine, ..next }, false, 1)?;
                 }
+                return Ok(Status::Ok);
+            }
+            next.known = cur.known_next();
+            if hidden {
+                // 家族には、件がないのと同じ結果にする
+                self.uses(&mut next, &files)?;
+                let n = self.next()?;
+                self.save(&Item { rev: n, seq: n, ..next })?;
                 return Ok(Status::Ok);
             }
             // 送り直された版どうしは、失われる前の番号の順で比べる。stamp は、消した印を越えるために進むことがある

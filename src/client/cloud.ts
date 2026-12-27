@@ -710,7 +710,8 @@ export class Cloud {
   }
   /**
    * まだ送り終えていないファイルを取りやめる。そのファイルを使う、まだ送っていない書き込みも取り消し、件は前の版に戻る。
-   * もう預かられていれば、何もせずに false。サーバーから失われた中身を送り直しているときも、最後の1つかもしれないので止めない
+   * もう預かられていれば、何もせずに false。サーバーから失われた中身を送り直しているときは、最後の1つかもしれないので、
+   * 書き込みだけを取り消して中身は残す。取り消す書き込みもなければ false
    */
   async stopFile(group: string, id: string): Promise<boolean> {
     const me = this.#me;
@@ -718,7 +719,7 @@ export class Cloud {
     const k = fileKey(group, id);
     const stopped = await this.#writeAs(me, async (tx) => {
       const f = await tx.get('files', k);
-      if (f?.state !== 'unsent' || f.resend) return false;
+      if (f?.state !== 'unsent') return 'no';
       const outbox = await tx.all('outbox');
       const withdrawn = new Set<string>();
       for (const { k: n, op } of outbox) {
@@ -730,10 +731,19 @@ export class Cloud {
       }
       // 取り消した版は、「家族にする」に付けた、押した画面の版からも抜く
       for (const p of outbox) if (p.shown && p.op.group === group) tx.put('outbox', { ...p, shown: p.shown.filter(([, ver]) => !withdrawn.has(ver)) });
+      // 使う版がほかにあるかを、尋ねてから送る。なければ送らずに済むので、置き場がいっぱいでも止まらない
+      if (f.resend) {
+        if (withdrawn.size > 0) tx.put('files', { ...f, ask: true, error: null });
+        return withdrawn.size > 0 ? 'kept' : 'no';
+      }
       tx.del('files', k);
-      return true;
+      return 'dropped';
     });
-    if (!stopped) return false;
+    if (stopped === 'no') return false;
+    if (stopped === 'kept') {
+      this.#emit();
+      return true;
+    }
     const active = this.#files.abort(k);
     await this.#files.collect();
     this.#emit();
@@ -915,6 +925,15 @@ export class Cloud {
       if (r.group) await this.#putGroup(tx, r.group, mark, true);
       if (r.item) await this.#putItem(tx, r.item, mark, true);
       else if (op.kind === 'delete' && r.status === 'ok') tx.del('items', itemKey(op.group, op.id));
+      // 続けて書いた分は、いま入った版を見て書いている。控えから戻すと、どの端末が書いたかはサーバーから失われる
+      if (op.kind === 'put' && r.item?.ver === op.uid) {
+        for (const [uid, q] of outbox) {
+          if (q.k <= p.k || !('baseVer' in q.op) || q.op.group !== op.group || q.op.id !== op.id) continue;
+          const next = { ...q, op: { ...q.op, baseVer: op.uid } };
+          outbox.set(uid, next);
+          tx.put('outbox', next);
+        }
+      }
     }
 
     for (const row of res.rows) {
@@ -1054,6 +1073,7 @@ export class Cloud {
         const g = known.get(i.group)!;
         return {
           group: i.group, id: i.id, deleted: i.deleted, data: i.data, ver: i.ver, was: i.was, stamp: i.stamp, rev: i.rev,
+          ...(i.known && { known: i.known }),
           ...(i.files && { files: i.files }),
           // 受け取りの途中で、まとまりだけが新しいと、この件が「家族」になる前のものか分からない
           scope: g.mark === i.mark ? g.scope : 'private',

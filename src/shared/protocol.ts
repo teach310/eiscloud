@@ -135,6 +135,8 @@ export interface ItemRow {
   seq: number;
   /** 消した件なら、消した版の ver。控えから戻したあとに、同じ版だけを消し直すのに使う */
   was: string | null;
+  /** 消した件で、持ち主にだけ渡す。家族に最後に見えていた版の ver */
+  known?: string;
   /** 使っていなければ、ない */
   files?: FileRef[];
 }
@@ -193,6 +195,7 @@ export interface RecoverItem {
   was: string | null;
   stamp: number;
   rev: number;
+  known?: string;
   /** この端末が知っている共有の状態 */
   scope: Scope;
   files?: FileRef[];
