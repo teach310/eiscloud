@@ -271,7 +271,7 @@ test('サーバーの中で失敗しても、そのリクエストだけが 500 
 
 test('本番の実行ファイルに、試験用の入口は入っていない', () => {
   // 試験用の入口だけが知っている言葉。同じ調べ方で、試験用の実行ファイルからは見つかる
-  for (const word of ['issueCode', 'pageRows', '知らない操作']) {
+  for (const word of ['知らない操作', '途中で切れた']) {
     assert.ok(readFileSync(TESTKIT).includes(word), word);
     assert.ok(!readFileSync(BIN).includes(word), word);
   }

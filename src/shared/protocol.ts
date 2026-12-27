@@ -5,6 +5,7 @@
 
 export type Scope = 'private' | 'family';
 
+/** サーバーの server/src/protocol.rs と同じにする */
 export const LIMITS = {
   /** 1件の中身（JSON 文字列の UTF-8 バイト数） */
   dataBytes: 256 * 1024,
@@ -25,15 +26,10 @@ export const LIMITS = {
   nameChars: 64,
 } as const;
 
-/** 前の版と、消したものを残す長さ */
-export const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
-
-const PERSON = /^[A-Za-z0-9_-]{8,40}$/;
 const ITEM = /^[A-Za-z0-9_-]{1,64}$/;
 const GROUP = /^([A-Za-z0-9_-]{8,40})\.([A-Za-z0-9_-]{16,64})$/;
 const SERVICE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
-export const isPersonId = (v: unknown): v is string => typeof v === 'string' && PERSON.test(v);
 export const isItemId = (v: unknown): v is string => typeof v === 'string' && ITEM.test(v);
 export const isGroupId = (v: unknown): v is string => typeof v === 'string' && GROUP.test(v);
 export const isService = (v: unknown): v is string => typeof v === 'string' && SERVICE.test(v);

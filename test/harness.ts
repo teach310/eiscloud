@@ -3,14 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Cloud, type CloudOptions } from '../src/client/index.ts';
 import { MemoryStore, type Store } from '../src/client/store.ts';
-import { Both, mismatches } from './both.ts';
 import { type Outside, Server, secureRandom } from './testkit.ts';
 
 export const MIN = 60_000;
 export const DAY = 24 * 60 * MIN;
-
-/** 1 なら、書きかえる前の TypeScript のサーバーにも同じ操作を送って、比べる */
-const BOTH = process.env['EISCLOUD_BOTH'] === '1';
 
 export type Fault = 'none' | 'drop_request' | 'drop_reply';
 
@@ -29,11 +25,11 @@ export class World implements Outside {
 
   /** random を渡すと、ID も鍵もそこから作る */
   constructor(given: Random | null = null) {
-    this.random = given ?? (BOTH ? random(Math.floor(Math.random() * 1e9)) : null);
+    this.random = given;
     this.app = this.#open(':memory:');
   }
   #open(path: string): Server {
-    return BOTH ? (new Both(path, this, (n) => this.bytes(n)) as unknown as Server) : new Server(path, this);
+    return new Server(path, this);
   }
   bytes(size: number): Buffer {
     return this.random ? this.random.bytes(size) : secureRandom(size);
@@ -74,7 +70,6 @@ export class World implements Outside {
     this.app.close();
     rmSync(this.dir, { recursive: true, force: true });
     if (this.failures.length > 0) throw new Error(`サーバーの中で失敗した: ${this.failures.join()}`);
-    if (mismatches.length > 0) throw new Error(`食い違い: ${mismatches.join('\n')}`);
   }
 }
 
