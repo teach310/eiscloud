@@ -1,0 +1,245 @@
+/**
+ * サーバーと端末のやりとりの型と、両方が守る上限。
+ * クラウドは data の中身を解釈しない。ここにサービス固有のものを足さない。
+ */
+
+export type Scope = 'private' | 'family';
+
+export const LIMITS = {
+  /** 1件の中身（JSON 文字列の UTF-8 バイト数） */
+  dataBytes: 256 * 1024,
+  /** 中身の入れ子の深さ。深すぎると、読めても返事の JSON を作れず、全端末の同期が止まる */
+  dataDepth: 100,
+  /** 1回に受け取るリクエスト全体 */
+  bodyBytes: 2 * 1024 * 1024,
+  /** 端末が1回に送る量の目安。bodyBytes より十分小さくする */
+  sendBytes: 768 * 1024,
+  opsPerRequest: 200,
+  /** 1回の返事に入れる行数と量の目安（最低1行は入れる） */
+  pageRows: 500,
+  pageBytes: 1024 * 1024,
+  nameChars: 64,
+} as const;
+
+/** 前の版と、消したものを残す長さ */
+export const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+
+const PERSON = /^[A-Za-z0-9_-]{8,40}$/;
+const ITEM = /^[A-Za-z0-9_-]{1,64}$/;
+const GROUP = /^([A-Za-z0-9_-]{8,40})\.([A-Za-z0-9_-]{16,64})$/;
+const SERVICE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+export const isPersonId = (v: unknown): v is string => typeof v === 'string' && PERSON.test(v);
+export const isItemId = (v: unknown): v is string => typeof v === 'string' && ITEM.test(v);
+export const isGroupId = (v: unknown): v is string => typeof v === 'string' && GROUP.test(v);
+export const isService = (v: unknown): v is string => typeof v === 'string' && SERVICE.test(v);
+export const isScope = (v: unknown): v is Scope => v === 'private' || v === 'family';
+
+/** まとまりの ID は「持ち主の ID.乱数」。ID だけで持ち主が決まるので、他人の ID を名乗って作れない */
+export const ownerOf = (group: string): string => group.slice(0, group.indexOf('.'));
+
+/**
+ * 端末が送る変更。
+ * uid  : 変更1つに1つの乱数。2回届いても1回分として扱うための目印
+ * at   : 書いたときの端末の時計
+ * base : 書いたときに画面に出ていた版の通し番号（なければ 0）。baseVer はその版の ID
+ * scope: 書いたときに画面に出ていた共有の状態
+ */
+interface OpBase {
+  uid: string;
+  group: string;
+  at: number;
+}
+export interface GroupOp extends OpBase {
+  kind: 'group';
+  service: string;
+  scope: Scope;
+}
+export interface ShareOp extends OpBase {
+  kind: 'share';
+  scope: Scope;
+  base: number;
+}
+export interface PutOp extends OpBase {
+  kind: 'put';
+  id: string;
+  data: unknown;
+  scope: Scope;
+  base: number;
+  baseVer: string | null;
+}
+export interface DeleteOp extends OpBase {
+  kind: 'delete';
+  id: string;
+  base: number;
+  baseVer: string | null;
+}
+export type Op = GroupOp | ShareOp | PutOp | DeleteOp;
+
+/** サーバーが配る、まとまりの状態 */
+export interface GroupRow {
+  t: 'group';
+  group: string;
+  service: string;
+  owner: string;
+  scope: Scope;
+  stamp: number;
+  seq: number;
+}
+/** もう見えないまとまり。端末は中身ごと消す */
+export interface GoneRow {
+  t: 'gone';
+  group: string;
+  seq: number;
+}
+/**
+ * サーバーが配る、1件の状態。
+ * seq は配る順番、rev は中身が最後に変わった番号（共有の切り替えでは seq だけ進む）、
+ * ver は版の ID、stamp はサーバーが決めた「書いた時刻」。
+ */
+export interface ItemRow {
+  t: 'item';
+  group: string;
+  id: string;
+  deleted: boolean;
+  data: unknown;
+  ver: string;
+  stamp: number;
+  rev: number;
+  seq: number;
+}
+export type Row = GroupRow | GoneRow | ItemRow;
+
+/**
+ * not_found    : そのまとまりが見えない（ない場合と区別しない）
+ * forbidden    : 共有を切り替えられるのは持ち主だけ
+ * scope_changed: 「自分だけ」のつもりで書いたが、いまは「家族」になっている
+ * invalid      : 形や大きさがおかしい
+ */
+export type OpStatus = 'ok' | 'not_found' | 'forbidden' | 'scope_changed' | 'invalid';
+
+export interface OpResult {
+  uid: string;
+  status: OpStatus;
+  item?: ItemRow;
+  group?: GroupRow;
+}
+
+export interface SyncRequest {
+  /** 前回の返事でもらった印。はじめてなら null */
+  token: string | null;
+  /** 送る瞬間の端末の時計。サーバーの時計とのずれを直すのに使う */
+  now: number;
+  ops: Op[];
+}
+export type SyncResponse =
+  | { status: 'ok'; token: string; results: OpResult[]; rows: Row[]; more: boolean }
+  /** サーバーが古い時点に戻っている。端末が持っているものを recover で送り直す */
+  | { status: 'rewound' }
+  /** 登録し直した端末。はじめから受け取り直す */
+  | { status: 'resync'; token: string };
+
+export interface RecoverGroup {
+  group: string;
+  service: string;
+  scope: Scope;
+  stamp: number;
+  rev: number;
+}
+export interface RecoverItem {
+  group: string;
+  id: string;
+  deleted: boolean;
+  data: unknown;
+  ver: string;
+  stamp: number;
+  rev: number;
+  /** この端末が知っている共有の状態 */
+  scope: Scope;
+}
+export interface RecoverRequest {
+  token: string;
+  groups: RecoverGroup[];
+  items: RecoverItem[];
+}
+export interface RecoverResponse {
+  /** 送った順の結果 */
+  groups: OpStatus[];
+  items: OpStatus[];
+  /** 送り終えたら、この印ではじめから受け取り直す */
+  token: string;
+}
+
+export interface RegisterRequest {
+  code: string;
+  name: string;
+}
+export interface RegisterResponse {
+  key: string;
+  device: string;
+  person: string;
+}
+
+export interface Person {
+  id: string;
+  name: string;
+}
+export interface MeResponse {
+  person: string;
+  device: string;
+  admin: boolean;
+  people: Person[];
+}
+
+export interface VersionRow {
+  group: string;
+  id: string;
+  ver: string;
+  data: unknown;
+  stamp: number;
+  rev: number;
+  /** 書いた人 */
+  person: string;
+  /** 同時に直して負けた版 */
+  lost: boolean;
+  /** まとまりは「家族」だが、この版は「自分だけ」の間のもので、家族には見えていない */
+  ownerOnly: boolean;
+}
+export interface HistoryResponse {
+  versions: VersionRow[];
+  next: number | null;
+}
+export interface TrashRow extends VersionRow {
+  service: string;
+  deletedAt: number;
+}
+export interface TrashResponse {
+  items: TrashRow[];
+  next: number | null;
+}
+
+export interface DeviceInfo {
+  id: string;
+  person: string;
+  name: string;
+  createdAt: number;
+}
+export interface CodeResponse {
+  code: string;
+  person: string;
+  expiresAt: number;
+}
+
+const utf8 = new TextEncoder();
+export const byteLength = (s: string): number => utf8.encode(s).length;
+
+const isShallow = (v: unknown, left: number): boolean =>
+  typeof v !== 'object' || v === null || (left > 0 && Object.values(v).every((x) => isShallow(x, left - 1)));
+
+/** 1件の中身を JSON 文字列にする。預かれないものなら、その理由を返す */
+export function encodeData(data: unknown): { json: string } | { bad: 'invalid' | 'too_large' } {
+  if (!isShallow(data, LIMITS.dataDepth)) return { bad: 'invalid' };
+  const json = JSON.stringify(data) as string | undefined;
+  if (json === undefined) return { bad: 'invalid' };
+  return byteLength(json) <= LIMITS.dataBytes ? { json } : { bad: 'too_large' };
+}

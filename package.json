@@ -1,0 +1,23 @@
+{
+  "name": "eiscloud",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24 <25" },
+  "exports": {
+    "./client": "./src/client/index.ts",
+    "./protocol": "./src/shared/protocol.ts"
+  },
+  "scripts": {
+    "start": "node src/server/cli.ts serve",
+    "cli": "node src/server/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --test-concurrency=2 \"test/*.test.ts\"",
+    "test:long": "node test/long.ts"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "playwright-core": "1.66.1",
+    "typescript": "7.1.2"
+  }
+}

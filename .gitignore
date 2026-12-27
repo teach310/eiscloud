@@ -6,3 +6,4 @@ coverage/
 *.db-*
 .env*
 .tmp/
+data/
