@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["server", "testkit"]
+# ふつうにビルドすると、本番のサーバーだけができる。試験用の入口（testkit）は入らない
+default-members = ["server"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

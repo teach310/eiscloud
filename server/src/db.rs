@@ -1,0 +1,121 @@
+//! SQLite の薄い包み。文の使い回しと、入れ子にしないトランザクションだけを足す
+
+use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt;
+
+use rusqlite::{Connection, OptionalExtension, Params, Row};
+
+const SCHEMA_VERSION: i64 = 1;
+const SCHEMA: &str = include_str!("schema.sql");
+
+/// message には預かったデータの切れ端が入ることがあるので、ログには `kind()` だけを書く
+#[derive(Debug)]
+pub enum Error {
+    Sqlite(rusqlite::Error),
+    /// SQL に渡せない値が来た
+    Unbindable,
+    /// 知らない形のデータベース
+    Version,
+}
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Error {
+        Error::Sqlite(e)
+    }
+}
+impl Error {
+    pub fn kind(&self) -> String {
+        match self {
+            Error::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => format!("sqlite:{:?}", e.code),
+            Error::Sqlite(_) => "sqlite".into(),
+            Error::Unbindable => "unbindable".into(),
+            Error::Version => "unsupported_database_version".into(),
+        }
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// 時刻（ミリ秒）と乱数の出どころ。試験で、種から同じ ID と鍵を作るために差し替える
+pub trait Outside: Send {
+    fn now(&self) -> i64;
+    fn random(&self, out: &mut [u8]);
+}
+/// ふだん使う、本物の時計と乱数
+pub struct Real;
+impl Outside for Real {
+    fn now(&self) -> i64 {
+        let past = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        i64::try_from(past.as_millis()).unwrap_or(i64::MAX)
+    }
+    fn random(&self, out: &mut [u8]) {
+        // 乱数が取れないまま、弱い鍵を配らない。この1回だけが失敗になる
+        getrandom::fill(out).expect("random");
+    }
+}
+
+pub struct Db {
+    pub raw: Connection,
+}
+
+impl Db {
+    pub fn open(path: &str) -> Result<Db> {
+        if path != ":memory:" {
+            // 作るときだけ、ほかの利用者に読めない形にする。-wal と -shm は、SQLite が同じ形にそろえる。
+            // 開けないときは、すぐ下で SQLite が理由を返す
+            let _ = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path);
+        }
+        let raw = Connection::open(path)?;
+        raw.set_prepared_statement_cache_capacity(64);
+        // FULL: 「受け取った」と返す前にディスクへ書き切る。強制終了や停電でも残る
+        raw.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;
+             PRAGMA cache_size = -8192;",
+        )?;
+        let db = Db { raw };
+        db.tx(|| {
+            let version: i64 = db.raw.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version == 0 {
+                db.raw.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            } else if version != SCHEMA_VERSION {
+                return Err(Error::Version);
+            }
+            Ok(())
+        })?;
+        Ok(db)
+    }
+
+    pub fn get<T>(&self, sql: &str, args: impl Params, row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>) -> Result<Option<T>> {
+        Ok(self.raw.prepare_cached(sql)?.query_row(args, row).optional()?)
+    }
+    pub fn all<T>(&self, sql: &str, args: impl Params, row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>) -> Result<Vec<T>> {
+        let mut stmt = self.raw.prepare_cached(sql)?;
+        let rows = stmt.query_map(args, row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn has(&self, sql: &str, args: impl Params) -> Result<bool> {
+        Ok(self.raw.prepare_cached(sql)?.exists(args)?)
+    }
+    pub fn run(&self, sql: &str, args: impl Params) -> Result<usize> {
+        Ok(self.raw.prepare_cached(sql)?.execute(args)?)
+    }
+
+    /// 途中で失敗しても、panic しても、なかったことにする
+    pub fn tx<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        struct Undo<'a>(&'a Connection);
+        impl Drop for Undo<'_> {
+            fn drop(&mut self) {
+                if !self.0.is_autocommit() {
+                    let _ = self.0.execute_batch("ROLLBACK");
+                }
+            }
+        }
+        self.raw.execute_batch("BEGIN IMMEDIATE")?;
+        let _undo = Undo(&self.raw);
+        let out = work()?;
+        self.raw.execute_batch("COMMIT")?;
+        Ok(out)
+    }
+}

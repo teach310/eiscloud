@@ -1,0 +1,19 @@
+[package]
+name = "eiscloud"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lints]
+workspace = true
+
+# 版は = で固定する。足すときは、理由を PR に書く
+[dependencies]
+getrandom = "=0.4.4"
+hmac = "=0.13.0"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled", "cache"] }
+sha2 = "=0.11.3"
+tokio = { version = "=1.55.0", features = ["macros", "net", "rt", "signal", "sync", "time"] }
