@@ -115,6 +115,9 @@ class Simulation {
   readonly uses = new Map<string, string[]>();
   /** ファイルを取りやめて、書き込みごと取り消したことのあるまとまり。画面の版が1つ前に戻るので、共有は断りすぎてよい */
   readonly stopped = new Set<string>();
+  /** 残す動きの端末ごとの、件に入った最後の変更を書いた時刻と、もう入った変更。控えから戻したあとは見ない */
+  readonly applied = new WeakMap<object, { uids: Set<string>; last: Map<string, number> }>();
+  readonly outOfOrder: string[] = [];
   /** ファイルの置き場所まで、控えの時点に戻したことがある */
   lostDisk = false;
 
@@ -409,14 +412,15 @@ class Simulation {
         // 断りすぎない。断るのは、押した画面になかった中身が本当にあるときだけ（控えから戻したあとは、それだけで断ることがある）。
         // 断った返事が届かず、同じ共有がもう一度来たら、前と同じ結果を返すだけなので見ない。
         // ここで例外を投げると、端末には「つながらない」と見えてしまうので、記録しておいて、あとで調べる
-        if (op.kind === 'share' && results[i]!.status === 'unseen' && !this.rewound && !this.refused.has(op.uid) && !this.stopped.has(op.group)) {
+        if (op.kind === 'share' && results[i]?.status === 'unseen' && !this.rewound && !this.refused.has(op.uid) && !this.stopped.has(op.group)) {
           this.refused.add(op.uid);
           const atPress = this.pressed.get(d.store)?.get(op.group) ?? new Set();
           const live = this.w.app.db.all<{ data: string }>('SELECT data FROM items WHERE group_id = ? AND deleted = 0', op.group);
           const seen = (v: string) => atPress.has(v) && before.get(op.group)!.screen.has(v);
           if (live.every((x) => seen(JSON.parse(x.data) as string))) this.tooStrict.push(op.uid);
         }
-        if (results[i]!.status !== 'ok') return;
+        if (results[i] && results[i].status !== 'no_file') this.inOrder(d, op);
+        if (results[i]?.status !== 'ok') return;
         if (op.kind === 'delete' && this.rewound) this.removedLater.set(op.uid, { at: `${op.group}/${op.id}`, rev: op.base, ver: op.baseVer });
         const b = before.get(op.group)!;
         const { family, screen } = b;
@@ -431,7 +435,19 @@ class Simulation {
       });
     };
   }
+  /** 同じ端末が同じ件に書いた変更は、書いた順にしか入らない */
+  inOrder(d: Device, op: Op): void {
+    if (this.rewound || this.online.has(d) || (op.kind !== 'put' && op.kind !== 'delete')) return;
+    if (!this.applied.has(d.store)) this.applied.set(d.store, { uids: new Set(), last: new Map() });
+    const { uids, last } = this.applied.get(d.store)!;
+    if (uids.has(op.uid)) return;
+    uids.add(op.uid);
+    const key = `${op.group}/${op.id}`;
+    if (op.at < (last.get(key) ?? -Infinity)) this.outOfOrder.push(op.uid);
+    else last.set(key, op.at);
+  }
   checkReplies(probe = true): void {
+    assert.deepEqual(this.outOfOrder, [], '同じ件の変更が、書いた順と違う順で入った');
     assert.deepEqual(this.tooStrict, [], '押した画面にある中身だけなのに、共有を断った');
     this.checkDisk();
     if (probe) this.probe();

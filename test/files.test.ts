@@ -402,6 +402,38 @@ test('控えから戻しても、ディスクに残っていたファイルは�
   w.end();
 });
 
+test('ファイルがサーバーから消えていて送り直すときも、同じ件の変更は書いた順に入る。古い中身に戻らず、消した件は生き返らず、共有もできる', async () => {
+  const { w, phone, other } = await family();
+  const g = await phone.create('things', 'private');
+  const ids: string[] = [];
+  for (const item of ['a', 'b', 'c']) ids.push(await attach(phone, g, item, `file of ${item}`));
+  await send(phone);
+  for (const item of ['a', 'b', 'c']) await phone.put(g, item, 'no file');
+  await phone.sync();
+  // 長くオフラインの間に、サーバーのファイルは期限で消える。端末には残っている
+  for (const days of [31, 31]) {
+    w.now += days * DAY;
+    w.app.room.sweep();
+  }
+  assert.equal(onDisk(w).length, 0);
+  for (const [n, item] of ['a', 'b', 'c'].entries()) await phone.cloud.write((x) => x.put(g, item, 'old', [ids[n]!]));
+  await phone.put(g, 'a', 'new');
+  await phone.remove(g, 'b');
+  await phone.put(g, 'other', 'other');
+  await phone.share(g, 'family');
+  const want = { [`${g}/a`]: 'new', [`${g}/c`]: 'old', [`${g}/other`]: 'other' };
+  assert.deepEqual(await phone.view(), want);
+  await phone.sync();
+  await send(phone);
+  await phone.sync();
+  assert.equal(await phone.cloud.pendingCount(), 0);
+  await other.sync();
+  assert.deepEqual([await phone.view(), await other.view()], [want, want]);
+  assert.deepEqual([await phone.cloud.held(), await phone.cloud.blockedShares()], [[], []]);
+  assert.equal(await open(other, g, ids[2]!), 'file of c');
+  w.end();
+});
+
 test('消える直前にまた使ったファイルは、使う前の控えに戻しても消えず、送り直さずに使える', async () => {
   const { w, phone } = await family();
   const g = await phone.create('things', 'private');

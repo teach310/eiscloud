@@ -241,6 +241,19 @@ struct Valid<'a> {
     at: f64,
     change: Change<'a>,
 }
+impl Valid<'_> {
+    /// 断った件（まとまりと ID）が入ってからでないと、入れられない変更か
+    fn follows(&self, refused: &[(String, String)]) -> bool {
+        refused.iter().any(|(group, item)| {
+            *group == self.group
+                && match &self.change {
+                    Change::Put { id, .. } | Change::Delete { id, .. } => id == item,
+                    Change::Share { scope, .. } => *scope == Scope::Family,
+                    Change::Group { .. } => false,
+                }
+        })
+    }
+}
 fn validate<'a>(op: &Object<'a>) -> Option<Valid<'a>> {
     let group = id_like(op.get("group"), is_group_id)?;
     let at = op.get("at")?.number().filter(|n| n.is_finite())?;
@@ -797,6 +810,7 @@ impl Work<'_> {
             .ok_or(Error::Unbindable)?;
         let mut out = Vec::with_capacity(ops.len());
         let mut weights = Weights::default();
+        let mut refused: Vec<(String, String)> = Vec::new();
         for op in ops {
             // 返事が大きくなりすぎるなら、ここまでの結果だけを返す。残りは、端末がもう一度送る
             let Some(weight) = weights.with(self, &op.body)? else { break };
@@ -809,6 +823,11 @@ impl Work<'_> {
                 continue;
             }
             let valid = validate(&op.body);
+            // ファイルがなくて断った変更は、あとでもう一度届く。同じ件の続きや共有を先に入れると、古い中身が勝ったり、
+            // 消した件が生き返ったりする。続きが来たら、そこまでの結果だけを返し、残りは送り直してもらう
+            if valid.as_ref().is_some_and(|v| v.follows(&refused)) {
+                break;
+            }
             let status = match &valid {
                 Some(valid) => self.apply(&op.uid, valid, skew)?,
                 None => Status::Invalid,
@@ -822,7 +841,12 @@ impl Work<'_> {
                 weights.add(weight);
             }
             // ファイルが届けば受け取れるので、断ったことを覚えない
-            if status != Status::NoFile {
+            if status == Status::NoFile {
+                refused.extend(valid.and_then(|v| match v.change {
+                    Change::Put { id, .. } => Some((v.group, id)),
+                    _ => None,
+                }));
+            } else {
                 self.db
                     .run("INSERT OR REPLACE INTO ops VALUES (?, ?, ?, ?, ?)", params![device, op.uid, batch, self.now, status.as_str()])?;
             }
