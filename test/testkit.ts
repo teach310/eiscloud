@@ -15,7 +15,17 @@ export interface Outside {
   now: number;
   /** 乱数の状態。null なら、本物の乱数 */
   random: { state: number } | null;
+  /** ディスクの空き。なければ、いくらでもある */
+  free?: number;
 }
+export interface FileOptions {
+  /** ファイルを置くフォルダ */
+  files: string;
+  limit?: number;
+  minFree?: number;
+}
+/** 部分の大きさ。小さなファイルでも、いくつにも分かれるようにする */
+export const PART = 8;
 type Row = Record<string, string | number | null>;
 type Arg = string | number | null;
 
@@ -74,13 +84,13 @@ export class Server {
   readonly #world = worlds++;
   readonly #outside: Outside;
 
-  constructor(path: string, outside: Outside) {
+  constructor(path: string, outside: Outside, files: FileOptions) {
     this.#outside = outside;
-    this.#ask('open', { path });
+    this.#ask('open', { path, limit: 1e9, minFree: 0, part: PART, ...files });
   }
   #send(op: string, more: object, body: Buffer = Buffer.alloc(0)): { status: number; text: string } {
-    const { now, random } = this.#outside;
-    const header = { op, world: this.#world, now, random: random?.state ?? null, pageRows: LIMITS.pageRows, ...more };
+    const { now, random, free } = this.#outside;
+    const header = { op, world: this.#world, now, random: random?.state ?? null, ...(free === undefined ? {} : { free }), pageRows: LIMITS.pageRows, ...more };
     const r = (pipe ??= new Pipe()).ask(header, body);
     if (random) random.state = r.random;
     return r;
@@ -94,6 +104,14 @@ export class Server {
   call(path: string, authorization: string | null, body: Buffer): { status: number; text: string } {
     const r = this.#send('call', { path, authorization }, body);
     return r.status === 1 ? { status: 500, text: '{"error":"internal"}' } : r;
+  }
+  /** ファイルの1つの部分を送る */
+  part(authorization: string | null, h: { group: string; id: string; n: number; hash: string }, body: Buffer): { status: number; text: string } {
+    return this.#send('part', { authorization, ...h }, body);
+  }
+  /** ファイルを受け取る。中身は16進の文字 */
+  file(authorization: string | null, h: { group: string; id: string; hash: string }): { status: number; text: string } {
+    return this.#send('get', { authorization, ...h });
   }
   readonly db = {
     all: <T = Row>(sql: string, ...args: Arg[]): T[] => this.#ask('sql', { sql, args }),

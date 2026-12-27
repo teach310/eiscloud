@@ -31,6 +31,12 @@ test('「自分だけ」のデータは、中身も ID もサービス名も、�
   await phone.remove(g, 'item-secret');
   await phone.put(g, 'item-second', 'SECRET3');
   await phone.sync();
+  // ファイルの ID、大きさ、ハッシュも、手がかりになる
+  const file = await phone.cloud.addFile(g, new Blob(['x'.repeat(987)]));
+  await phone.cloud.write((x) => x.put(g, 'item-file', 'SECRET4', [file]));
+  await phone.cloud.sendFiles();
+  await phone.sync();
+  const { hash } = w.app.db.get<{ hash: string }>('SELECT hash FROM files WHERE done = 1')!;
   await other.sync();
   const ghost = `${one}.${'0'.repeat(32)}`;
   // ID を知っていて問い合わせても、存在しない場合とまったく同じ返事になる
@@ -49,7 +55,7 @@ test('「自分だけ」のデータは、中身も ID もサービス名も、�
   };
   assert.deepEqual(await ask(g, 'item-second'), await ask(ghost, 'item-second'));
   await other.cloud.trash();
-  assertNever(w, two, ['SECRET', 'item-', 'diary', g]);
+  assertNever(w, two, ['SECRET', 'item-', 'diary', g, file, hash, '"size":987']);
   w.end();
 });
 const keyOf = (d: Device): string => d.key;

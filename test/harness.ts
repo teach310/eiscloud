@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Cloud, type CloudOptions } from '../src/client/index.ts';
 import { MemoryStore, type Store } from '../src/client/store.ts';
-import { type Outside, Server, secureRandom } from './testkit.ts';
+import type { FileTransport } from '../src/client/index.ts';
+import { type Outside, PART, Server, secureRandom } from './testkit.ts';
 
 export const MIN = 60_000;
 export const DAY = 24 * 60 * MIN;
@@ -16,6 +17,11 @@ export class World implements Outside {
   now = Date.UTC(2030, 0, 1);
   app: Server;
   readonly random: Random | null;
+  /** ディスクの空き */
+  free?: number;
+  limits: { limit?: number; minFree?: number } = {};
+  /** ファイルの置き場所。なければ dir の中の files */
+  filesDir: string | null = null;
   /** 人ごとの、サーバーからの返事の生の文字列 */
   readonly replies: { person: string; path: string; text: string }[] = [];
   /** サーバーの中の失敗（500）。通信の失敗として見えなくならないように、最後にまとめて見る */
@@ -29,7 +35,7 @@ export class World implements Outside {
     this.app = this.#open(':memory:');
   }
   #open(path: string): Server {
-    return new Server(path, this);
+    return new Server(path, this, { files: this.filesDir ?? join(this.dir, 'files'), ...this.limits });
   }
   bytes(size: number): Buffer {
     return this.random ? this.random.bytes(size) : secureRandom(size);
@@ -50,6 +56,22 @@ export class World implements Outside {
       this.#people.set(key, person);
     } else if (status !== 401) this.replies.push({ person: this.#people.get(key!)!, path, text });
     return { status, body: reply };
+  }
+  part(key: string, info: { group: string; id: string; n: number; hash: string }, body: Buffer): { status: number; body: unknown } {
+    const { status, text } = this.app.part(`Bearer ${key}`, info, body);
+    if (status === 1) this.failures.push('part');
+    if (status !== 401) this.replies.push({ person: this.#people.get(key)!, path: '/v1/files/part', text });
+    return { status: status === 1 ? 500 : status, body: status === 1 ? {} : JSON.parse(text) };
+  }
+  /** 受け取れたファイルを、そのたびに見る */
+  onFile: ((person: string, id: string, bytes: Buffer) => void) | null = null;
+  getFile(key: string, file: { group: string; id: string; hash: string }): { status: number; bytes: Buffer | null } {
+    const { status, text } = this.app.file(`Bearer ${key}`, file);
+    if (status === 1) this.failures.push('get');
+    if (status !== 200) return { status: status === 1 ? 500 : status, bytes: null };
+    const bytes = Buffer.from(text, 'hex');
+    this.onFile?.(this.#people.get(key)!, file.id, bytes);
+    return { status, bytes };
   }
   backup(): string {
     const to = this.file();
@@ -114,9 +136,38 @@ export class Device {
         await this.afterReply?.();
         return reply;
       },
+      files: this.files,
+      partBytes: PART,
       ...this.#options,
     });
   }
+  /** ファイルの中身の通り道。ほかの通信と同じ失敗をする */
+  readonly files: FileTransport = {
+    send: async (key, { group, id, part, hash }, body, onSent) => {
+      const fault = this.offline ? 'drop_request' : this.fault();
+      if (fault === 'drop_request') throw new Error('offline');
+      const reply = this.world.part(key, { group, id, n: part, hash }, Buffer.from(await body.arrayBuffer()));
+      if (fault === 'drop_reply') throw new Error('offline');
+      onSent(body.size);
+      return reply;
+    },
+    receive: async (key, file, from) => {
+      const fault = this.offline ? 'drop_request' : this.fault();
+      if (fault === 'drop_request') throw new Error('offline');
+      const { status, bytes } = this.world.getFile(key, file);
+      if (!bytes) return { status, body: null };
+      return {
+        status,
+        body: (async function* () {
+          // 途中で切れることもある
+          const rest = bytes.subarray(from);
+          yield new Uint8Array(rest.subarray(0, rest.length / 2));
+          if (fault === 'drop_reply') throw new Error('offline');
+          yield new Uint8Array(rest.subarray(rest.length / 2));
+        })(),
+      };
+    },
+  };
   async register(): Promise<void> {
     await this.cloud.register(this.world.app.accounts.issueCode(this.person)!.code, 'test');
   }
