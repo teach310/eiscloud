@@ -944,3 +944,64 @@ test('控えから戻したあと、どの版も使っていないと言われ�
   assert.deepEqual([await state(other), whole()], [[], 1]);
   w.end();
 });
+
+test('たくさんのファイルを同時に開いても、6つずつ受け取り、混んでいると断られたら待ってやり直す', async () => {
+  const { w, phone, mac } = await family();
+  const g = await phone.create('things', 'private');
+  const ids: string[] = [];
+  for (let i = 0; i < 20; i++) ids.push(await attach(phone, g, `a${i}`, `photo ${i}`));
+  await send(phone);
+  await mac.sync();
+  const receive = mac.files.receive;
+  let [now, most, busy] = [0, 0, 3];
+  mac.files.receive = async (...args) => {
+    most = Math.max(most, ++now);
+    try {
+      await new Promise((done) => setTimeout(done, 2));
+      return busy-- > 0 ? { status: 503, body: null } : await receive(...args);
+    } finally {
+      now--;
+    }
+  };
+  // 待っている間に止めたものは、受け取らず、ほかの順番を止めない
+  const stop = new AbortController();
+  const stopped = ids.pop()!;
+  const all = ids.map((id) => open(mac, g, id));
+  const cancelled = mac.cloud.openFile(g, stopped, { signal: stop.signal });
+  await new Promise((done) => setTimeout(done, 1));
+  stop.abort();
+  await assert.rejects(cancelled, code('offline'));
+  assert.deepEqual(await Promise.all(all), ids.map((_, i) => `photo ${i}`));
+  assert.equal(most, 6);
+  assert.equal(await open(mac, g, stopped), 'photo 19');
+  w.end();
+});
+
+test('置き場がいっぱいで送り直せないファイルを使う書き込みは、取りやめられる。中身は端末に残る', async () => {
+  const { w, phone } = await family();
+  const g = await phone.create('things', 'private');
+  const id = await attach(phone, g, 'a', TEXT);
+  await send(phone);
+  await phone.put(g, 'a', 'no file');
+  await phone.sync();
+  for (let i = 0; i < 2; i++) {
+    w.now += 31 * DAY;
+    w.app.room.sweep();
+  }
+  w.limits = { limit: 3 };
+  w.restore(w.backup());
+  await phone.cloud.write((x) => x.put(g, 'a', 'again', [id]));
+  await send(phone);
+  await phone.put(g, 'a', 'next');
+  await phone.share(g, 'family');
+  await send(phone);
+  assert.ok((await phone.cloud.pendingCount()) > 0);
+  assert.equal((await phone.cloud.files())[0]!.error, 'full');
+  assert.equal(await phone.cloud.stopFile(g, id), true);
+  await send(phone);
+  assert.deepEqual([await phone.cloud.pendingCount(), await phone.cloud.held(), await phone.view()], [0, [], { [`${g}/a`]: 'next' }]);
+  assert.equal(await open(phone, g, id), TEXT);
+  assert.equal(await phone.cloud.stopFile(g, id), true); // もう、ただの「まだ送っていないファイル」
+  await assert.rejects(open(phone, g, id), code('no_file'));
+  w.end();
+});

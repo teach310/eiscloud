@@ -44,6 +44,10 @@ const LEASE_MS = 15_000;
 /** 使う変更がないまま、送らずに残っているファイルを捨てるまで */
 const UNUSED_MS = 7 * 24 * 60 * 60 * 1000;
 const RETRIES = 5;
+/** 同時に受け取る数。サーバーが1台の端末のために持つ量には上限がある */
+const RECEIVING = 6;
+/** 混んでいると断られたときに、やり直すまで。毎回2倍にする */
+const BUSY_MS = 500;
 
 const utf8 = new TextEncoder();
 const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
@@ -79,6 +83,9 @@ export class FileRoom {
   #sending: Promise<boolean> | null = null;
   /** いま送っているファイルと、いまの部分のうち送れた量 */
   #active: { k: string; bytes: number; stop: AbortController } | null = null;
+  /** 受け取り始められる残りの数と、順番を待っているもの */
+  #slots = RECEIVING;
+  readonly #queue = new Set<() => void>();
   readonly #receiving = new Map<string, { result: Promise<Blob>; done: number; size: number; watchers: Set<(done: number, size: number) => void> }>();
 
   constructor(host: Host) {
@@ -399,11 +406,11 @@ export class FileRoom {
       const now = { done: 0, size: ref.size, watchers: new Set<(done: number, size: number) => void>(), result: null as unknown as Promise<Blob> };
       const stop = new AbortController();
       o.signal?.addEventListener('abort', () => stop.abort());
-      now.result = this.#receive(key, group, ref, stop.signal, (done) => {
+      now.result = this.#inTurn(stop.signal, () => this.#receive(key, group, ref, stop.signal, (done) => {
         now.done = done;
         for (const watch of now.watchers) watch(done, ref.size);
         this.#host.emit();
-      }).finally(() => this.#receiving.delete(k));
+      })).finally(() => this.#receiving.delete(k));
       this.#receiving.set(k, (going = now));
     }
     const { watchers } = going;
@@ -412,6 +419,34 @@ export class FileRoom {
       return await going.result;
     } finally {
       if (o.onProgress) watchers.delete(o.onProgress);
+    }
+  }
+  /** 同時に受け取る数を絞る。待っている間に止めたら、つながらないときと同じに終わる */
+  async #inTurn<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+    if (this.#slots > 0) this.#slots--;
+    else {
+      await new Promise<void>((go, fail) => {
+        const start = (): void => {
+          signal.removeEventListener('abort', stop);
+          go();
+        };
+        const stop = (): void => {
+          this.#queue.delete(start);
+          fail(new CloudError('offline'));
+        };
+        if (signal.aborted) return stop();
+        signal.addEventListener('abort', stop, { once: true });
+        this.#queue.add(start);
+      });
+    }
+    try {
+      return await fn();
+    } finally {
+      const [next] = this.#queue;
+      if (next) {
+        this.#queue.delete(next);
+        next();
+      } else this.#slots++;
     }
   }
   async #receive(key: string, group: string, ref: FileRef, signal: AbortSignal, onProgress: (done: number) => void): Promise<Blob> {
@@ -461,9 +496,14 @@ export class FileRoom {
     };
 
     if (done < ref.size) {
-      const res = await this.#host.transport.receive(key, { group, id: ref.id, hash: ref.hash }, done, signal).catch(() => {
+      const ask = () => this.#host.transport.receive(key, { group, id: ref.id, hash: ref.hash }, done, signal).catch(() => {
         throw new CloudError('offline');
       });
+      let res = await ask();
+      for (let n = 0; res.status === 503 && n < RETRIES; n++) {
+        await pause(BUSY_MS * 2 ** n * (0.5 + Math.random() / 2));
+        res = await ask();
+      }
       if (!res.body) throw statusError(res.status);
       let chunks: Uint8Array<ArrayBuffer>[] = [];
       let size = 0;
