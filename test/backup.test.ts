@@ -788,3 +788,42 @@ test('時計が1度おかしくなっても、日ごとと週ごとの控えは�
     w.end();
   }
 });
+
+test('消した件に、書き直す前の版が生き返ったあと、消す前の控えに戻すと、控えの版がいまの版になり、生き返った版はファイルごと履歴から戻せる', async () => {
+  const w = new World();
+  w.restore(w.backup());
+  const [first, to] = [join(w.dir, 'first'), join(w.dir, 'to')];
+  mkdirSync(first);
+  mkdirSync(to);
+  const p = w.person('one');
+  const [phone, old] = [await w.device(p), await w.device(p)];
+  const back = (at: string) => { const places = w.places(at); w.app.close(); assert.equal(tool.restore(places).error, null); w.reopen(); };
+  const g = await phone.create('notes', 'private');
+  await all(phone);
+  assert.ok(tool.backup(w.places(first), { new: true }).ok);
+  const id = await phone.cloud.addFile(g, new Blob(['Aのファイル']));
+  await phone.cloud.write((x) => x.put(g, 'a', 'A', [id]));
+  await all(phone, old);
+  const born = () => w.app.db.get<{ data: string; born: number }>('SELECT data, born FROM items');
+  const made = born();
+  await phone.put(g, 'a', 'B');
+  await all(phone);
+  back(first); // 履歴の A が失われ、phone から B だけが戻る
+  await all(phone);
+  assert.ok(tool.backup(w.places(to), { new: true }).ok);
+  await phone.remove(g, 'a');
+  await all(phone);
+  await all(old, phone);
+  assert.deepEqual([await phone.view('notes'), await old.view('notes')], [{ [`${g}/a`]: 'A' }, { [`${g}/a`]: 'A' }]);
+  assert.deepEqual(born(), made, '生き返っても、いまの版になったときの番号は変わらない');
+  back(to);
+  await all(old, phone, old);
+  assert.deepEqual([await phone.view('notes'), await old.view('notes')], [{ [`${g}/a`]: 'B' }, { [`${g}/a`]: 'B' }]);
+  const { versions } = await phone.cloud.history(g, 'a');
+  assert.deepEqual(versions.map((v) => [v.data, v.lost, v.files?.map((f) => [f.id, f.missing])]), [['A', true, [[id, false]]]]);
+  await phone.cloud.restore(versions[0]!, 'private');
+  await all(phone, old);
+  assert.deepEqual(await old.view('notes'), { [`${g}/a`]: 'A' });
+  assert.equal(await (await old.cloud.openFile(g, id)).text(), 'Aのファイル');
+  w.end();
+});
