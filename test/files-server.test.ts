@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync } from 'node:fs';
 import { type IncomingMessage, request } from 'node:http';
 import { type Socket, connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -184,6 +184,35 @@ test('どこで強制終了しても、「預かった」と返したファイ�
   assert.equal(whole.reduce((a, b) => a + b, 0), used);
   assert.deepEqual(readdirSync(join(s.files, 'part')), []);
   await kill(child, 'SIGTERM');
+});
+
+test('名前を変えたあと、記録する前に止まっても、送り直さずに預かれて、使っている量は2重にならない', async () => {
+  for (const how of ['尋ねる', '終わらせる'] as const) {
+    const s = await start();
+    const key = await s.join(s.owner);
+    await s.sync(key, { uid: 'g', kind: 'group', group: s.group, service: 'things' });
+    const [at, all] = [{ group: s.group, id: id(1) }, randomBytes(PART + 10)];
+    const hash = hashOf(all);
+    const begin = { ...at, size: all.length, hash, lost: null };
+    assert.equal((await s.post('/v1/files/begin', key, begin)).status, 200);
+    for (const [n, piece] of pieces(all).entries()) assert.equal(await s.part(key, at, n, piece), 200);
+    await kill(s.child, 'SIGKILL');
+    // ここまでで止まったのと同じ形にする：ディスクの名前だけが、もう変わっている
+    const [part] = readdirSync(join(s.files, 'part')) as [string];
+    renameSync(join(s.files, 'part', part), join(s.files, 'whole', sha(`${s.group}\n${s.owner}\n${at.id}\n${all.length}\n${hash}`).slice(0, 32)));
+
+    const { child } = await serve(s.db, Number(new URL(s.url).port), ENV);
+    const r = how === '尋ねる' ? await s.post('/v1/files/begin', key, begin) : await s.post('/v1/files/finish', key, { ...at, hash });
+    if (how === '尋ねる') assert.deepEqual([r.status, r.body], [200, { done: true, have: [] }]);
+    else assert.deepEqual([r.status, r.body], [409, { error: 'incomplete' }]); // 端末は、このあと尋ね直す
+    if (how === '終わらせる') assert.equal((await s.post('/v1/files/begin', key, begin)).body['done'], true);
+    assert.equal((await s.post('/v1/files/usage', key, {})).body['used'], all.length, how);
+    assert.deepEqual(side(s.db).all('SELECT * FROM strays'), []);
+    // 中身は、そのまま残っている
+    assert.deepEqual(await s.sync(key, { uid: 'p', kind: 'put', group: s.group, id: 'x', scope: 'private', data: 1, files: [at.id] }), ['ok']);
+    assert.ok(Buffer.from(await (await s.get(key, at, hash)).arrayBuffer()).equals(all));
+    await kill(child, 'SIGTERM');
+  }
 });
 
 /** 本文を、こちらの好きな速さで送る */

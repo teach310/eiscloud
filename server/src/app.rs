@@ -248,7 +248,7 @@ impl App {
                 match read() {
                     Some((token, groups, items)) => match self.room.recover(self.file_desk(), &me, &token, &groups, &items)? {
                         room::Done { body: None, .. } => return Ok(Reply::error(409, "not_rewound")),
-                        done => return Ok(finish(done)),
+                        done => return Ok(Reply { tidy: self.file_desk().has_due()?, ..finish(done) }),
                     },
                     None => None,
                 }
@@ -330,7 +330,7 @@ impl App {
         let Some((key, size, hash, lost, ask)) = read() else { return Ok(Reply::bad_request()) };
         let lost = lost.map_or(Ok(false), |t| self.room.is_lost(self.file_desk(), me, &t))?;
         Ok(match self.db.tx(|| self.file_desk().begin(me, &key, size, hash.as_deref(), lost, ask))? {
-            Begin::Done => Reply::ok(r#"{"done":true,"have":[]}"#.into()),
+            Begin::Done => Reply { tidy: self.file_desk().has_due()?, ..Reply::ok(r#"{"done":true,"have":[]}"#.into()) },
             Begin::Send { have } => {
                 let have = join(&have, |(from, to), out| {
                     let _ = write!(out, "[{from},{to}]");
@@ -368,7 +368,7 @@ impl App {
         let Some((key, hash)) = read() else { return Ok(Err(Reply::bad_request())) };
         Ok(match self.db.tx(|| self.file_desk().finish(&me, &key, &hash))? {
             Finish::Move(plan) => Ok(plan),
-            Finish::Done => Err(Reply::ok("{}".into())),
+            Finish::Done => Err(Reply { tidy: self.file_desk().has_due()?, ..Reply::ok("{}".into()) }),
             Finish::NotFound => Err(Reply::not_found()),
             Finish::Incomplete => Err(Reply::error(409, "incomplete")),
             Finish::Differs => Err(Reply::differs()),
