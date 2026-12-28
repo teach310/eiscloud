@@ -1,7 +1,11 @@
 #!/bin/bash
 # deploy/README.md の手順で、本当に置いて動かす。機械に利用者やユニットを足すので、使い捨ての機械（CI）だけで動かす
-set -euo pipefail
-[ "${GITHUB_ACTIONS:-}" = true ] || { echo 'CI のほかでは動かしません' >&2; exit 2; }
+set -Eeuo pipefail
+# 手元で環境変数を付けたときと、自分の機械を CI の実行役にしたときにも、動かさない
+if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || id eiscloud >/dev/null 2>&1 || [ -e /var/lib/eiscloud ] || [ -e /etc/eiscloud ]; then
+  echo 'CI の使い捨ての機械のほかでは動かしません' >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 BUILT=${1:?実行ファイル}
 URL=http://127.0.0.9:8787/v1/sync
@@ -30,16 +34,54 @@ tries() { sudo cat /run/eiscloud-after | wc -l; }
 cleaned() { for _ in $(seq 50); do [ "$(tries)" -lt "$1" ] || break; sleep 0.1; done; same "$(tries)" "$1"; }
 state() { sudo cat /var/lib/eiscloud-backup/state; }
 
+# 手順の 1 から 5。はじめて置くときも、別の機械に戻すときも、同じものを通す
+put_server() {
+  sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin eiscloud
+  sudo install -d -m 755 /etc/eiscloud
+  sudo install -d -m 700 -o eiscloud -g eiscloud /etc/eiscloud/key
+  sudo install -d -m 755 $TO
+  sudo install -m 755 "$BUILT" /usr/local/bin/eiscloud
+  units
+  sudo systemctl enable --now eiscloud
+  answers
+  sudo cp -p /usr/local/bin/eiscloud /usr/local/bin/eiscloud.good
+}
+put_home() {
+  # 別の機械の共有の代わり
+  sudo install -d -m 700 $SHARE
+  sudo chown -R eiscloud:eiscloud $SHARE
+  sudo install -m 700 $HOOKS/before /etc/eiscloud/before
+  sudo install -m 700 $HOOKS/after /etc/eiscloud/after
+  sudo install -m 750 -g eiscloud $HOOKS/notify /etc/eiscloud/notify
+}
+restore() {
+  no systemctl is-active eiscloud-backup
+  sudo systemctl stop eiscloud-backup.timer eiscloud-backup-watch.timer eiscloud
+  mode stopped
+  sudo /etc/eiscloud/before
+  eis backups $TO
+  eis restore $TO
+  sudo /etc/eiscloud/after
+  sudo systemctl enable --now eiscloud eiscloud-backup.timer eiscloud-backup-watch.timer
+  mode ok
+  answers
+}
+nightly() {
+  go eiscloud-backup-watch
+  told 'failed eiscloud の控えが、まだ一度も取れていません'
+  ran=$(tries)
+  go eiscloud-backup
+  same "$(state)" ok
+  cleaned $((ran + 1))
+  no mountpoint -q $TO
+  go eiscloud-backup-watch
+  told 'recovered eiscloud の控えが、また取れるようになりました'
+  sudo systemctl enable --now eiscloud-backup.timer eiscloud-backup-watch.timer
+  same "$(systemctl is-enabled eiscloud eiscloud-backup.timer eiscloud-backup-watch.timer | sort -u)" enabled
+}
+
 say 'サーバーを置く'
-sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin eiscloud
-sudo install -d -m 755 /etc/eiscloud
-sudo install -d -m 700 -o eiscloud -g eiscloud /etc/eiscloud/key
-sudo install -d -m 755 $TO
-sudo install -m 755 "$BUILT" /usr/local/bin/eiscloud
-units
-sudo systemctl enable --now eiscloud
-answers
-eis code "$(eis person add まえからの人 --admin)" >/dev/null
+put_server
 
 say '権限'
 pid=$(systemctl show -P MainPID eiscloud)
@@ -72,16 +114,31 @@ ExecStart=/bin/sh -c 'curl -s -m 5 -X POST http://127.0.0.9:8787/v1/sync | grep 
 ExecStart=/bin/sh -c '! curl -s -m 5 -o /dev/null http://127.0.0.1:9999/'
 UNIT
 sudo systemctl daemon-reload
+denied() { systemctl show -P IPAddressDeny "$1" | tr ' ' '\n' | sort | xargs; }
+same "$(denied relay-try)" '127.0.0.1/32 ::1/128'
+same "$(systemctl show -P IPAddressAllow relay-try)" ''
+same "$(systemctl show -P DropInPaths eiscloud)" ''
 sudo systemctl start relay-try
 # 付けなければ届く。上の失敗が、ほかの理由ではないこと
 sudo rm -r /etc/systemd/system/relay-try.service.d
 sudo systemctl daemon-reload
 no sudo systemctl start relay-try
 kill $other
+# 間違えて eiscloud.service に付けると、動きは変わらないが、確認のコマンドで分かる
+sudo install -D -m 644 deploy/relay.conf /etc/systemd/system/eiscloud.service.d/eiscloud.conf
+sudo systemctl daemon-reload
+sudo systemctl restart eiscloud
+answers
+systemctl show -P DropInPaths eiscloud | grep -F eiscloud.service.d/eiscloud.conf
+sudo rm -r /etc/systemd/system/eiscloud.service.d
+sudo systemctl daemon-reload
+sudo systemctl restart eiscloud
+answers
+pid=$(systemctl show -P MainPID eiscloud)
 
 say '家に合わせて書くもの'
-sudo install -d -m 700 -o eiscloud -g eiscloud $SHARE
-sudo install -m 700 /dev/stdin /etc/eiscloud/before <<END
+HOOKS=$(mktemp -d)
+cat >$HOOKS/before <<END
 #!/bin/sh
 case \$(cat $MODE) in
   asleep) exit 1 ;;
@@ -91,18 +148,18 @@ case \$(cat $MODE) in
 esac
 mount --bind $SHARE $TO
 END
-sudo install -m 700 /dev/stdin /etc/eiscloud/after <<END
+cat >$HOOKS/after <<END
 #!/bin/sh
 echo after >>/run/eiscloud-after
 ! mountpoint -q $TO || umount $TO
 END
-sudo install -m 750 -g eiscloud /dev/stdin /etc/eiscloud/notify <<'END'
+cat >$HOOKS/notify <<'END'
 #!/bin/sh
 # 通知のコマンドからは、データも鍵も見えない
 for at in /var/lib/eiscloud /etc/eiscloud/key; do ! ls $at >/dev/null 2>&1 || exit 1; done
 printf '%s %s\n' "$1" "$2" >>/var/lib/eiscloud-backup/sent
 END
-sudo systemctl daemon-reload
+put_home
 mode ok
 
 say '鍵と、はじめての控え'
@@ -110,8 +167,7 @@ eis backup-key new
 sudo touch /run/eiscloud-after
 inside 'ls /var/lib/eiscloud' >/dev/null
 no inside 'cat /etc/eiscloud/key/backup.key 2>/dev/null'
-go eiscloud-backup-watch
-told 'failed eiscloud の控えが、まだ一度も取れていません'
+eis code "$(eis person add まえからの人 --admin)" >/dev/null
 no eis backup $TO --new
 same "$(ls -A $TO)" ''
 sudo /etc/eiscloud/before
@@ -119,14 +175,8 @@ mountpoint $TO
 eis backup $TO --new
 sudo cat /etc/eiscloud/key/backup.key | eis backup-key check $TO
 sudo /etc/eiscloud/after
-ran=$(tries)
-go eiscloud-backup
-same "$(state)" ok
-cleaned $((ran + 1))
-no mountpoint -q $TO
-go eiscloud-backup-watch
-told 'recovered eiscloud の控えが、また取れるようになりました'
-sudo systemctl enable --now eiscloud-backup.timer eiscloud-backup-watch.timer
+say '毎晩の控えと通知'
+nightly
 
 say 'つながっていないとき'
 for how in asleep nothing; do
@@ -147,45 +197,40 @@ told 'recovered eiscloud の控えが、また取れるようになりました'
 answers
 
 say '更新し、前のものに戻す'
-sudo cp -p /usr/local/bin/eiscloud /usr/local/bin/eiscloud.old
 sudo install -m 755 "$BUILT" /usr/local/bin/eiscloud
 units
 sudo systemctl restart eiscloud
 answers
-sudo install -m 755 /usr/local/bin/eiscloud.old /usr/local/bin/eiscloud
+sudo cp -p /usr/local/bin/eiscloud /usr/local/bin/eiscloud.good
+# 動かない版を置いてしまい、やり直しても、最後に動いた版が残っている
+sudo install -m 755 /bin/false /usr/local/bin/eiscloud
+sudo systemctl restart eiscloud || true
+no curl -s -m 5 -X POST $URL
+sudo install -m 755 /usr/local/bin/eiscloud.good /usr/local/bin/eiscloud
 sudo systemctl restart eiscloud
 answers
 
 say '控えから戻す'
 eis person add あとからの人 >/dev/null
-sudo systemctl stop eiscloud-backup.timer eiscloud-backup-watch.timer eiscloud
-mode stopped
-sudo /etc/eiscloud/before
-eis backups $TO
-eis restore $TO
-sudo /etc/eiscloud/after
-sudo systemctl start eiscloud eiscloud-backup.timer eiscloud-backup-watch.timer
-answers
+restore
 eis person list | grep -q まえからの人
 same "$(eis person list | wc -l)" 1
 
-say '新しい機械に、写した鍵で戻す'
+say '別の機械に、写した鍵で戻す'
 key=$(sudo cat /etc/eiscloud/key/backup.key)
-sudo systemctl stop eiscloud-backup.timer eiscloud-backup-watch.timer eiscloud
-sudo rm -rf /var/lib/eiscloud /var/lib/eiscloud-backup /etc/eiscloud/key/backup.key
-sudo systemctl start eiscloud
-answers
+no mountpoint -q $TO
+# 置いたものを全部消して、何もない機械にする。残るのは、控えと、写した鍵だけ
+sudo systemctl disable --now eiscloud-backup.timer eiscloud-backup-watch.timer eiscloud
+sudo rm -rf /etc/systemd/system/eiscloud* /usr/local/bin/eiscloud* /usr/local/lib/eiscloud /etc/eiscloud /var/lib/eiscloud /var/lib/eiscloud-backup $TO
+sudo systemctl daemon-reload
+sudo userdel eiscloud
+put_server
 same "$(eis person list | wc -l)" 0
-sudo systemctl stop eiscloud
+put_home
 sudo -u eiscloud sh -c 'umask 077; cat >/etc/eiscloud/key/backup.key' <<<"$key"
-sudo /etc/eiscloud/before
-eis restore $TO
-sudo /etc/eiscloud/after
-sudo systemctl start eiscloud
-answers
-same "$(eis person list | wc -l)" 1
-go eiscloud-backup
-same "$(state)" ok
+restore
+eis person list | grep -q まえからの人
+nightly
 
 say '止める'
 sudo systemctl disable --now eiscloud-backup.timer eiscloud-backup-watch.timer eiscloud

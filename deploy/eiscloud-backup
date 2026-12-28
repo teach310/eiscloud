@@ -6,8 +6,10 @@
 #
 # EISCLOUD_BACKUP_STATE のフォルダに残すもの
 #   state  一番新しい回の結果。ok か、失敗の種類
+#   ran_at 最後に控えを始めた時刻（秒）
 #   ok_at  最後に取れた時刻（秒）
 #   told   いま続いている失敗のうち、もう通知した種類。取れるようになったと伝えたら消す
+#   told_at 最後に失敗を通知した時刻（秒）
 set -eu
 umask 077
 dir=${EISCLOUD_BACKUP_STATE:?}
@@ -15,13 +17,18 @@ dir=${EISCLOUD_BACKUP_STATE:?}
 get() { cat "$dir/$1" 2>/dev/null || :; }
 # 途中で止まっても、書きかけが残らないように置く
 put() {
-  printf '%s\n' "$2" >"$dir/$1.part"
-  sync "$dir/$1.part"
-  mv -f "$dir/$1.part" "$dir/$1"
+  printf '%s\n' "$2" >"$dir/$1.part" && sync "$dir/$1.part" && mv -f "$dir/$1.part" "$dir/$1"
+}
+now=$(date +%s)
+# その時刻から、$2 秒より長くたったか。読めない時刻と、1日より先の時刻（時計がおかしかったときのもの）は、たったほうに数える
+past() {
+  case $1 in '' | *[!0-9]*) return 0 ;; esac
+  [ $((now - $1)) -gt "$2" ] || [ $(($1 - now)) -gt 86400 ]
 }
 
 run() {
-  put state not_finished
+  # 記録できなくても（ディスクがいっぱいなど）、控えは取ってみる
+  { put ran_at "$now" && put state not_finished; } || echo '控えの記録を書けません' >&2
   code=0
   out=$("${EISCLOUD_BIN:-/usr/local/bin/eiscloud}" backup "$1") || code=$?
   printf '%s\n' "$out"
@@ -47,24 +54,23 @@ notify() {
 }
 
 watch() {
-  days=${EISCLOUD_BACKUP_LATE_DAYS:-3}
-  case $days in '' | *[!0-9]*) echo 'EISCLOUD_BACKUP_LATE_DAYS が正しくありません' >&2; return 1 ;; esac
-  now=$(date +%s)
+  late=${EISCLOUD_BACKUP_LATE_DAYS:-3}
+  remind=${EISCLOUD_BACKUP_REMIND_DAYS:-7}
+  case $late$remind in *[!0-9]*) echo '日数の設定が正しくありません' >&2; return 1 ;; esac
   state=$(get state)
-  ok_at=$(get ok_at)
-  case $ok_at in *[!0-9]*) ok_at= ;; esac
   told=$(get told)
 
-  if [ -z "$state" ] || [ "$state" = ok ]; then
-    if [ -z "$ok_at" ]; then
-      state=never
-    # 1日より先の時刻は、時計がおかしかったときのもの。いつ取れたのか分からないので、取れていないほうに数える
-    elif [ $((now - ok_at)) -gt $((days * 86400)) ] || [ $((ok_at - now)) -gt 86400 ]; then
-      state=late
-    else
-      state=ok
-    fi
-  fi
+  case $state in
+    '' | ok)
+      if [ -z "$(get ok_at)" ]; then state=never
+      elif past "$(get ok_at)" $((late * 86400)); then state=late
+      else state=ok
+      fi ;;
+    # 失敗したまま、控えが動かなくなった。記録は、そのあと変わらない
+    *) if past "$(get ran_at)" $((late * 86400)); then state=stopped
+      else case $state in *[!A-Za-z0-9_:]*) state=crashed ;; esac
+      fi ;;
+  esac
 
   if [ "$state" = ok ]; then
     [ -n "$told" ] || return 0
@@ -73,19 +79,24 @@ watch() {
     return 0
   fi
 
-  # 失敗を通知したあとで、日数も過ぎたときは、同じことなので鳴らさない
-  case $state in never | late) [ -z "$told" ] || return 0 ;; esac
-  if printf '%s\n' "$told" | grep -qxF -- "$state"; then return 0; fi
+  again=
+  if printf '%s\n' "$told" | grep -qxF -- "$state"; then
+    # 毎日同じ時刻に見るので、少し早くても、その日のうちに伝える
+    past "$(get told_at)" $((remind * 86400 - 3600)) || return 0
+    again='。前にも伝えましたが、まだ直っていません'
+  fi
   case $state in
     never) text='eiscloud の控えが、まだ一度も取れていません' ;;
-    late) text="eiscloud の控えが、${days}日より長く取れていません" ;;
+    late) text="eiscloud の控えが、${late}日より長く取れていません" ;;
+    stopped) text="eiscloud の控えが、失敗したあと、${late}日より長く動いていません" ;;
     not_finished) text='eiscloud の控えが、途中で止まりました' ;;
     crashed) text='eiscloud の控えのコマンドが、結果を出さずに終わりました' ;;
     incomplete) text='eiscloud の控えはできましたが、壊れているか、確認できないものがあります' ;;
     *) text="eiscloud の控えを取れませんでした（$state）" ;;
   esac
-  notify failed "$text"
-  put told "${told:+$told
+  notify failed "$text$again"
+  put told_at "$now"
+  [ -n "$again" ] || put told "${told:+$told
 }$state"
 }
 

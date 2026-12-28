@@ -2,8 +2,9 @@
 # eiscloud-backup.timer が止まっていても気づけるように、別の timer で動かす
 [Unit]
 Description=eiscloud の控えが取れているかを見る
-# 控えを取っている途中なら、終わるのを待つ
-After=eiscloud-backup.service
+# 控えを取っている途中なら、終わるのを待つ。通知を送るので、ネットワークの用意も待つ
+Wants=network-online.target
+After=eiscloud-backup.service network-online.target
 
 [Service]
 Type=oneshot
@@ -13,6 +14,8 @@ Environment=EISCLOUD_BACKUP_STATE=/var/lib/eiscloud-backup
 Environment=EISCLOUD_NOTIFY=/etc/eiscloud/notify
 # 最後に取れてから、この日数を過ぎたら通知する
 Environment=EISCLOUD_BACKUP_LATE_DAYS=3
+# 直らないまま、この日数がたつごとに、もう一度通知する
+Environment=EISCLOUD_BACKUP_REMIND_DAYS=7
 TimeoutStartSec=2min
 MemoryMax=200M
 

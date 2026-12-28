@@ -6,6 +6,9 @@
 [Unit]
 Description=eiscloud の控えの置き場所をつなぐ
 StopWhenUnneeded=yes
+# 止まっていた間の分は、起動してすぐに動く。ネットワークの用意ができるのを待つ
+Wants=network-online.target
+After=network-online.target
 ConditionFileIsExecutable=/etc/eiscloud/before
 
 [Service]

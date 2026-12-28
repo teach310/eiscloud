@@ -99,18 +99,58 @@ test('決めた日数より長く取れていなければ、失敗の記録が�
   p.set('ok_at', String(now + 400 * DAY));
   assert.equal(p.watch().length, 1);
 
-  // 失敗を伝えたあとで日数が過ぎても、もう鳴らさない
+});
+
+test('失敗を伝えたあとで、控えが動かなくなったら、それも伝える。直らなければ、7日ごとにもう一度伝える', () => {
+  const now = Math.floor(Date.now() / 1000);
+  for (const kind of ['not_prepared', 'incomplete']) {
+    const p = place(`c-${kind}`);
+    p.set('state', kind);
+    p.set('ran_at', String(now - DAY));
+    p.set('ok_at', String(now - 9 * DAY));
+    assert.deepEqual([p.watch().length, p.watch().length], [1, 0]);
+    // timer が止まった：記録は、伝えた失敗のまま変わらない
+    p.set('ran_at', String(now - 3 * DAY - 60));
+    const stopped = '2|failed|eiscloud の控えが、失敗したあと、3日より長く動いていません';
+    assert.deepEqual([...p.watch(), ...p.watch()], [stopped]);
+    p.set('told_at', String(now - 6 * DAY));
+    assert.deepEqual(p.watch(), []);
+    for (let n = 0; n < 3; n++) {
+      p.set('told_at', String(now - 7 * DAY + 60));
+      assert.deepEqual([...p.watch(), ...p.watch()], [`${stopped}。前にも伝えましたが、まだ直っていません`]);
+    }
+  }
+  // 毎晩動いていて、同じ失敗が続くとき。何日おきかは変えられる
   const q = place('c');
-  q.set('state', 'stalled');
-  q.set('ok_at', String(now - 2 * DAY));
+  q.night();
   assert.equal(q.watch().length, 1);
-  q.set('ok_at', String(now - 9 * DAY));
-  assert.deepEqual(q.watch(), []);
+  q.set('told_at', String(now - 7 * DAY));
+  assert.deepEqual(q.watch({ EISCLOUD_BACKUP_REMIND_DAYS: '30' }), []);
+  q.night();
+  assert.deepEqual([...q.watch(), ...q.watch()], ['2|failed|eiscloud の控えを取れませんでした（not_prepared）。前にも伝えましたが、まだ直っていません']);
+  assert.deepEqual(q.watch({ EISCLOUD_BACKUP_REMIND_DAYS: 'x' }, 1), []);
+});
+
+test('記録が壊れていても、黙らず、その中身を通知に入れない。記録を書けなくても、控えは取る', async () => {
+  const now = String(Math.floor(Date.now() / 1000));
+  for (const [n, broken] of ['ひみつ / 中身', '\nok', 'a\nb'].entries()) {
+    const p = place(`f${n}`);
+    p.set('state', broken);
+    p.set('ran_at', now);
+    assert.deepEqual([...p.watch(), ...p.watch()], ['2|failed|eiscloud の控えのコマンドが、結果を出さずに終わりました']);
+  }
+  const p = place('f');
+  await begin(p.db);
+  cli(p.db, 'backup', p.to, '--new');
+  const r = p.night({ EISCLOUD_BACKUP_STATE: join(p.root, 'none') });
+  assert.equal((JSON.parse(r.out) as { ok: boolean }).ok, true);
+  assert.notEqual(r.code, 0);
 });
 
 test('通知が届かなかったら、伝えたことにせず、次に試す。通知のコマンドがなければ失敗にする', () => {
   const p = place('d');
   p.set('state', 'stalled');
+  p.set('ran_at', String(Math.floor(Date.now() / 1000)));
   writeFileSync(join(p.root, 'broken'), '');
   assert.deepEqual(p.watch({}, 1), []);
   assert.deepEqual(p.watch({ EISCLOUD_NOTIFY: '' }, 1), []);
