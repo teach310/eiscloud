@@ -129,7 +129,7 @@ class Simulation {
   readonly outOfOrder: string[] = [];
   /** ファイルの置き場所まで、控えの時点に戻したことがある */
   lostDisk = false;
-  /** 最後に控えから戻した時刻と、そのあと30日のうちに使う版が届かず、期限で消えてよいファイルの、ディスクでの名前 */
+  /** 最後に控えから戻した時刻と、そのあと180日のうちに使う版が届かず、期限で消えてよいファイルの、ディスクでの名前 */
   restoredAt = Infinity;
   readonly expired = new Set<string>();
 
@@ -597,10 +597,10 @@ class Simulation {
       assert.equal(results[0]!.status, 'no_file', '見えないファイルを、自分の件に付けられた');
     }
   }
-  /** 控えに記録のないファイルは、戻した日から30日だけ残る（docs/design.md の「片づける」） */
+  /** 控えに記録のないファイルは、戻した日から180日だけ残る（docs/design.md の「片づける」） */
   sweep(): void {
     const { w } = this;
-    if (w.now - this.restoredAt >= 30 * DAY) for (const { name } of w.app.db.all<{ name: string }>('SELECT name FROM strays WHERE whole = 1 AND at <= ?', w.now - 30 * DAY)) this.expired.add(name);
+    if (w.now - this.restoredAt >= 180 * DAY) for (const { name } of w.app.db.all<{ name: string }>('SELECT name FROM strays WHERE whole = 1 AND till <= ?', w.now)) this.expired.add(name);
     w.app.room.sweep();
   }
   /** 期限で消えてよいものか。名前は server/src/files.rs の whole_name と同じ */
@@ -655,7 +655,7 @@ class Simulation {
       }
       d.fault = fault;
     }
-    // 履歴とゴミ箱の版のファイルも、預かったなら取り出せる（中身がないのは、置き場所ごと戻したときと、戻してから30日たったものだけ）
+    // 履歴とゴミ箱の版のファイルも、預かったなら取り出せる（中身がないのは、置き場所ごと戻したときと、戻してから180日たったものだけ）
     const missing = this.w.app.db.all<{ group: string; id: string; size: number; hash: string }>('SELECT group_id AS "group", id, size, hash FROM uses WHERE file IS NULL');
     if (!this.lostDisk) assert.deepEqual(missing.filter((u) => !this.mayExpire(u)), []);
   }

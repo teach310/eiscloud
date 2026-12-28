@@ -146,7 +146,7 @@ impl Disk {
         self.remove(whole, name).map(|()| None)
     }
     /// もうなければ、消えたことにする
-    fn remove(&self, whole: bool, name: &str) -> Result<()> {
+    pub fn remove(&self, whole: bool, name: &str) -> Result<()> {
         match remove_file(self.path(whole, name)) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
             _ => sync_dir(&self.dir.join(if whole { "whole" } else { "part" })),

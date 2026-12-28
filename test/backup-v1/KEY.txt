@@ -1,0 +1,4 @@
+CNMQ-6RVC-DXTP-883M-CNSQ-883B-CNWJ-R83E-DXT2-0R90-EDJP-6WK5-EGGN-7MHM
+
+これは試験用の鍵です。本物の控えには使いません。
+このフォルダは、形を決めたときに作った控えです。作り直さないでください（test/sealed.test.ts）。

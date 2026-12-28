@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use crate::accounts::Caller;
 use crate::crypto::hex;
 use crate::db::{Db, Error, Outside, Result};
-use crate::disk::Listing;
-use crate::protocol::{KEEP_MS, MAX_SAFE, PART_BYTES, UPLOAD_KEEP_MS, owner_of};
+use crate::disk::{Disk, Listing};
+use crate::protocol::{KEEP_MS, MAX_SAFE, PART_BYTES, UPLOAD_KEEP_MS, WAIT_MS, owner_of};
 use crate::room::{group, next};
 
 pub struct Files {
@@ -260,7 +260,7 @@ impl Desk<'_> {
             return Ok(Finish::Done);
         }
         let to = whole_name(key, &me.person, u.size, hash);
-        if self.db.has("SELECT 1 FROM strays WHERE name = ? AND due = 1", [&to])? {
+        if self.db.has("SELECT 1 FROM strays WHERE name = ? AND due > 0", [&to])? {
             return Ok(Finish::Busy);
         }
         Ok(Finish::Move(Plan { n: u.n, from: u.name, to, size: u.size, hash: hash.into(), key: key.clone() }))
@@ -277,7 +277,7 @@ impl Desk<'_> {
             if self.db.has("SELECT 1 FROM files WHERE name = ?", [to])? {
                 return Ok(true);
             }
-            self.db.run("INSERT INTO strays VALUES (?, 1, ?, ?, 0)", params![to, size, now])?;
+            self.db.run("INSERT INTO strays VALUES (?, 1, ?, ?, 0)", params![to, size, now + KEEP_MS])?;
             return Ok(false);
         }
         self.db.run("DELETE FROM parts WHERE file = ?", [n])?;
@@ -430,8 +430,8 @@ impl Desk<'_> {
                     self.db.run("DELETE FROM strays WHERE name = ?", [name])?;
                 }
             }
-            // 「すぐ消す」の途中だったものも、控えから戻したのなら、そのあとで使われていたかもしれない
-            self.db.run("UPDATE strays SET due = 0, at = ? WHERE due = 1 AND whole = 1", [now])?;
+            // 「すぐ消す」の途中だったものも、少し前のデータベースに戻ったのなら、そのあとで使われていたかもしれない
+            self.db.run("UPDATE strays SET due = 0, till = ? WHERE due > 0 AND whole = 1", [now + KEEP_MS])?;
             for (n, name, size, done) in self.db.all("SELECT n, name, size, done FROM files", [], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?))
             })? {
@@ -460,7 +460,7 @@ impl Desk<'_> {
                 for (name, size) in list {
                     if !known(name)? {
                         // 記録のない送りかけは、続きを送れないので消す
-                        self.db.run("INSERT INTO strays VALUES (?, ?, ?, ?, ?)", params![name, whole, size, now, !whole])?;
+                        self.db.run("INSERT INTO strays VALUES (?, ?, ?, ?, ?)", params![name, whole, size, now + WAIT_MS, !whole])?;
                     }
                 }
             }
@@ -495,7 +495,7 @@ impl Desk<'_> {
         )? {
             self.drop_upload(n)?;
         }
-        self.db.run("UPDATE strays SET due = 1 WHERE at <= ?", [now - KEEP_MS])?;
+        self.db.run("UPDATE strays SET due = 1 WHERE due = 0 AND till <= ?", [now])?;
         Ok(())
     }
     /// いますぐディスクから消すもの。消したら removed に渡す
@@ -509,11 +509,42 @@ impl Desk<'_> {
                 self.db.run("DELETE FROM strays WHERE name = ? AND due = 1", [name])?;
             }
             for (name, at) in kept {
-                self.db.run("UPDATE strays SET due = 0, at = ? WHERE name = ?", params![at, name])?;
+                self.db.run("UPDATE strays SET due = 0, till = ? WHERE name = ? AND due = 1", params![at + KEEP_MS, name])?;
             }
             Ok(())
         })
     }
+}
+
+/// 控えから戻したあと、使う件を待っているファイル
+pub struct Waiting {
+    pub files: i64,
+    pub bytes: i64,
+    /// 一番早い期限
+    pub until: Option<i64>,
+}
+pub fn waiting(db: &Db) -> Result<Waiting> {
+    let row = db.get("SELECT count(*), coalesce(sum(size), 0), min(till) FROM strays WHERE whole = 1 AND due = 0", [], |r| {
+        Ok(Waiting { files: r.get(0)?, bytes: r.get(1)?, until: r.get(2)? })
+    })?;
+    Ok(row.unwrap_or(Waiting { files: 0, bytes: 0, until: None }))
+}
+/// 待っているファイルを、期限より前に、人が決めて消す。サーバーが動いていてもよい。返すのは、消した数と量。
+/// 1つずつ、端末にもサーバーの片づけにも取られない形（due = 2）にしてから消すので、途中で止まっても、消したものを「ある」とは言わない
+pub fn drop_waiting(db: &Db, disk: &Disk) -> Result<(i64, i64)> {
+    let (mut files, mut bytes) = (0, 0);
+    for (name, size) in db.all("SELECT name, size FROM strays WHERE whole = 1 AND due = 0 ORDER BY name", [], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        if db.run("UPDATE strays SET due = 2 WHERE name = ? AND due = 0", [&name])? == 0 {
+            continue; // 使う件が見つかったところ
+        }
+        disk.remove(true, &name)?;
+        db.run("DELETE FROM strays WHERE name = ? AND due = 2", [&name])?;
+        files += 1;
+        bytes += size;
+    }
+    Ok((files, bytes))
 }
 
 /// 件や版の返事に足す `,"files":[…]`。使っていなければ、何も足さない

@@ -3,9 +3,10 @@
 use std::io::Write;
 
 use crate::db::{Outside, Real};
+use crate::files::Waiting;
 
 /// ミリ秒の時刻を、2030-01-02T03:04:05.678Z の形にする
-pub(crate) fn iso(ms: i64) -> String {
+pub fn iso(ms: i64) -> String {
     let (days, ms) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
     // 3月始まりの暦で数える（うるう日が年の最後に来る）
     let z = days + 719_468;
@@ -29,6 +30,16 @@ pub fn listening(port: u16) {
 }
 pub fn request(route: &str, status: u16, ms: u128) {
     line(&format!(r#"{{"at":"{}","event":"request","route":"{route}","status":{status},"ms":{ms}}}"#, iso(Real.now())));
+}
+/// 置き場がいっぱいで断った。控えから戻したあとに待っているファイルが場所を取っているのかもしれないので、その量も書く
+pub fn full(used: i64, limit: i64, waiting: &Waiting) {
+    let until = waiting.until.map_or("null".into(), |at| format!("\"{}\"", iso(at)));
+    line(&format!(
+        r#"{{"at":"{}","event":"full","used":{used},"limit":{limit},"waitingFiles":{},"waitingBytes":{},"waitingUntil":{until}}}"#,
+        iso(Real.now()),
+        waiting.files,
+        waiting.bytes
+    ));
 }
 pub fn error(kind: &str) {
     line(&format!(r#"{{"at":"{}","event":"error","kind":"{kind}"}}"#, iso(Real.now())));

@@ -1083,8 +1083,8 @@ test('送り終えたら消すはずのファイルを、また見えるよう�
   w.end();
 });
 
-test('控えのあとに届き、どの端末も中身を持たないファイルは、戻してから30日以内に件を送り直せば使える。過ぎれば、件は残り「中身がない」と分かる', async () => {
-  for (const days of [29, 31]) {
+test('控えのあとに届き、どの端末も中身を持たないファイルは、戻してから180日以内に件を送り直せば使える。過ぎれば、件は残り「中身がない」と分かる', async () => {
+  for (const days of [29, 31, 179, 181]) {
     const { w, phone, other } = await family();
     const g = await phone.create('things', 'family');
     await phone.sync();
@@ -1101,17 +1101,19 @@ test('控えのあとに届き、どの端末も中身を持たないファイ�
     w.app.room.sweep();
     w.now += days * DAY;
     w.app.room.sweep();
-    assert.equal(onDisk(w).length, days < 30 ? 1 : 0);
+    w.reopen(); // 途中で再起動しても、数え直さない
+    w.app.room.sweep();
+    assert.equal(onDisk(w).length, days < 180 ? 1 : 0);
     for (let i = 0; i < 2; i++) await phone.sync();
     const [item] = await phone.cloud.items('things');
     assert.equal(item!.data, `name of ${id}`);
-    assert.equal(item!.files![0]!.missing, days > 30);
-    if (days < 30) assert.equal(await open(phone, g, id), TEXT);
+    assert.equal(item!.files![0]!.missing, days > 180);
+    if (days < 180) assert.equal(await open(phone, g, id), TEXT);
     w.end();
   }
 });
 
-test('記録のないファイルが載った控えに、30日より長くたってから戻しても、起動したとたんには消えず、送り直された件が使える', async () => {
+test('記録のないファイルが載った控えに、180日より長くたってから戻しても、起動したとたんには消えず、戻してから179日の間に送り直された件が使える', async () => {
   const { w, phone, other } = await family();
   const g = await phone.create('things', 'family');
   await phone.sync();
@@ -1126,10 +1128,11 @@ test('記録のないファイルが載った控えに、30日より長くたっ
   const to = join(w.dir, 'to');
   mkdirSync(to);
   assert.equal(tool.backup(w.places(to), { new: true }).ok, true); // ファイルは、記録のないまま載っている
-  w.now += 40 * DAY;
+  w.now += 200 * DAY;
   w.app.close();
   assert.equal(tool.restore(w.places(to)).error, null);
   w.reopen();
+  w.now += 179 * DAY;
   w.app.room.sweep();
   for (let i = 0; i < 2; i++) await phone.sync();
   assert.equal((await phone.cloud.items('things'))[0]!.files![0]!.missing, false);

@@ -12,6 +12,7 @@ import { Cloud } from '../src/client/index.ts';
 import { MemoryStore } from '../src/client/store.ts';
 import { LIMITS } from '../src/shared/protocol.ts';
 import { BIN, cli, kill, serve } from './process.ts';
+import { TEST_KEY } from './sealed.ts';
 import type { BackupReport } from './testkit.ts';
 
 const { values } = parseArgs({ options: { gb: { type: 'string', default: '2' }, items: { type: 'string', default: '10000' } } });
@@ -58,7 +59,8 @@ async function device(at: string, port: number): Promise<{ cloud: Cloud; key: st
 /** コマンドを動かし、いちばん多く使ったメモリ（RSS）を測る */
 async function run(at: string, ...args: string[]): Promise<{ out: string; code: number | null; peak: number; ms: number }> {
   const from = performance.now();
-  const child = spawn(BIN, args, { env: { ...process.env, EISCLOUD_DB: at }, stdio: ['ignore', 'pipe', 'inherit'] });
+  const child = spawn(BIN, args, { env: { ...process.env, EISCLOUD_DB: at, ...(args.includes('--key-stdin') ? { EISCLOUD_BACKUP_KEY: '' } : {}) }, stdio: ['pipe', 'pipe', 'inherit'] });
+  child.stdin.end(TEST_KEY); // 使うのは --key-stdin のときだけ
   let [out, peak] = ['', 0];
   child.stdout.on('data', (d) => (out += d));
   const look = setInterval(() => {
@@ -133,7 +135,7 @@ assert.equal(third.addedBytes, 0);
 
 await kill(s.child, 'SIGTERM');
 mkdirSync(join(dir, 'other'));
-const done = await run(other, 'restore', to);
+const done = await run(other, 'restore', to, '--key-stdin');
 assert.equal(done.code, 0);
 console.log(`別の場所へ戻す: ${(done.ms / 1000).toFixed(1)} 秒、メモリ（RSS）の最大 ${done.peak.toFixed(1)} MB`);
 const from = performance.now();

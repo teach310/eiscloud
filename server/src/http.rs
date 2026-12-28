@@ -521,6 +521,12 @@ async fn serve(server: Arc<Server>, mut req: Request<Incoming>) -> Result<Respon
         }
         Answer::File { body, status, headers } => (status, body, headers),
     };
+    if status == 507 {
+        match server.worker.run(|app| Ok((app.used()?, app.waiting()?))).await {
+            Ok(((used, limit), waiting)) => log::full(used, limit, &waiting),
+            Err(Failed(kind)) => log::error(&kind),
+        }
+    }
     log::request(known.unwrap_or("other"), status, (started.elapsed().as_micros() + 500) / 1000);
 
     let mut res = Response::new(body);

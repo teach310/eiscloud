@@ -14,6 +14,7 @@ use crate::db::{self, Db, Outside, SCHEMA_VERSION};
 use crate::disk::is_name;
 use crate::log::iso;
 use crate::room;
+use crate::seal::{self, EXTRA, Keys, Kind, Label};
 use crate::shelf::Shelf;
 
 const MARK: &str = "eiscloud-backup";
@@ -69,6 +70,9 @@ impl Home<'_> {
     fn name(&self, more: &str) -> String {
         format!("{}{more}", self.db.file_name().unwrap_or_default().to_string_lossy())
     }
+    fn whole(&self, id: &Id, body: Body) -> Place<'_> {
+        Place::open(self.files, in_whole(id), self.part, body)
+    }
     fn beside(&self, more: &str) -> std::path::PathBuf {
         self.db.with_file_name(self.name(more))
     }
@@ -101,9 +105,6 @@ fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     }
     Some(out)
 }
-fn in_files(id: &Id) -> String {
-    format!("files/{}", hex(id))
-}
 fn in_whole(id: &Id) -> String {
     format!("whole/{}", hex(id))
 }
@@ -113,25 +114,110 @@ fn in_whole(id: &Id) -> String {
 struct Root(Sha256);
 impl Root {
     fn add(&mut self, part: &[u8]) {
-        self.0.update(hex(&Sha256::digest(part)));
+        // 空のファイルには、部分が1つもない
+        if !part.is_empty() {
+            self.0.update(hex(&Sha256::digest(part)));
+        }
     }
     fn done(self) -> Hash {
         self.0.finalize().into()
     }
 }
+/// 部分に分ける。空のものも、1つの部分にする
 fn pieces(size: u64, part: u64) -> impl Iterator<Item = (u64, usize)> {
-    (0..size.div_ceil(part)).map(move |n| (n * part, usize::try_from(part.min(size - n * part)).unwrap_or(0)))
+    (0..size.div_ceil(part).max(1)).map(move |n| (n, usize::try_from(part.min(size - n * part)).unwrap_or(0)))
 }
+
+/// 控えの置き場所と、その鍵
+pub struct Vault<'a> {
+    pub shelf: &'a dyn Shelf,
+    pub keys: &'a Keys,
+    /// ファイルの部分の大きさ
+    pub part: u64,
+}
+impl Vault<'_> {
+    /// データベースの写し。end は、書きかけなら .part まで
+    fn db(&self, name: &str, body: &Body) -> Option<Place<'_>> {
+        let label = Label { kind: Kind::Database, name: seal::padded(name)?, size: body.size, hash: body.hash };
+        Some(Place { shelf: self.shelf, path: format!("{name}.db"), part: DB_PART, body: *body, seal: Some((self.keys, label)) })
+    }
+    fn file(&self, id: &Id, body: &Body) -> Place<'_> {
+        let label = Label { kind: Kind::File, name: *id, size: body.size, hash: body.hash };
+        Place { shelf: self.shelf, path: self.path(id), part: self.part, body: *body, seal: Some((self.keys, label)) }
+    }
+    /// 控えの中での、ファイルの場所。元の名前は分からない
+    fn path(&self, id: &Id) -> String {
+        format!("files/{}", hex(&self.keys.hidden(id)))
+    }
+    fn is_db(&self, name: &str, body: &Body) -> io::Result<bool> {
+        self.db(name, body).map_or(Ok(false), |p| p.is_whole())
+    }
+}
+/// 置いたときの大きさ
+fn stored(size: u64, part: u64) -> u64 {
+    size.saturating_add(size.div_ceil(part).max(1).saturating_mul(EXTRA))
+}
+
+/// 中身が分かっているものの、置き場所。控えの側なら、鍵で開け閉めする
+struct Place<'a> {
+    shelf: &'a dyn Shelf,
+    path: String,
+    part: u64,
+    body: Body,
+    seal: Option<(&'a Keys, Label)>,
+}
+impl<'a> Place<'a> {
+    /// サーバーの側
+    fn open(shelf: &'a dyn Shelf, path: String, part: u64, body: Body) -> Place<'a> {
+        Place { shelf, path, part, body, seal: None }
+    }
+    fn half(&self) -> Place<'a> {
+        Place { path: format!("{}.part", self.path), ..*self }
+    }
+    /// n 番目の部分の、始まりと、置いたときの長さ
+    fn at(&self, n: u64, len: usize) -> (u64, usize) {
+        let extra = if self.seal.is_some() { EXTRA } else { 0 };
+        (n * (self.part + extra), len + extra as usize)
+    }
+    fn stored(&self) -> u64 {
+        if self.seal.is_some() { stored(self.body.size, self.part) } else { self.body.size }
+    }
+    /// 鍵で開けなければ None。読めなければ Err
+    fn read(&self, n: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
+        let (at, long) = self.at(n, len);
+        let bytes = self.shelf.read(&self.path, at, long)?;
+        Ok(match &self.seal {
+            Some((keys, label)) => keys.open(label, n, bytes),
+            None => Some(bytes),
+        })
+    }
+    fn write(&self, n: u64, bytes: Vec<u8>) -> io::Result<()> {
+        let (at, _) = self.at(n, bytes.len());
+        match &self.seal {
+            Some((keys, label)) => self.shelf.write(&self.path, at, &keys.seal(label, n, &bytes)),
+            None => self.shelf.write(&self.path, at, &bytes),
+        }
+    }
+    /// 言われたとおりの中身か。読めなければ Err。読めないだけのものを、壊れているとはみなさない
+    fn is_whole(&self) -> io::Result<bool> {
+        if self.shelf.size(&self.path)? != Some(self.stored()) {
+            return Ok(false);
+        }
+        let mut root = Root::default();
+        for (n, len) in pieces(self.body.size, self.part) {
+            let Some(bytes) = self.read(n, len)? else { return Ok(false) };
+            root.add(&bytes);
+        }
+        Ok(root.done() == self.body.hash)
+    }
+}
+/// サーバーの側にあるもののハッシュ
 fn hash_of(shelf: &dyn Shelf, path: &str, size: u64, part: u64) -> io::Result<Hash> {
     let mut root = Root::default();
-    for (at, len) in pieces(size, part) {
-        root.add(&shelf.read(path, at, len)?);
+    for (n, len) in pieces(size, part) {
+        root.add(&shelf.read(path, n * part, len)?);
     }
     Ok(root.done())
-}
-/// 書いてあるはずのものと同じか。読めなければ Err。読めないだけのものを、壊れているとはみなさない
-fn is_same(shelf: &dyn Shelf, path: &str, body: &Body, part: u64) -> io::Result<bool> {
-    Ok(shelf.size(path)? == Some(body.size) && hash_of(shelf, path, body.size, part)? == body.hash)
 }
 
 enum Copied {
@@ -145,51 +231,56 @@ enum Copied {
 }
 /// 書きかけの名前に写し、読み直して確認してから、名前を変える。前の書きかけがあれば、続きから。
 /// 良いものがもうある所へ、壊れたものを上書きすることはない。返す失敗は、書く側のもの
-fn copy(from: &dyn Shelf, source: &str, to: &dyn Shelf, target: &str, body: &Body, part: u64) -> io::Result<Copied> {
-    let half = format!("{target}.part");
-    let mut have = to.size(&half)?.filter(|have| *have <= body.size).map_or(0, |have| have / part * part);
+fn copy(from: &Place<'_>, to: &Place<'_>) -> io::Result<Copied> {
+    let half = to.half();
+    let (whole, _) = to.at(1, 0);
+    let mut have = to.shelf.size(&half.path)?.filter(|have| *have <= to.stored()).map_or(0, |have| have / whole);
     if have == 0 {
-        to.remove(&half)?;
+        to.shelf.remove(&half.path)?;
     }
     loop {
         let mut root = Root::default();
-        for (at, len) in pieces(body.size, part) {
-            if at < have {
-                root.add(&to.read(&half, at, len)?);
+        let mut spoiled = false;
+        for (n, len) in pieces(to.body.size, to.part) {
+            if n < have {
+                // 別の回の書きかけなら、結び付けたハッシュが違うので開けない
+                let Some(bytes) = half.read(n, len)? else {
+                    spoiled = true;
+                    break;
+                };
+                root.add(&bytes);
                 continue;
             }
-            match from.read(source, at, len) {
-                Ok(bytes) => {
+            match from.read(n, len) {
+                Ok(Some(bytes)) => {
                     root.add(&bytes);
-                    to.write(&half, at, &bytes)?;
+                    half.write(n, bytes)?;
+                }
+                Ok(None) => {
+                    to.shelf.remove(&half.path)?;
+                    return Ok(Copied::Broken);
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Copied::Gone),
                 Err(_) => {
-                    to.remove(&half)?;
+                    to.shelf.remove(&half.path)?;
                     return Ok(Copied::Unread);
                 }
             }
         }
-        if body.size == 0 {
-            if from.size(source)?.is_none() {
-                return Ok(Copied::Gone);
-            }
-            to.write(&half, 0, &[])?;
-        }
-        if root.done() == body.hash {
+        if !spoiled && root.done() == to.body.hash {
             break;
         }
-        to.remove(&half)?;
+        to.shelf.remove(&half.path)?;
         if have == 0 {
             return Ok(Copied::Broken);
         }
         have = 0; // 書きかけのほうが壊れていた。はじめから
     }
-    if !is_same(to, &half, body, part)? {
-        to.remove(&half)?;
+    if !half.is_whole()? {
+        to.shelf.remove(&half.path)?;
         return Err(ErrorKind::InvalidData.into());
     }
-    to.rename(&half, target)?;
+    to.shelf.rename(&half.path, &to.path)?;
     Ok(Copied::Done)
 }
 
@@ -204,13 +295,15 @@ struct Generation {
     at: i64,
     /// 取ったときに、サーバーの側で中身がないか壊れていて、入れられなかったファイルの数
     lacking: usize,
+    /// サーバーの目印
+    server: String,
     /// 前からあるファイルを、ここまで読み直した
     checked: Id,
     /// 前の世代の写しを、ここまで読み直した（その世代の n）
     checked_db: i64,
     db: Body,
     files: Vec<Id>,
-    /// 一覧と写しの大きさ
+    /// 一覧と写しの、置いたときの大きさ
     size: u64,
 }
 /// 名前には、NTFS でも使える文字だけを使う
@@ -219,10 +312,11 @@ fn name_of(at: i64) -> String {
 }
 fn write_list(g: &Generation, bodies: &HashMap<Id, Body>) -> String {
     let mut out = format!(
-        "eiscloud-backup 1\nn {}\nat {}\nlacking {}\nchecked {} {}\ndb {} {}\n",
+        "eiscloud-backup 1\nn {}\nat {}\nlacking {}\nserver {}\nchecked {} {}\ndb {} {}\n",
         g.n,
         g.at,
         g.lacking,
+        g.server,
         hex(&g.checked),
         g.checked_db,
         g.db.size,
@@ -250,6 +344,7 @@ fn read_list(name: &str, text: &str, bodies: &mut HashMap<Id, Body>) -> Option<G
     }
     let mut field = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix(' ');
     let (n, at, lacking) = (field("n")?.parse().ok()?, field("at")?.parse().ok()?, field("lacking")?.parse().ok()?);
+    let server = field("server")?.to_owned();
     let (checked, checked_db) = field("checked")?.split_once(' ')?;
     let (checked, checked_db) = (unhex(checked)?, checked_db.parse().ok()?);
     let body_of = |s: &str| {
@@ -264,7 +359,8 @@ fn read_list(name: &str, text: &str, bodies: &mut HashMap<Id, Body>) -> Option<G
         bodies.insert(id, body_of(rest)?);
         files.push(id);
     }
-    Some(Generation { name: name.into(), n, at, lacking, checked, checked_db, size: db.size + text.len() as u64, db, files })
+    let size = stored(db.size, DB_PART) + stored(text.len() as u64, DB_PART);
+    Some(Generation { name: name.into(), n, at, lacking, server, checked, checked_db, size, db, files })
 }
 
 /// 控えの置き場所に、いまあるもの
@@ -290,48 +386,110 @@ impl Store {
 }
 /// 一覧を読む。中身が違うか、写しがなければ None。読めなければ Err
 fn read_generation(
-    to: &dyn Shelf,
+    to: &Vault<'_>,
     top: &[(String, u64)],
     name: &str,
     end: &str,
     bodies: &mut HashMap<Id, Body>,
 ) -> io::Result<Option<Generation>> {
     let size_of = |file: String| top.iter().find(|(f, _)| *f == file).map(|(_, size)| *size);
-    let Some(size) = size_of(format!("{name}{end}")) else { return Ok(None) };
-    let bytes = if size == 0 { Vec::new() } else { to.read(&format!("{name}{end}"), 0, usize::try_from(size).unwrap_or(0))? };
-    let read = String::from_utf8(bytes).ok().and_then(|text| read_list(name, &text, bodies));
-    Ok(read.filter(|g| size_of(format!("{name}.db")) == Some(g.db.size)))
+    let Some(placed) = size_of(format!("{name}{end}")) else { return Ok(None) };
+    let size = placed.saturating_sub(placed.div_ceil(DB_PART + EXTRA) * EXTRA);
+    let Some(label) = Label::plain(Kind::List, name, size).filter(|_| stored(size, DB_PART) == placed) else { return Ok(None) };
+    let mut text = Vec::new();
+    for (n, len) in pieces(size, DB_PART) {
+        let bytes = to.shelf.read(&format!("{name}{end}"), n * (DB_PART + EXTRA), len + EXTRA as usize)?;
+        let Some(bytes) = to.keys.open(&label, n, bytes) else { return Ok(None) };
+        text.extend(bytes);
+    }
+    let read = String::from_utf8(text).ok().and_then(|text| read_list(name, &text, bodies));
+    Ok(read.filter(|g| size_of(format!("{name}.db")) == Some(stored(g.db.size, DB_PART))))
+}
+fn seal_list(keys: &Keys, name: &str, text: &str) -> Option<Vec<u8>> {
+    let label = Label::plain(Kind::List, name, text.len() as u64)?;
+    Some(text.as_bytes().chunks(DB_PART as usize).enumerate().flat_map(|(n, part)| keys.seal(&label, n as u64, part)).collect())
 }
 /// 一覧も写しも、合っているか
-fn is_whole(to: &dyn Shelf, top: &[(String, u64)], name: &str, end: &str) -> io::Result<bool> {
+fn is_whole(to: &Vault<'_>, top: &[(String, u64)], name: &str, end: &str) -> io::Result<bool> {
     let g = read_generation(to, top, name, end, &mut HashMap::new())?;
-    g.map_or(Ok(false), |g| is_same(to, &format!("{name}.db"), &g.db, DB_PART))
+    g.map_or(Ok(false), |g| to.is_db(name, &g.db))
 }
-fn read_store(to: &dyn Shelf) -> Result<Store> {
-    let mut top = to.list("").map_err(there)?;
+/// 開けた世代だけを generations に入れる。server が分かっていれば、別のサーバーの世代は壊れたものとして扱う
+fn read_store(to: &Vault<'_>, server: Option<&str>) -> Result<Store> {
+    let mut top = to.shelf.list("").map_err(there)?;
     top.sort();
     let mut out = Store { generations: Vec::new(), damaged: Vec::new(), unread: Vec::new(), bodies: HashMap::new(), top };
     for name in out.top.iter().filter_map(|(file, _)| file.strip_suffix(".list")) {
         match read_generation(to, &out.top, name, ".list", &mut out.bodies) {
-            Ok(Some(g)) => out.generations.push(g),
-            Ok(None) => out.damaged.push(name.into()),
+            Ok(Some(g)) if server.is_none_or(|s| s == g.server) => out.generations.push(g),
+            Ok(_) => out.damaged.push(name.into()),
             Err(_) => out.unread.push(name.into()),
         }
     }
     out.generations.sort_by_key(|g| (g.n, g.at));
     Ok(out)
 }
-fn read_mark(to: &dyn Shelf) -> Result<Option<String>> {
-    let Some(size) = to.size(MARK).map_err(there)? else { return Ok(None) };
-    let bytes = to.read(MARK, 0, usize::try_from(size.min(200)).unwrap_or(0)).map_err(there)?;
-    Ok(String::from_utf8(bytes).ok().and_then(|s| Some(s.trim_end().strip_prefix("eiscloud-backup ")?.to_owned())))
+
+/// フォルダの印
+#[derive(PartialEq, Eq)]
+enum Mark {
+    None,
+    Damaged,
+    /// 違う鍵の控えの場所
+    Other,
+    /// この鍵で作った印。中身は、サーバーの目印
+    Ours(String),
+}
+fn write_mark(keys: &Keys, server: &str) -> Option<String> {
+    let label = Label::plain(Kind::Mark, MARK, server.len() as u64)?;
+    let body = format!("eiscloud-backup 1\nkey {}\nserver {}\n", hex(&keys.id), hex(&keys.seal(&label, 0, server.as_bytes())));
+    Some(format!("{body}end {}\n", hex(&Sha256::digest(&body))))
+}
+fn read_mark(to: &Vault<'_>) -> io::Result<Mark> {
+    let Some(size) = to.shelf.size(MARK)? else { return Ok(Mark::None) };
+    let bytes = to.shelf.read(MARK, 0, usize::try_from(size.min(1000)).unwrap_or(0))?;
+    let read = || {
+        let text = String::from_utf8(bytes).ok()?;
+        let (body, end) = text.split_at(text.rfind("end ")?);
+        if end.strip_prefix("end ")?.strip_suffix('\n')? != hex(&Sha256::digest(body)) {
+            return None;
+        }
+        let (key, server) = body.strip_prefix("eiscloud-backup 1\nkey ")?.strip_suffix('\n')?.split_once("\nserver ")?;
+        if key != hex(&to.keys.id) {
+            return Some(Mark::Other);
+        }
+        let sealed: Vec<u8> =
+            (0..server.len()).step_by(2).map(|n| u8::from_str_radix(server.get(n..n + 2)?, 16).ok()).collect::<Option<_>>()?;
+        let label = Label::plain(Kind::Mark, MARK, (sealed.len() as u64).checked_sub(EXTRA)?)?;
+        String::from_utf8(to.keys.open(&label, 0, sealed)?).ok().map(Mark::Ours)
+    };
+    Ok(read().unwrap_or(Mark::Damaged))
+}
+/// 確認する側と戻す側が、控えを開ける。2つ目は、印がこの鍵のもので、壊れていないか。
+/// 印が壊れていても、どれかの一覧が開ければ、鍵は合っている
+fn open_store(to: &Vault<'_>) -> Result<(Store, bool)> {
+    let mark = read_mark(to);
+    let server = if let Ok(Mark::Ours(server)) = &mark { Some(server.as_str()) } else { None };
+    let store = read_store(to, server)?;
+    let found = !store.generations.is_empty();
+    match mark {
+        Ok(Mark::Ours(_)) => {}
+        _ if found => return Ok((store, false)),
+        Err(_) => return failed("unread"),
+        Ok(Mark::Other) => return failed("other_key"),
+        // 何もない場所
+        Ok(Mark::None) if store.damaged.is_empty() && store.unread.is_empty() => {}
+        // 鍵が違うのか、控えが壊れているのか、決められない
+        Ok(_) => return failed("damaged_mark"),
+    }
+    Ok((store, true))
 }
 /// 小さなものを、読み直して確認してから置く
-fn put(to: &dyn Shelf, path: &str, text: &str) -> io::Result<()> {
+fn put(to: &dyn Shelf, path: &str, bytes: &[u8]) -> io::Result<()> {
     let half = format!("{path}.part");
     to.remove(&half)?;
-    to.write(&half, 0, text.as_bytes())?;
-    if to.read(&half, 0, text.len())? != text.as_bytes() {
+    to.write(&half, 0, bytes)?;
+    if to.read(&half, 0, bytes.len())? != bytes {
         return Err(ErrorKind::InvalidData.into());
     }
     to.rename(&half, path)?;
@@ -395,12 +553,14 @@ pub struct Report {
     pub total: u64,
     /// 最後に ok だった時刻
     pub last_ok: Option<String>,
+    /// 人が写して保存した鍵で、控えを開けると確認した時刻。まだなら None
+    pub key_checked: Option<String>,
 }
 impl Report {
     pub fn json(&self) -> String {
         let text = |s: &Option<String>| s.as_ref().map_or("null".into(), |s| format!("\"{s}\""));
         format!(
-            r#"{{"event":"backup","ok":{},"saved":{},"error":{},"at":"{}","files":{},"bytes":{},"added":{},"addedBytes":{},"checkedBytes":{},"repaired":{},"broken":{},"damaged":{},"unread":{},"clock":{},"dropped":{},"total":{},"lastOk":{}}}"#,
+            r#"{{"event":"backup","ok":{},"saved":{},"error":{},"at":"{}","files":{},"bytes":{},"added":{},"addedBytes":{},"checkedBytes":{},"repaired":{},"broken":{},"damaged":{},"unread":{},"clock":{},"dropped":{},"total":{},"lastOk":{},"keyChecked":{}}}"#,
             self.ok,
             self.saved,
             text(&self.error),
@@ -417,7 +577,8 @@ impl Report {
             self.clock,
             self.dropped,
             self.total,
-            text(&self.last_ok)
+            text(&self.last_ok),
+            text(&self.key_checked)
         )
     }
 }
@@ -489,7 +650,7 @@ fn snapshot(home: &Home<'_>) -> Result<Snapshot> {
     Ok(Snapshot { db: Body { size, hash }, server: server_id(&secret), files })
 }
 
-pub fn backup(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, outside: &dyn Outside) -> Report {
+pub fn backup(home: &Home<'_>, to: &Vault<'_>, rules: &Rules, outside: &dyn Outside) -> Report {
     let mut r = Report { at: outside.now(), ..Report::default() };
     if let Err(Failed(kind)) = take(home, to, rules, &mut r) {
         r.error = Some(kind);
@@ -498,36 +659,63 @@ pub fn backup(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, outside: &dyn Outs
     r.ok = r.saved && r.error.is_none() && r.broken == 0 && r.damaged == 0 && r.unread == 0;
     let last = home.name(".backup-ok");
     if r.ok {
-        let _ = put(home.dir, &last, &format!("{}\n", iso(r.at)));
+        let _ = put(home.dir, &last, format!("{}\n", iso(r.at)).as_bytes());
     }
     r.last_ok = last_ok(home);
+    r.key_checked = key_checked(home, to.keys);
     r
+}
+/// データベースの横に残した、短い記録
+fn note(home: &Home<'_>, more: &str) -> Option<String> {
+    let name = home.name(more);
+    let size = home.dir.size(&name).ok()?.filter(|s| (1..=100).contains(s))?;
+    let text = String::from_utf8(home.dir.read(&name, 0, usize::try_from(size).ok()?).ok()?).ok()?;
+    text.bytes().all(|b| b.is_ascii_alphanumeric() || b" -:.\n".contains(&b)).then(|| text.trim_end().into())
 }
 /// 最後に成功した時刻
 pub fn last_ok(home: &Home<'_>) -> Option<String> {
-    let name = home.name(".backup-ok");
-    let size = home.dir.size(&name).ok()?.filter(|s| (1..=100).contains(s))?;
-    let text = String::from_utf8(home.dir.read(&name, 0, usize::try_from(size).ok()?).ok()?).ok()?;
-    text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-:.\n".contains(&b)).then(|| text.trim_end().into())
+    note(home, ".backup-ok")
+}
+const KEY_OK: &str = ".backup-key-ok";
+/// 人が写して保存した鍵で、控えを開けると最後に確認した時刻。鍵を替えたら、確認し直すまで None
+pub fn key_checked(home: &Home<'_>, keys: &Keys) -> Option<String> {
+    note(home, KEY_OK)?.strip_prefix(&hex(&keys.id))?.strip_prefix(' ').map(str::to_owned)
+}
+/// 確認できたことを残す
+pub fn key_is_ok(home: &Home<'_>, keys: &Keys, now: i64) -> Result<()> {
+    put(home.dir, &home.name(KEY_OK), format!("{} {}\n", hex(&keys.id), iso(now)).as_bytes()).map_err(here)
 }
 
-fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Result<()> {
-    let mark = read_mark(to)?;
-    if mark.is_none() && (!rules.new || to.size(MARK).map_err(there)?.is_some()) {
-        return failed("not_prepared");
+fn take(home: &Home<'_>, vault: &Vault<'_>, rules: &Rules, r: &mut Report) -> Result<()> {
+    let to = vault.shelf;
+    let mark = read_mark(vault).map_err(there)?;
+    match mark {
+        Mark::Other => return failed("other_key"),
+        Mark::Damaged => return failed("damaged_mark"),
+        Mark::None if !rules.new => return failed("not_prepared"),
+        // 印だけがなくなった場所かもしれない。違う鍵の控えと混ぜない
+        Mark::None
+            if to.list("").map_err(there)?.iter().any(|(file, _)| [".list", ".bad", ".db"].iter().any(|end| file.ends_with(end))) =>
+        {
+            return failed("damaged_mark");
+        }
+        _ => {}
     }
     let mut snap = snapshot(home)?;
     match mark {
-        Some(mark) if mark != snap.server => return failed("other_server"),
-        Some(_) => {}
-        None => put(to, MARK, &format!("eiscloud-backup {}\n", snap.server)).map_err(there)?,
+        Mark::Ours(server) if server != snap.server => return failed("other_server"),
+        Mark::Ours(_) => {}
+        _ => {
+            let Some(text) = write_mark(vault.keys, &snap.server) else { return failed("mark") };
+            put(to, MARK, text.as_bytes()).map_err(there)?;
+        }
     }
     to.make_dir("files").map_err(there)?;
-    let mut store = read_store(to)?;
+    let mut store = read_store(vault, Some(&snap.server))?;
     // 前に外した世代を、消す前にもう一度読む。合っていれば、読み違えだったので戻す
     let (mut back, mut hidden) = (false, 0);
     for name in store.top.iter().filter_map(|(file, _)| file.strip_suffix(".bad")) {
-        match is_whole(to, &store.top, name, ".bad") {
+        match is_whole(vault, &store.top, name, ".bad") {
             Ok(true) => {
                 to.rename(&format!("{name}.bad"), &format!("{name}.list")).map_err(there)?;
                 back = true;
@@ -537,32 +725,31 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
         }
     }
     if back {
-        store = read_store(to)?;
+        store = read_store(vault, Some(&snap.server))?;
     }
     r.clock = store.generations.iter().any(|g| g.at > r.at + DAY);
     r.damaged += store.damaged.len();
     r.unread += store.unread.len() + hidden;
     // 壊れた世代や読めない世代を見つけた回は、何も消さない。読み違えかもしれず、どのファイルを使うかも分からないので
     let mut careful = r.damaged + r.unread > 0;
-    let mut shelf = Files::read(to)?;
+    let mut shelf = Files::read(vault)?;
 
     // 写しに載っているのに、サーバーにないもの。写しを取り直しても同じなら、壊れている
     let mut gone: HashSet<Id> = HashSet::new();
     let mut added: HashSet<Id> = HashSet::new();
     let needed = loop {
         let (needed, mut missing) = needed(home, &snap, &store);
-        make_room(to, &mut store, &mut shelf, &needed, snap.db.size, rules, careful, r)?;
+        make_room(vault, &mut store, &mut shelf, &needed, snap.db.size, rules, careful, r)?;
         let mut broken = HashSet::new();
         // 前の世代だけが使うものも、なくなっていれば取り直す
         let old = store.bodies.iter().filter(|(id, _)| !needed.contains_key(*id));
-        let wanted = needed.iter().chain(old).filter(|(id, body)| shelf.whole.get(*id) != Some(&body.size));
+        let wanted = needed.iter().chain(old).filter(|(id, body)| !shelf.has(id, body));
         let wanted: Vec<(Id, Body)> = wanted.map(|(id, b)| (*id, *b)).collect();
         let mut lost = 0;
         for (id, body) in wanted {
-            match copy(home.files, &in_whole(&id), to, &in_files(&id), &body, home.part).map_err(there)? {
+            match copy(&home.whole(&id, body), &vault.file(&id, &body)).map_err(there)? {
                 Copied::Done => {
-                    shelf.whole.insert(id, body.size);
-                    shelf.half.remove(&id);
+                    shelf.add(&id, &body);
                     if added.insert(id) {
                         r.added += 1;
                         r.added_bytes += body.size;
@@ -585,12 +772,8 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
     };
 
     // 前からあるファイルを、少しずつ順に読み直す
-    let mut old: Vec<(Id, Body)> = needed
-        .iter()
-        .chain(&store.bodies)
-        .map(|(id, b)| (*id, *b))
-        .filter(|(id, b)| !added.contains(id) && shelf.whole.get(id) == Some(&b.size))
-        .collect();
+    let mut old: Vec<(Id, Body)> =
+        needed.iter().chain(&store.bodies).map(|(id, b)| (*id, *b)).filter(|(id, b)| !added.contains(id) && shelf.has(id, b)).collect();
     old.sort_by_key(|(id, _)| *id);
     old.dedup_by_key(|(id, _)| *id);
     let from = store.generations.last().map_or([0; 16], |g| g.checked);
@@ -604,25 +787,20 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
         }
         checked = id;
         r.checked_bytes += body.size;
-        let (source, target) = (in_whole(&id), in_files(&id));
-        if needed.contains_key(&id)
-            && matches!(home.files.size(&source), Ok(Some(_)))
-            && !is_same(home.files, &source, &body, home.part).unwrap_or(false)
-        {
+        let (source, target) = (home.whole(&id, body), vault.file(&id, &body));
+        if needed.contains_key(&id) && matches!(home.files.size(&source.path), Ok(Some(_))) && !source.is_whole().unwrap_or(false) {
             // 読む間に期限で消えたのなら、壊れてはいない
-            if matches!(home.files.size(&source), Ok(Some(_))) {
+            if matches!(home.files.size(&source.path), Ok(Some(_))) {
                 r.broken += 1;
             }
         }
-        match is_same(to, &target, &body, home.part) {
+        match target.is_whole() {
             Ok(true) => {}
             Err(_) => r.unread += 1,
-            Ok(false) if matches!(copy(home.files, &source, to, &target, &body, home.part).map_err(there)?, Copied::Done) => {
-                r.repaired += 1
-            }
+            Ok(false) if matches!(copy(&source, &target).map_err(there)?, Copied::Done) => r.repaired += 1,
             Ok(false) => {
                 r.damaged += 1;
-                shelf.whole.remove(&id);
+                shelf.lose(&id);
             }
         }
     }
@@ -634,7 +812,7 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
     for g in store.generations.iter().cycle().skip(next).take(store.generations.len().min(2)) {
         checked_db = g.n;
         r.checked_bytes += g.db.size;
-        match is_same(to, &format!("{}.db", g.name), &g.db, DB_PART) {
+        match vault.is_db(&g.name, &g.db) {
             Ok(true) => {}
             Ok(false) => {
                 bad.push(g.name.clone());
@@ -655,19 +833,20 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
         at += 1000;
     }
     let name = name_of(at);
-    match copy(home.dir, &home.name(COPY), to, &format!("{name}.db"), &snap.db, DB_PART).map_err(there)? {
+    let Some(target) = vault.db(&name, &snap.db) else { return failed("clock") };
+    match copy(&Place::open(home.dir, home.name(COPY), DB_PART, snap.db), &target).map_err(there)? {
         Copied::Done => {}
         _ => return failed("server:InvalidData"),
     }
     to.sync_dir("files").map_err(there)?;
     to.sync_dir("").map_err(there)?;
-    let mut files: Vec<Id> = needed.iter().filter(|(id, b)| shelf.whole.get(*id) == Some(&b.size)).map(|(id, _)| *id).collect();
+    let mut files: Vec<Id> = needed.iter().filter(|(id, b)| shelf.has(id, b)).map(|(id, _)| *id).collect();
     files.sort_unstable();
     let lacking = snap.files.len() - files.len();
-    let mut g = Generation { name, n, at: r.at, lacking, checked, checked_db, db: snap.db, files, size: 0 };
-    let list = write_list(&g, &needed);
+    let mut g = Generation { name, n, at: r.at, lacking, server: snap.server, checked, checked_db, db: snap.db, files, size: 0 };
+    let Some(list) = seal_list(vault.keys, &g.name, &write_list(&g, &needed)) else { return failed("clock") };
     put(to, &format!("{}.list", g.name), &list).map_err(there)?;
-    g.size = g.db.size + list.len() as u64;
+    g.size = stored(g.db.size, DB_PART) + list.len() as u64;
     r.saved = true;
     r.files = g.files.len();
     r.bytes = g.files.iter().filter_map(|id| needed.get(id)).map(|b| b.size).sum();
@@ -676,7 +855,7 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
 
     // 新しい世代ができたので、壊れた世代を外す。1度の読み違えでは外さない。消すのは次の回で、もう一度読んでから
     for name in store.damaged.iter().chain(&bad) {
-        if is_whole(to, &store.top, name, ".list").unwrap_or(true) {
+        if is_whole(vault, &store.top, name, ".list").unwrap_or(true) {
             continue;
         }
         to.rename(&format!("{name}.list"), &format!("{name}.bad")).map_err(there)?;
@@ -687,29 +866,41 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
         }
         let all: Vec<(i64, i64)> = store.generations.iter().map(|g| (g.n, g.at)).collect();
         let keep = kept(&all, rules.days, rules.weeks);
-        drop_generations(to, &mut store, &mut shelf, |g| !keep.contains(&g.n), &HashMap::new(), r)?;
+        drop_generations(vault, &mut store, &mut shelf, |g| !keep.contains(&g.n), &HashMap::new(), r)?;
     }
     r.total = store.generations.iter().map(|g| g.size).sum::<u64>() + shelf.total();
     Ok(())
 }
 
-/// 控えの files/ に、いまあるもの
-struct Files {
+/// 控えの files/ に、いまあるもの。どれも、控えの中での名前と、置いてある大きさ
+struct Files<'a> {
+    vault: &'a Vault<'a>,
     whole: HashMap<Id, u64>,
     /// 書きかけ
     half: HashMap<Id, u64>,
 }
-impl Files {
-    fn read(to: &dyn Shelf) -> Result<Files> {
-        let mut out = Files { whole: HashMap::new(), half: HashMap::new() };
-        for (name, size) in to.list("files").map_err(there)? {
-            if let Some(id) = Some(&name).filter(|n| is_name(n)).and_then(|n| unhex(n)) {
-                out.whole.insert(id, size);
-            } else if let Some(id) = name.strip_suffix(".part").and_then(unhex) {
-                out.half.insert(id, size);
+impl<'a> Files<'a> {
+    fn read(vault: &'a Vault<'a>) -> Result<Files<'a>> {
+        let mut out = Files { vault, whole: HashMap::new(), half: HashMap::new() };
+        for (name, size) in vault.shelf.list("files").map_err(there)? {
+            if let Some(name) = Some(&name).filter(|n| is_name(n)).and_then(|n| unhex(n)) {
+                out.whole.insert(name, size);
+            } else if let Some(name) = name.strip_suffix(".part").and_then(unhex) {
+                out.half.insert(name, size);
             }
         }
         Ok(out)
+    }
+    fn has(&self, id: &Id, body: &Body) -> bool {
+        self.whole.get(&self.vault.keys.hidden(id)) == Some(&stored(body.size, self.vault.part))
+    }
+    fn add(&mut self, id: &Id, body: &Body) {
+        let name = self.vault.keys.hidden(id);
+        self.whole.insert(name, stored(body.size, self.vault.part));
+        self.half.remove(&name);
+    }
+    fn lose(&mut self, id: &Id) {
+        self.whole.remove(&self.vault.keys.hidden(id));
     }
     fn total(&self) -> u64 {
         self.whole.values().chain(self.half.values()).sum()
@@ -732,21 +923,23 @@ fn needed(home: &Home<'_>, snap: &Snapshot, store: &Store) -> (HashMap<Id, Body>
 /// 新しい控えが入るように、要るだけ古い世代を消す。入らないと分かったら、何も消さずに失敗にする
 #[expect(clippy::too_many_arguments, reason = "置き場所の今の姿を、そのまま渡している")]
 fn make_room(
-    to: &dyn Shelf,
+    vault: &Vault<'_>,
     store: &mut Store,
-    shelf: &mut Files,
+    shelf: &mut Files<'_>,
     needed: &HashMap<Id, Body>,
     db: u64,
     rules: &Rules,
     careful: bool,
     r: &mut Report,
 ) -> Result<()> {
+    let to = vault.shelf;
+    let hidden = |id: &Id| vault.keys.hidden(id);
     let coming: u64 = needed
         .iter()
-        .filter(|(id, b)| shelf.whole.get(*id) != Some(&b.size))
-        .map(|(id, b)| b.size.saturating_sub(shelf.half.get(id).copied().unwrap_or(0)))
+        .filter(|(id, b)| !shelf.has(id, b))
+        .map(|(id, b)| stored(b.size, vault.part).saturating_sub(shelf.half.get(&hidden(id)).copied().unwrap_or(0)))
         .sum::<u64>()
-        + db
+        + stored(db, DB_PART)
         + LINE * (needed.len() as u64 + 8);
     let total = store.top.iter().map(|(_, size)| size).sum::<u64>() + shelf.total();
     let free = to.free().map_err(there)?;
@@ -760,7 +953,7 @@ fn make_room(
     // 残すほうが本当に戻せると分かってから、古いほうを消す
     let old = store.generations.len().saturating_sub(SAFE);
     for g in &store.generations[old..] {
-        match is_same(to, &format!("{}.db", g.name), &g.db, DB_PART) {
+        match vault.is_db(&g.name, &g.db) {
             Ok(true) => continue,
             Ok(false) => r.damaged += 1,
             Err(_) => r.unread += 1,
@@ -771,7 +964,7 @@ fn make_room(
     // いくつかの世代が同じファイルを使うので、使う世代がなくなった分だけが空く
     let mut uses: HashMap<Id, usize> = HashMap::new();
     for id in needed.keys().chain(store.generations.iter().flat_map(|g| &g.files)) {
-        *uses.entry(*id).or_default() += 1;
+        *uses.entry(hidden(id)).or_default() += 1;
     }
     let mut freed: u64 = shelf.whole.iter().chain(&shelf.half).filter(|(id, _)| !uses.contains_key(*id)).map(|(_, size)| size).sum();
     freed += leftovers.iter().map(|(_, size)| size).sum::<u64>();
@@ -786,11 +979,11 @@ fn make_room(
         }
         dropping.insert(g.n);
         freed += g.size;
-        for id in &g.files {
-            if let Some(n) = uses.get_mut(id) {
+        for name in g.files.iter().map(hidden) {
+            if let Some(n) = uses.get_mut(&name) {
                 *n -= 1;
                 if *n == 0 {
-                    freed += shelf.whole.get(id).copied().unwrap_or(0);
+                    freed += shelf.whole.get(&name).copied().unwrap_or(0);
                 }
             }
         }
@@ -802,17 +995,18 @@ fn make_room(
         to.remove(file).map_err(there)?;
     }
     store.top.retain(|kept| !leftovers.contains(kept));
-    drop_generations(to, store, shelf, |g| dropping.contains(&g.n), needed, r)
+    drop_generations(vault, store, shelf, |g| dropping.contains(&g.n), needed, r)
 }
 /// 世代と、残りの世代も needed も使わないファイルを消す。一覧から先に消すので、途中で止まっても、欠けた世代は残らない
 fn drop_generations(
-    to: &dyn Shelf,
+    vault: &Vault<'_>,
     store: &mut Store,
-    shelf: &mut Files,
+    shelf: &mut Files<'_>,
     dropping: impl Fn(&Generation) -> bool,
     needed: &HashMap<Id, Body>,
     r: &mut Report,
 ) -> Result<()> {
+    let to = vault.shelf;
     for g in store.generations.iter().filter(|g| dropping(g)) {
         for end in ["list", "db"] {
             let file = format!("{}.{end}", g.name);
@@ -825,11 +1019,12 @@ fn drop_generations(
     store.generations.retain(|g| !dropping(g));
     let used: HashSet<Id> = store.generations.iter().flat_map(|g| g.files.iter().copied()).chain(needed.keys().copied()).collect();
     store.bodies.retain(|id, _| used.contains(id));
+    let used: HashSet<Id> = used.iter().map(|id| vault.keys.hidden(id)).collect();
     for (all, end) in [(&mut shelf.whole, ""), (&mut shelf.half, ".part")] {
-        let gone: Vec<Id> = all.keys().filter(|id| !used.contains(*id)).copied().collect();
-        for id in gone {
-            to.remove(&format!("{}{end}", in_files(&id))).map_err(there)?;
-            all.remove(&id);
+        let gone: Vec<Id> = all.keys().filter(|name| !used.contains(*name)).copied().collect();
+        for name in gone {
+            to.remove(&format!("files/{}{end}", hex(&name))).map_err(there)?;
+            all.remove(&name);
         }
     }
     Ok(())
@@ -852,16 +1047,23 @@ pub struct List {
     pub damaged: usize,
     /// 一覧を読めなかった世代の数
     pub unread: usize,
+    /// フォルダの印が壊れているか、ない
+    pub bad_mark: bool,
 }
-pub fn list(to: &dyn Shelf) -> Result<List> {
-    let store = read_store(to)?;
+pub fn list(to: &Vault<'_>) -> Result<List> {
+    let (store, mark) = open_store(to)?;
     let entry = |g: &Generation| Entry {
         name: g.name.clone(),
         files: g.files.len(),
         lacking: g.lacking,
         bytes: g.db.size + g.files.iter().filter_map(|id| store.bodies.get(id)).map(|b| b.size).sum::<u64>(),
     };
-    Ok(List { all: store.generations.iter().rev().map(entry).collect(), damaged: store.damaged.len(), unread: store.unread.len() })
+    Ok(List {
+        all: store.generations.iter().rev().map(entry).collect(),
+        damaged: store.damaged.len(),
+        unread: store.unread.len(),
+        bad_mark: !mark,
+    })
 }
 /// name を省くと、一番新しいもの。2つ目は、それより新しいかもしれないのに、壊れているか読めなくて選べなかった世代の数。
 /// 何番目の世代かは一覧の中にしかなく、名前の日時は、時計がずれていたときのものかもしれないので、どれも数える
@@ -869,6 +1071,9 @@ fn pick(store: Store, name: Option<&str>) -> Result<(Generation, usize, HashMap<
     let Store { generations, damaged, unread, bodies, .. } = store;
     if name.is_some_and(|n| unread.iter().any(|u| u == n)) || (generations.is_empty() && !unread.is_empty()) {
         return failed("unread");
+    }
+    if generations.is_empty() && !damaged.is_empty() || name.is_some_and(|n| damaged.iter().any(|d| d == n)) {
+        return failed("damaged_list");
     }
     let found = generations.into_iter().rfind(|g| name.is_none_or(|n| n == g.name));
     found.map_or_else(
@@ -890,17 +1095,21 @@ pub struct Checked {
     pub bad: usize,
     /// 読めなかった数。データベースの写しも数える
     pub unread: usize,
+    /// フォルダの印が壊れているか、ない
+    pub bad_mark: bool,
 }
-/// 1回分を、全部読んで確認する。何も書かない
-pub fn check(to: &dyn Shelf, name: Option<&str>, part: u64) -> Result<Checked> {
-    let (g, newer, bodies) = pick(read_store(to)?, name)?;
-    let mut out = Checked { newer, files: g.files.len(), lacking: g.lacking, bad_db: false, bad: 0, unread: 0, name: g.name };
-    match is_same(to, &format!("{}.db", out.name), &g.db, DB_PART) {
+/// 1回分を、読んで確認する。何も書かない。files でなければ、一覧とデータベースの写しだけを見る
+pub fn check(to: &Vault<'_>, name: Option<&str>, files: bool) -> Result<Checked> {
+    let (store, mark) = open_store(to)?;
+    let (g, newer, bodies) = pick(store, name)?;
+    let mut out =
+        Checked { newer, files: g.files.len(), lacking: g.lacking, bad_db: false, bad: 0, unread: 0, bad_mark: !mark, name: g.name };
+    match to.is_db(&out.name, &g.db) {
         Ok(same) => out.bad_db = !same,
         Err(_) => out.unread += 1,
     }
-    for id in &g.files {
-        match bodies.get(id).map_or(Ok(false), |b| is_same(to, &in_files(id), b, part)) {
+    for id in g.files.iter().filter(|_| files) {
+        match bodies.get(id).map_or(Ok(false), |b| to.file(id, b).is_whole()) {
             Ok(same) => out.bad += usize::from(!same),
             Err(_) => out.unread += 1,
         }
@@ -924,9 +1133,9 @@ pub struct Restored {
 }
 /// 戻す。サーバーが止まっていることは、呼ぶ側が確認しておく。
 /// lacking なら、控えで壊れているファイルがあっても、中身がないまま戻す
-pub fn restore(home: &Home<'_>, to: &dyn Shelf, name: Option<&str>, lacking: bool, outside: &dyn Outside) -> Result<Restored> {
+pub fn restore(home: &Home<'_>, to: &Vault<'_>, name: Option<&str>, lacking: bool, outside: &dyn Outside) -> Result<Restored> {
     finish(home)?;
-    let (g, newer, bodies) = pick(read_store(to)?, name)?;
+    let (g, newer, bodies) = pick(open_store(to)?.0, name)?;
     let stamp = {
         let mut at = outside.now();
         while home.dir.size(&home.name(&format!(".before-{}", name_of(at)))).map_err(here)?.is_some() {
@@ -935,7 +1144,8 @@ pub fn restore(home: &Home<'_>, to: &dyn Shelf, name: Option<&str>, lacking: boo
         name_of(at)
     };
     clean(home, NEW)?;
-    match copy(to, &format!("{}.db", g.name), home.dir, &home.name(NEW), &g.db, DB_PART).map_err(here)? {
+    let Some(source) = to.db(&g.name, &g.db) else { return failed("damaged_database") };
+    match copy(&source, &Place::open(home.dir, home.name(NEW), DB_PART, g.db)).map_err(here)? {
         Copied::Done => {}
         Copied::Unread => return failed("unread"),
         Copied::Gone | Copied::Broken => return failed("damaged_database"),
@@ -973,11 +1183,11 @@ pub fn restore(home: &Home<'_>, to: &dyn Shelf, name: Option<&str>, lacking: boo
     let mut bad = 0;
     for id in &g.files {
         let Some(body) = bodies.get(id) else { continue };
-        let target = in_whole(id);
-        if have.get(id) == Some(&body.size) && is_same(home.files, &target, body, home.part).unwrap_or(false) {
+        let target = home.whole(id, *body);
+        if have.get(id) == Some(&body.size) && target.is_whole().unwrap_or(false) {
             continue;
         }
-        match copy(to, &in_files(id), home.files, &target, body, home.part).map_err(here)? {
+        match copy(&to.file(id, body), &target).map_err(here)? {
             Copied::Done => {}
             // 読めないだけのものを、ないことにして戻さない
             Copied::Unread => {
@@ -1066,6 +1276,7 @@ mod tests {
             n: 6,
             at: 1_893_553_445_678,
             lacking: 2,
+            server: "s".into(),
             checked: id,
             checked_db: 5,
             db: Body { size: 5, hash: [1; 32] },

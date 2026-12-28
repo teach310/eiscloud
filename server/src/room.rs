@@ -12,8 +12,8 @@ use crate::db::{Db, Error, Outside, Result};
 use crate::files::{Desk, Key, Use, save_uses, write_uses};
 use crate::json::{Object, Raw, length};
 use crate::protocol::{
-    CANCELS, DATA_BYTES, DATA_DEPTH, FILES, KEEP_MS, MAX_SAFE, PAGE_BYTES, PAGE_ROWS, SHOWN, Scope, Status, is_file_id, is_group_id,
-    is_hash, is_item_id, is_service, owner_of,
+    CANCELS, DATA_BYTES, DATA_DEPTH, FILES, KEEP_MS, MAX_SAFE, PAGE_BYTES, PAGE_ROWS, SHOWN, Scope, Status, WAIT_MS, is_file_id,
+    is_group_id, is_hash, is_item_id, is_service, owner_of,
 };
 
 /// 受け取り済みの印を残す長さ。端末の最後の送信分は、これを過ぎても消さない
@@ -1289,7 +1289,8 @@ pub fn restored(db: &Db, now: i64) -> Result<()> {
     db.tx(|| {
         db.run("UPDATE versions SET kept_at = ?", [now])?;
         db.run("UPDATE files SET at = ?", [now])?;
-        db.run("UPDATE strays SET at = ?", [now])?;
+        // 「すぐ消す」の途中だったものも、控えのあとで使われていたかもしれない
+        db.run("UPDATE strays SET till = ?, due = 0 WHERE whole = 1", [now + WAIT_MS])?;
         db.run("UPDATE ops SET at = ?", [now])?;
         // 送りかけは、控えに入れていない。ディスクに同じ名前のものがあっても、どの部分が書けているかは分からないので、はじめから送ってもらう
         db.run("DELETE FROM parts", [])?;

@@ -99,5 +99,5 @@ CREATE INDEX uses_file ON uses(file);
 -- ディスクにあるが、files にないもの。due = 1 なら、すぐ消す。
 -- 0 なら、控えから戻して記録だけが失われたもの。端末が送り直した件が使っていれば files に戻し、30日たったら消す
 CREATE TABLE strays (
-  name TEXT PRIMARY KEY, whole INTEGER NOT NULL, size INTEGER NOT NULL, at INTEGER NOT NULL, due INTEGER NOT NULL
+  name TEXT PRIMARY KEY, whole INTEGER NOT NULL, size INTEGER NOT NULL, till INTEGER NOT NULL, due INTEGER NOT NULL
 ) WITHOUT ROWID;

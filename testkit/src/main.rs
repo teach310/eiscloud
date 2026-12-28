@@ -17,11 +17,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use eiscloud::accounts;
 use eiscloud::app::{App, FILE_FINISH, REGISTER, Reply, file_key, tidy};
-use eiscloud::backup::{self, Home, Rules};
+use eiscloud::backup::{self, Home, Rules, Vault};
 use eiscloud::db::{Error, Outside, Real, Result};
 use eiscloud::disk::{Stopped, read_at};
 use eiscloud::files::Files;
 use eiscloud::json::{Object, Raw, push_string};
+use eiscloud::seal::{Key, Keys};
 use eiscloud::shelf::{Folder, Shelf};
 use rusqlite::types::{Value, ValueRef};
 
@@ -291,6 +292,8 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
     let to = folder(Path::new(&text(h, "to").unwrap_or_default()), true);
     let part = whole(h, "part").unwrap_or(1).unsigned_abs();
     let home = Home { db, dir: &dir, files: &files, part };
+    let keys = Keys::new(&Key::parse(&text(h, "key").unwrap_or_default()).expect("鍵"));
+    let to = Vault { shelf: &to, keys: &keys, part };
     let name = text(h, "name");
     let count = |key, or: usize| whole(h, key).and_then(|n| usize::try_from(n).ok()).unwrap_or(or);
     let out = match op {
@@ -307,10 +310,10 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
             Ok(()) => r#"{"error":null}"#.into(),
             Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
         },
-        "check" => match backup::check(&to, name.as_deref(), part) {
+        "check" => match backup::check(&to, name.as_deref(), true) {
             Ok(c) => format!(
-                r#"{{"error":null,"name":"{}","newer":{},"files":{},"lacking":{},"badDb":{},"bad":{},"unread":{}}}"#,
-                c.name, c.newer, c.files, c.lacking, c.bad_db, c.bad, c.unread
+                r#"{{"error":null,"name":"{}","newer":{},"files":{},"lacking":{},"badDb":{},"bad":{},"unread":{},"badMark":{}}}"#,
+                c.name, c.newer, c.files, c.lacking, c.bad_db, c.bad, c.unread, c.bad_mark
             ),
             Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
         },
