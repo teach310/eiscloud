@@ -74,8 +74,9 @@ impl Db {
     pub fn open(path: &str) -> Result<Db> {
         if path != ":memory:" {
             // 作るときだけ、ほかの利用者に読めない形にする。-wal と -shm は、SQLite が同じ形にそろえる。
-            // 開けないときは、すぐ下で SQLite が理由を返す
-            let _ = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path);
+            // 前からあるファイルは、開かない。POSIX のロックは、同じプロセスがそのファイルを1度でも閉じると全部外れるので、
+            // もう開いているつなぎが、ロックを失う。ほかの失敗は、すぐ下で SQLite が理由を返す
+            let _ = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
         }
         let raw = Connection::open(path)?;
         raw.set_prepared_statement_cache_capacity(64);
@@ -138,5 +139,45 @@ impl Db {
         let out = work()?;
         self.raw.execute_batch("COMMIT")?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    /// このプロセスが、そのファイルに持っているロックの数
+    fn locks(path: &Path) -> usize {
+        let inode = format!(":{}", std::fs::metadata(path).unwrap().ino());
+        let own = std::process::id().to_string();
+        let all = std::fs::read_to_string("/proc/locks").unwrap();
+        all.lines()
+            .filter(|l| {
+                let words: Vec<&str> = l.split_whitespace().collect();
+                words.contains(&own.as_str()) && words.iter().any(|w| w.ends_with(&inode))
+            })
+            .count()
+    }
+
+    #[test]
+    fn 同じプロセスでもう一度開いても_前のつなぎのロックは外れない() {
+        let dir = std::env::temp_dir().join(format!("eiscloud-lock-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a.db");
+        let name = path.to_str().unwrap();
+        let first = Db::open(name).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let reader = Db::open_reader(name).unwrap();
+        assert!(reader.has("SELECT 1 FROM sqlite_master", []).unwrap());
+        let before = locks(&path);
+        assert!(before > 0);
+        let second = Db::open(name).unwrap();
+        assert_eq!(locks(&path), before);
+        drop(second);
+        drop(reader);
+        assert_eq!(locks(&path), before);
+        drop(first);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

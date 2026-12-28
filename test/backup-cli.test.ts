@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -331,6 +331,30 @@ test('--id で引き継いだ人がつないだあとに本人の端末が見つ
   assert.equal(await (await theirs.openFile(hidden, own)).text(), 'bだけのファイル');
   assert.ok(!JSON.stringify(await ours.items('notes')).includes('bの秘密'));
   await assert.rejects(ours.openFile(hidden, own));
+  await kill(s.child, 'SIGTERM');
+});
+
+test('動いている間に、ほかのコマンドを動かしても、サーバーがデータベースに掛けたロックは外れない', { skip: process.platform !== 'linux' }, async () => {
+  const [db, to] = [join(dir, 'l', 'l.db'), join(dir, 'l-backup')];
+  const person = cli(db, 'person', 'add', 'a', '--admin');
+  const s = await serve(db, 0, { EISCLOUD_FREE_GB: '0' });
+  // 外れていると、よそのプログラムが「だれも使っていない」と見て、まだ写していない書き込みを片づけることがある
+  const locks = (): string[] => {
+    const inodes = [db, `${db}-shm`].map((f) => `:${statSync(f).ino}`);
+    const lines = readFileSync('/proc/locks', 'utf8').split('\n').map((l) => l.trim().split(/\s+/).slice(1));
+    return lines.filter((l) => l[3] === String(s.child.pid) && inodes.some((n) => l[4]!.endsWith(n))).map((l) => l.join(' ')).sort();
+  };
+  const before = locks();
+  assert.equal(new Set(before.map((l) => l.split(' ')[4])).size, 2, 'データベースと -shm の両方');
+  mkdirSync(to);
+  const d = await device(s.port, cli(db, 'code', person));
+  const g = await d.write((w) => w.createGroup('notes', 'private'));
+  for (const args of [['backup', to, '--new'], ['backup', to], ['person', 'add', 'b'], ['person', 'list'], ['device', 'list'], ['rebuild', 'c'], ['waiting'], ['waiting', 'drop', '--yes'], ['check', to]]) {
+    assert.equal((await run(db, args)).code, 0, args.join(' '));
+    await d.write((w) => w.put(g, 'x', args[0]!));
+    assert.equal(await d.sync(), 'ok');
+    assert.deepEqual(locks(), before, args.join(' '));
+  }
   await kill(s.child, 'SIGTERM');
 });
 

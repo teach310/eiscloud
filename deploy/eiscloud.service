@@ -1,0 +1,71 @@
+# 常駐するサーバー。置き方は deploy/README.md にある
+[Unit]
+Description=eiscloud
+After=network.target
+# 何度失敗しても、間をあけながら、起動し直すのをやめない
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/eiscloud serve
+Environment=EISCLOUD_DB=/var/lib/eiscloud/eiscloud.db
+# 同じ機械で動く中継（Tailscale の側）だけが、ここに来る。127.0.0.1 にしないわけは deploy/README.md にある
+Environment=EISCLOUD_HOST=127.0.0.9
+Environment=EISCLOUD_PORT=8787
+Restart=always
+RestartSec=2
+RestartSteps=6
+RestartMaxDelaySec=300
+# 開いている接続は、サーバーが5秒で切る
+TimeoutStopSec=30
+
+# メモリ。本文のために持つのは多くて約 40MB。ディスクの読み書きのための分（要れば空く）も、ここに数えられる
+MemoryHigh=200M
+MemoryMax=300M
+TasksMax=64
+
+# 専用の利用者。書けるのは /var/lib/eiscloud だけ（StateDirectory が作り、持ち主と権限も決める）
+User=eiscloud
+Group=eiscloud
+StateDirectory=eiscloud
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# 控えの鍵と、控えの置き場所は、サーバーには見せない。どちらもないと起動しない（あとから作ると、見えてしまうため）
+InaccessiblePaths=/etc/eiscloud /mnt/eiscloud-backup
+
+# つながる相手は、この機械の中だけ。返事を送る先は 127.0.0.1 なので、ここで 127.0.0.1 を断ってはいけない
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET
+SocketBindDeny=any
+SocketBindAllow=ipv4:tcp:8787
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RemoveIPC=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=eiscloud の控えを毎晩取る
+
+[Timer]
+OnCalendar=*-*-* 03:30
+# その時刻に機械が止まっていたら、次に動いたときに取る
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

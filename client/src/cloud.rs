@@ -258,7 +258,7 @@ impl Cloud {
         // ファイルの中身が消えなければ、次に開いたときに、また消す
         let files = self.collect().await;
         self.changed();
-        Ok(if files.is_ok() { forgot } else { Forgot::Partly })
+        Ok(if files.is_ok() && !self.dropped().get() { forgot } else { Forgot::Partly })
     }
 
     // ---- 読む ----
@@ -681,7 +681,8 @@ fn batch(tx: &Tx<'_>) -> Result<Batch> {
     let mut out = Batch { ops: "[".into(), ..Batch::default() };
     let unsent = "(f.state = 'adding' OR (f.state = 'unsent' AND f.denied = 0))";
     let any = tx.get(&format!("SELECT 1 FROM files f WHERE {unsent} LIMIT 1"), [], |_| Ok(()))?.is_some();
-    let blocked = format!("SELECT 1 FROM outbox_files u JOIN files f ON f.group_id = ? AND f.id = u.id WHERE u.k = ? AND {unsent}");
+    // CROSS JOIN は、件が使うファイルから先に探させるため
+    let blocked = format!("SELECT 1 FROM outbox_files u CROSS JOIN files f ON f.group_id = ? AND f.id = u.id WHERE u.k = ? AND {unsent}");
     // 後にする件と、そのまとまり（件は空）
     let mut later: HashSet<(String, Option<String>)> = HashSet::new();
     tx.each(
