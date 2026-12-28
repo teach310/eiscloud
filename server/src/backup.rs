@@ -704,6 +704,15 @@ pub fn backup(home: &Home<'_>, to: &Vault<'_>, rules: &Rules, outside: &dyn Outs
         r.fail(why);
     }
     let _ = clean(home, COPY);
+    // 取っている間に、控えのフォルダの名前が変えられたか、別のものに替えられた。控えは、はじめに開いたほうにできていて、
+    // 指定された場所にはない。道の文字は比べるだけで、開き直さない
+    if r.saved {
+        match to.shelf.in_place() {
+            Ok(true) => {}
+            Ok(false) => (r.saved, r.error, r.strange) = (false, Some("moved".into()), None),
+            Err(e) => r.fail(there(e)),
+        }
+    }
     r.ok = r.saved && r.error.is_none() && r.broken == 0 && r.damaged == 0 && r.unread == 0;
     let last = home.name(".backup-ok");
     if r.ok {
