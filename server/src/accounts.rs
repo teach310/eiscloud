@@ -1,5 +1,7 @@
 //! 人、端末、登録番号
 
+use std::collections::BTreeSet;
+
 use rusqlite::params;
 
 use crate::crypto::{base64url, hex, person_id, same, sha256};
@@ -262,6 +264,14 @@ pub fn devices(db: &Db, person: Option<&str>) -> Result<Vec<Device>> {
     db.all("SELECT id, person, name, created_at FROM devices WHERE ?1 IS NULL OR person = ?1 ORDER BY created_at, id", [person], |r| {
         Ok(Device { id: r.get(0)?, person: r.get(1)?, name: r.get(2)?, created_at: r.get(3)? })
     })
+}
+
+/// このうち、もう外されている端末
+pub fn removed(db: &Db, mut devices: BTreeSet<String>) -> Result<BTreeSet<String>> {
+    for id in db.all("SELECT id FROM devices", [], |r| r.get::<_, String>(0))? {
+        devices.remove(&id);
+    }
+    Ok(devices)
 }
 
 /// 端末を外す。person を渡すと、その人の端末だけが対象
