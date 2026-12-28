@@ -33,11 +33,7 @@ function place(name: string) {
     root, state, to, db, call,
     set: (file: string, text: string) => writeFileSync(join(state, file), `${text}\n`),
     get: (file: string) => readFileSync(join(state, file), 'utf8').trim(),
-    /** 1晩分。before が失敗したら、控えは動かない */
-    night: (more: NodeJS.ProcessEnv = {}, before = true) => {
-      assert.equal(call(['begin']).code, 0);
-      return before ? call(['run', to], more) : null;
-    },
+    night: (more: NodeJS.ProcessEnv = {}) => call(['run', to], more),
     /** 見て、新しく届いた通知を返す */
     watch: (more: NodeJS.ProcessEnv = {}, code = 0): string[] => {
       assert.equal(call(['watch'], more).code, code);
@@ -55,7 +51,7 @@ test('つながっていない置き場所には書かない。通知は、同�
   const p = place('a');
   await begin(p.db);
   // つながっていない：つなぐ先の空のフォルダだけが見えている
-  assert.equal(p.night()!.code, 1);
+  assert.equal(p.night().code, 1);
   assert.deepEqual(readdirSync(p.to), []);
   assert.equal(p.get('state'), 'not_prepared');
   assert.deepEqual(p.watch(), ['2|failed|eiscloud の控えを取れませんでした（not_prepared）']);
@@ -66,13 +62,13 @@ test('つながっていない置き場所には書かない。通知は、同�
   assert.deepEqual(readdirSync(p.to), []);
 
   // 違う失敗は、1回だけ伝える。前の失敗に戻っても、鳴らさない
-  p.night({}, false);
-  assert.deepEqual(p.watch(), ['2|failed|eiscloud の控えを始められませんでした。控えの前に動かすコマンドが失敗しています']);
+  p.night({ EISCLOUD_BACKUP_KEY: join(p.root, 'none') });
+  assert.deepEqual(p.watch(), ['2|failed|eiscloud の控えを取れませんでした（no_key）']);
   p.night();
   assert.deepEqual(p.watch(), []);
 
   cli(p.db, 'backup', p.to, '--new');
-  const ok = p.night()!;
+  const ok = p.night();
   assert.deepEqual([ok.code, (JSON.parse(ok.out) as { ok: boolean }).ok, p.get('state')], [0, true, 'ok']);
   assert.deepEqual([...p.watch(), ...p.watch()], ['2|recovered|eiscloud の控えが、また取れるようになりました']);
   p.night();
@@ -162,16 +158,14 @@ test('ユニットの見本に、書き間違いや、知らない項目がな�
   const units = join(dir, 'units');
   cpSync(DEPLOY, units, { recursive: true });
   const names = readdirSync(units).filter((n) => /\.(service|timer)$/.test(n));
-  assert.equal(names.length, 5);
+  assert.equal(names.length, 6);
   for (const name of names) {
     // まだ置いていないので、実行ファイルの場所だけを、いまあるものに替える
     const text = readFileSync(join(units, name), 'utf8');
-    writeFileSync(join(units, name), text.replaceAll('/usr/local/lib/eiscloud/eiscloud-backup', SCRIPT).replaceAll('/usr/local/bin/eiscloud', BIN));
+    writeFileSync(join(units, name), text.replaceAll('/usr/local/lib/eiscloud/eiscloud-backup', SCRIPT).replaceAll('/usr/local/bin/eiscloud', BIN).replaceAll(/\/etc\/eiscloud\/(before|after)$/gm, '/bin/true'));
   }
-  for (const [from, to] of [['eiscloud-backup.service.d/home.conf.example', 'eiscloud-backup.service.d/home.conf'], ['relay.conf', 'relay.service.d/eiscloud.conf']] as const) {
-    mkdirSync(join(units, to, '..'), { recursive: true });
-    writeFileSync(join(units, to), readFileSync(join(units, from), 'utf8').replaceAll(/\/etc\/eiscloud\/(before|after)/g, '/bin/true'));
-  }
+  mkdirSync(join(units, 'relay.service.d'));
+  cpSync(join(units, 'relay.conf'), join(units, 'relay.service.d/eiscloud.conf'));
   writeFileSync(join(units, 'relay.service'), '[Service]\nExecStart=/bin/true\n');
   const paths = [...names, 'relay.service'].map((n) => join(units, n));
   const r = spawnSync('systemd-analyze', ['verify', '--man=no', ...paths], { encoding: 'utf8' });

@@ -1,7 +1,6 @@
 #!/bin/sh
 # 定期の控えと、取れていないときの通知。eiscloud-backup.service と eiscloud-backup-watch.service が使う。
 #
-#   begin         これから控えを取る、と記録する
 #   run <フォルダ> 控えを取り、結果を記録する
 #   watch         記録を見て、要るときだけ、通知のコマンドを呼ぶ
 #
@@ -80,7 +79,6 @@ watch() {
   case $state in
     never) text='eiscloud の控えが、まだ一度も取れていません' ;;
     late) text="eiscloud の控えが、${days}日より長く取れていません" ;;
-    not_started) text='eiscloud の控えを始められませんでした。控えの前に動かすコマンドが失敗しています' ;;
     not_finished) text='eiscloud の控えが、途中で止まりました' ;;
     crashed) text='eiscloud の控えのコマンドが、結果を出さずに終わりました' ;;
     incomplete) text='eiscloud の控えはできましたが、壊れているか、確認できないものがあります' ;;
@@ -92,8 +90,7 @@ watch() {
 }
 
 case "${1:-}" in
-  begin) put state not_started ;;
   run) run "${2:?控えのフォルダを指定してください}" ;;
   watch) watch ;;
-  *) echo '使い方: eiscloud-backup begin | run <フォルダ> | watch' >&2; exit 2 ;;
+  *) echo '使い方: eiscloud-backup run <フォルダ> | watch' >&2; exit 2 ;;
 esac

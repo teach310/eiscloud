@@ -23,6 +23,9 @@ units() {
 told() { same "$(sudo tail -n 1 /var/lib/eiscloud-backup/sent)" "$1"; }
 sent() { sudo cat /var/lib/eiscloud-backup/sent | wc -l; }
 mode() { echo "$1" | sudo tee $MODE >/dev/null; }
+tries() { sudo cat /run/eiscloud-after | wc -l; }
+# after は、控えが終わったあとに動く
+cleaned() { for _ in $(seq 50); do [ "$(tries)" -lt "$1" ] || break; sleep 0.1; done; same "$(tries)" "$1"; }
 state() { sudo cat /var/lib/eiscloud-backup/state; }
 
 say 'サーバーを置く'
@@ -76,7 +79,6 @@ kill $other
 
 say '家に合わせて書くもの'
 sudo install -d -m 700 -o eiscloud -g eiscloud $SHARE
-sudo install -D -m 644 deploy/eiscloud-backup.service.d/home.conf.example /etc/systemd/system/eiscloud-backup.service.d/home.conf
 sudo install -m 700 /dev/stdin /etc/eiscloud/before <<END
 #!/bin/sh
 case \$(cat $MODE) in
@@ -103,6 +105,7 @@ mode ok
 
 say '鍵と、はじめての控え'
 eis backup-key new
+sudo touch /run/eiscloud-after
 inside 'ls /var/lib/eiscloud' >/dev/null
 no inside 'cat /etc/eiscloud/key/backup.key 2>/dev/null'
 sudo systemctl start eiscloud-backup-watch
@@ -114,24 +117,27 @@ mountpoint $TO
 eis backup $TO --new
 sudo cat /etc/eiscloud/key/backup.key | eis backup-key check $TO
 sudo /etc/eiscloud/after
+ran=$(tries)
 sudo systemctl start eiscloud-backup
 same "$(state)" ok
+cleaned $((ran + 1))
 no mountpoint -q $TO
 sudo systemctl start eiscloud-backup-watch
 told 'recovered eiscloud の控えが、また取れるようになりました'
 sudo systemctl enable --now eiscloud-backup.timer eiscloud-backup-watch.timer
 
 say 'つながっていないとき'
-for how in 'asleep not_started' 'nothing not_prepared'; do
-  mode "${how% *}"
-  ran=$(wc -l </run/eiscloud-after)
-  before=$(sent)
+for how in asleep nothing; do
+  mode $how
+  ran=$(tries)
   no sudo systemctl start eiscloud-backup
-  same "$(state)" "${how#* }"
+  same "$(state)" not_prepared
   same "$(ls -A $TO)" ''
-  same "$(wc -l </run/eiscloud-after)" $((ran + 1))
+  cleaned $((ran + 1))
   for _ in 1 2 3; do sudo systemctl start eiscloud-backup-watch; done
-  same "$(sent)" $((before + 1))
+  # 同じ種類の失敗なので、通知は、2つ合わせて1回
+  told 'failed eiscloud の控えを取れませんでした（not_prepared）'
+  same "$(sent)" 3
 done
 mode ok
 sudo systemctl start eiscloud-backup eiscloud-backup-watch

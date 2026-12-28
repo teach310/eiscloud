@@ -1,20 +1,19 @@
 # 控えを1回取って終わる。eiscloud-backup.timer が動かす。
-# 置き場所の機械を起こす・つなぐ、外す・寝かせるは、eiscloud-backup.service.d/ に差し込む
+# 置き場所の機械を起こす・つなぐ、外す・寝かせるは、eiscloud-backup-share.service がする
 [Unit]
 Description=eiscloud の控えを取る
-After=eiscloud.service
+# つなぐのに失敗しても、控えのコマンドは動かす。印がないので書かずに失敗し（not_prepared）、それが記録に残る
+Wants=eiscloud-backup-share.service
+After=eiscloud.service eiscloud-backup-share.service
 
 [Service]
 Type=oneshot
-# 差し込んだ ExecStartPre は、この後ろに続く。そこで失敗したことも、記録に残る
-ExecStartPre=/usr/local/lib/eiscloud/eiscloud-backup begin
 ExecStart=/usr/local/lib/eiscloud/eiscloud-backup run /mnt/eiscloud-backup
 Environment=EISCLOUD_DB=/var/lib/eiscloud/eiscloud.db
 Environment=EISCLOUD_BACKUP_KEY=/etc/eiscloud/key/backup.key
 Environment=EISCLOUD_BACKUP_STATE=/var/lib/eiscloud-backup
 # 進まないまま 10 分たつと、控えのコマンドが自分でやめる。これは、進んではいるが終わらないとき
 TimeoutStartSec=6h
-TimeoutStopSec=5min
 
 # ほかの仕事のじゃまをしない
 Nice=19
@@ -35,8 +34,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 
-# 控えのコマンドは、ネットワークを使わない。置き場所をつなぐのは、差し込んだコマンドと OS がする。
-# PrivateNetwork= や IPAddressDeny= は付けない。頭に + を付けたコマンドにも効くので、機械を起こせず、つないだ場所も見えなくなる
+# 控えのコマンドは、ネットワークを使わない。離れた置き場所とのやりとりは、OS がする
 RestrictAddressFamilies=AF_UNIX
 
 NoNewPrivileges=yes

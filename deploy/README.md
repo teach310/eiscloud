@@ -6,9 +6,9 @@ Linux の機械に、systemd の常駐のサービスとして置く手順。毎
 |---|---|---|
 | `eiscloud.service` | `/etc/systemd/system/` | サーバー。常に動く |
 | `eiscloud-backup.service`、`.timer` | 同じ | 毎晩 3:30 に、控えを1回取って終わる |
+| `eiscloud-backup-share.service` | 同じ | 控えの前と後に、自分で書いたコマンド（下の `before`、`after`）を動かす |
 | `eiscloud-backup-watch.service`、`.timer` | 同じ | 毎日 9:00 に、控えが取れているかを見て終わる。取れていなければ通知する |
-| `eiscloud-backup` | `/usr/local/lib/eiscloud/` | 上の2つが使うスクリプト |
-| `eiscloud-backup.service.d/home.conf.example` | `/etc/systemd/system/eiscloud-backup.service.d/home.conf` | 控えの前と後に動かすコマンドを差し込む |
+| `eiscloud-backup` | `/usr/local/lib/eiscloud/` | 控えと、取れているかを見るのに使うスクリプト |
 | `relay.conf` | `/etc/systemd/system/<Tailscale の側のユニット>.service.d/eiscloud.conf` | 中継から、ほかのサービスに届かないようにする |
 
 家ごとに違うものは、見本に入っていない。次の3つを自分で書いて、`/etc/eiscloud/` に置く。
@@ -75,17 +75,15 @@ sudo systemctl daemon-reload && sudo systemctl restart <Tailscale の側のユ�
 ### 2. 家に合わせて書くもの
 
 ```sh
-sudo install -D -m 644 deploy/eiscloud-backup.service.d/home.conf.example /etc/systemd/system/eiscloud-backup.service.d/home.conf
 sudo install -m 700 <自分で書いた before> /etc/eiscloud/before
 sudo install -m 700 <自分で書いた after> /etc/eiscloud/after
 sudo install -m 750 -g eiscloud <自分で書いた notify> /etc/eiscloud/notify
-sudo systemctl daemon-reload
 ```
 
 - つないだフォルダは、`eiscloud` の利用者が書けるようにする（Windows の共有なら、つなぐときに `uid=eiscloud,gid=eiscloud`）
-- `before` と `after` は root で動くので、root だけが書けるようにする。裏で動き続けるプログラムを `before` から始めても、残らない
+- `before` と `after` は root で動くので、root だけが書けるようにする
 - `notify` は、権限を絞って動く。ホームのフォルダ、データ、鍵は見えず、`sudo` も使えない。送るのに鍵が要るなら、`/etc/eiscloud/` に、`eiscloud` の利用者だけが読める形で置く
-- 前と後に何もしなくてよいなら、`before`、`after`、`home.conf` は要らない
+- 前と後に何もしなくてよいなら、`before` と `after` は置かなくてよい
 
 ### 3. 控えの鍵
 
@@ -124,10 +122,10 @@ sudo systemctl enable --now eiscloud-backup.timer eiscloud-backup-watch.timer
 
 ## 控えが取れないとき
 
-- つながっていないときに、つなぐ先の空のフォルダへは書かない。フォルダに控えの印がなければ `not_prepared` で失敗する。つなぐ先のフォルダは root のものなので、書こうとしても書けない
+- つながっていないときに、つなぐ先の空のフォルダへは書かない。フォルダに控えの印がなければ `not_prepared` で失敗する。`before` が失敗したときも同じ。つなぐ先のフォルダは root のものなので、書こうとしても書けない
 - 失敗は、次の 9:00 に通知する。同じ種類の失敗では、直るまで鳴らさない。違う種類の失敗になったら、それも1回だけ通知する。また取れたら、1回だけ伝える
 - 控えの timer が止まっているなどで、最後に取れてから3日を過ぎたときも、1回だけ通知する。日数は `EISCLOUD_BACKUP_LATE_DAYS`
-- 通知の文に入るのは、失敗の種類（`not_prepared` など。意味は [README](../README.md) の「控えを取る、戻す」）だけ。詳しいことは `journalctl -u eiscloud-backup` で見る
+- 通知の文に入るのは、失敗の種類（`not_prepared` など。意味は [README](../README.md) の「控えを取る、戻す」）だけ。詳しいことは `journalctl -u eiscloud-backup -u eiscloud-backup-share` で見る
 - 通知のコマンドが失敗したら、次の日にまた試す。`eiscloud-backup-watch.service` も失敗になる
 - 機械そのものが止まっていると、通知も出ない
 

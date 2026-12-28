@@ -1,9 +1,0 @@
-# /etc/systemd/system/eiscloud-backup.service.d/home.conf に置く。中のコマンドは、家に合わせて自分で書く。
-#
-# 頭の + は、root で、権限を絞らずに動かす印。だから、どちらのファイルも、フォルダも、root だけが書けるようにする。
-# before が失敗したら、控えは取らない。after は、before や控えが失敗しても、必ず動く
-[Service]
-# 控えの前：置き場所の機械を起こし、/mnt/eiscloud-backup につなぐ。つながらなければ、0 でない終了コードで終わる
-ExecStartPre=+/etc/eiscloud/before
-# 控えの後：外して、寝かせる。つながっていないときに呼ばれても困らないように書く
-ExecStopPost=+/etc/eiscloud/after
