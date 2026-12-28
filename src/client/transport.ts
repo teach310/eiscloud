@@ -29,39 +29,59 @@ export interface FileTransport {
 /** 少しも進まない時間の上限。全体の長さでは切らない。遅い回線で、大きいものを送れなくなるため */
 const SILENT_MS = 60_000;
 
-/** tick を呼ばないまま SILENT_MS がたつか、signal が切れたら、切れる合図 */
-function patience(signal: AbortSignal): { signal: AbortSignal; tick: () => void; done: () => void } {
+/** fetch では、送れた量が分からない。送り終えるまでは、この速さ（1ミリ秒に送るバイト数）より遅くないとみて待つ */
+const SLOWEST = 8;
+
+/** tick を呼ばないまま SILENT_MS がたつか、signal が切れたら、切れる合図。はじめの1回だけは、sending ミリ秒長く待つ */
+function patience(signal?: AbortSignal, sending = 0): { signal: AbortSignal; tick: () => void; done: () => void } {
   const own = new AbortController();
   let timer: ReturnType<typeof setTimeout>;
-  const tick = (): void => {
+  const wait = (ms: number): void => {
     clearTimeout(timer);
-    timer = setTimeout(() => own.abort(), SILENT_MS);
+    timer = setTimeout(() => own.abort(), ms);
   };
+  const tick = (): void => wait(SILENT_MS);
   const stop = (): void => own.abort();
-  signal.addEventListener('abort', stop);
-  if (signal.aborted) stop();
-  tick();
+  signal?.addEventListener('abort', stop);
+  if (signal?.aborted) stop();
+  wait(SILENT_MS + sending);
   return {
     signal: own.signal, tick,
     done: () => {
       clearTimeout(timer);
-      signal.removeEventListener('abort', stop);
+      signal?.removeEventListener('abort', stop);
     },
   };
 }
 
 export function httpTransport(url: string): Transport {
   return async (path, key, body) => {
-    const res = await fetch(url + path, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
-      credentials: 'omit',
-      redirect: 'error',
-      cache: 'no-store',
-    });
-    return { status: res.status, body: await res.json(), server: res.headers.get('x-eiscloud') };
+    const sent = new TextEncoder().encode(JSON.stringify(body));
+    const wait = patience(undefined, sent.length / SLOWEST);
+    try {
+      const res = await fetch(url + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
+        body: sent,
+        signal: wait.signal,
+        credentials: 'omit',
+        redirect: 'error',
+        cache: 'no-store',
+      });
+      wait.tick();
+      const reader = res.body?.getReader();
+      const utf8 = new TextDecoder();
+      let text = '';
+      for (;;) {
+        const got = await reader?.read();
+        if (!got || got.done) break;
+        wait.tick();
+        text += utf8.decode(got.value, { stream: true });
+      }
+      return { status: res.status, body: JSON.parse(text + utf8.decode()), server: res.headers.get('x-eiscloud') };
+    } finally {
+      wait.done();
+    }
   };
 }
 

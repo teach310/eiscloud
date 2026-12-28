@@ -34,6 +34,39 @@ const send = async (d: Device) => {
   await d.sync();
   assert.equal(await d.cloud.sendFiles(), 'ok');
 };
+/** 端末の置き場に上限がある端末 */
+const small = (limit: number): MemoryStore => {
+  const store = new MemoryStore();
+  const { put, keys, get } = store.bodies;
+  store.bodies.put = async (k, body) => {
+    let total = body.size;
+    for (const key of await keys()) if (key !== k) total += (await get(key))?.size ?? 0;
+    if (total > limit) throw new DOMException('full', 'QuotaExceededError');
+    return put(k, body);
+  };
+  return store;
+};
+/** 次の受け取りを、半分まで届いたところで止める。返ってきた関数を呼ぶと、続きが届く */
+const halfway = (d: Device): { half: Promise<void>; go: () => void } => {
+  const { receive } = d.files;
+  const [half, rest] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  d.files.receive = async (...args) => {
+    d.files.receive = receive;
+    const { status, body } = await receive(...args);
+    return { status, body: (async function* () {
+      let n = 0;
+      for await (const chunk of body!) {
+        if (n++ === 1) {
+          await new Promise((done) => setTimeout(done, 20)); // 届いた分を置き終えるまで
+          half.resolve();
+          await rest.promise;
+        }
+        yield chunk;
+      }
+    })() };
+  };
+  return { half: half.promise, go: rest.resolve };
+};
 const TEXT = 'the quick brown fox jumps over the lazy dog'; // 部分6つ
 /** ライブラリを通さずに尋ねる */
 const ask = (w: World, d: Device, path: string, body: object) => w.call(`/v1/files/${path}`, d.key, body);
@@ -785,40 +818,32 @@ test('送っているファイルを取りやめると、それを使う書き�
 
 test('端末の置き場がいっぱいなら、サーバーから取り直せるものを古い順に捨て、まだ送っていないものは捨てない', async () => {
   const { w, phone, mac } = await family();
-  const store = new MemoryStore();
-  const small = await w.device(phone.person, { store });
-  const { put, keys, get } = store.bodies;
-  store.bodies.put = async (k, body) => {
-    let total = body.size;
-    for (const key of await keys()) if (key !== k) total += (await get(key))!.size;
-    if (total > 100) throw new DOMException('full', 'QuotaExceededError');
-    return put(k, body);
-  };
+  const mini = await w.device(phone.person, { store: small(100) });
   const g = await phone.create('things', 'private');
   const ids: string[] = [];
   for (let i = 0; i < 4; i++) ids.push(await attach(phone, g, `i${i}`, String(i).repeat(30)));
   await send(phone);
-  await small.sync();
+  await mini.sync();
   for (const i of [0, 1, 2]) {
     w.now += 1000;
-    assert.equal(await open(small, g, ids[i]!), String(i).repeat(30));
+    assert.equal(await open(mini, g, ids[i]!), String(i).repeat(30));
   }
   w.now += 1000;
-  await open(small, g, ids[0]!); // 使ったばかりにする
-  small.offline = true;
-  const mine = await attach(small, g, 'mine', 'm'.repeat(40));
-  assert.deepEqual((await small.cloud.files()).map((f) => f.id).sort(), [ids[0]!, ids[2]!, mine].sort());
-  const second = await attach(small, g, 'mine2', 'n'.repeat(60));
-  assert.deepEqual((await small.cloud.files()).map((f) => f.id).sort(), [mine, second].sort());
-  await assert.rejects(small.cloud.addFile(g, blob('too much')), code('device_full'));
-  small.offline = false;
+  await open(mini, g, ids[0]!); // 使ったばかりにする
+  mini.offline = true;
+  const mine = await attach(mini, g, 'mine', 'm'.repeat(40));
+  assert.deepEqual((await mini.cloud.files()).map((f) => f.id).sort(), [ids[0]!, ids[2]!, mine].sort());
+  const second = await attach(mini, g, 'mine2', 'n'.repeat(60));
+  assert.deepEqual((await mini.cloud.files()).map((f) => f.id).sort(), [mine, second].sort());
+  await assert.rejects(mini.cloud.addFile(g, blob('too much')), code('device_full'));
+  mini.offline = false;
   // 端末に残せなくても、開くことはできる
-  assert.equal(await open(small, g, ids[3]!), '3'.repeat(30));
-  assert.equal((await small.cloud.files()).length, 2);
-  await send(small);
+  assert.equal(await open(mini, g, ids[3]!), '3'.repeat(30));
+  assert.equal((await mini.cloud.files()).length, 2);
+  await send(mini);
   await mac.sync();
   assert.equal(await open(mac, g, mine), 'm'.repeat(40));
-  assert.equal(await open(small, g, ids[3]!), '3'.repeat(30));
+  assert.equal(await open(mini, g, ids[3]!), '3'.repeat(30));
   w.end();
 });
 
@@ -1218,6 +1243,179 @@ test('記録があるのに中身がなくなっていたら、次の起動で�
     assert.equal(onDisk(w).length, 1, state);
     await mac.sync();
     assert.equal(await open(mac, g, id), TEXT, state);
+    w.end();
+  }
+});
+
+test('置き場が足りない端末で、いくつも同時に開いても、どれも開ける。別のタブが、受け取っている最中のものを捨てても開ける', async () => {
+  const { w, phone } = await family();
+  const mac = await w.device(phone.person, { store: small(100) });
+  const g = await phone.create('things', 'private');
+  const texts = ['a', 'b', 'c', 'd'].map((x) => x.repeat(60));
+  const ids: string[] = [];
+  for (const [i, text] of texts.entries()) ids.push(await attach(phone, g, `i${i}`, text));
+  await send(phone);
+  await mac.sync();
+  for (let i = 0; i < 5; i++) assert.deepEqual(await Promise.all(ids.map((id) => open(mac, g, id))), texts);
+  const tab = new Device(w, mac.person, { store: mac.store });
+  await tab.reopen();
+  for (let i = 0; i < 5; i++) assert.deepEqual(await Promise.all(ids.map((id, n) => open(n % 2 ? tab : mac, g, id))), texts);
+  w.end();
+});
+
+test('同じファイルを2か所で開いて、先に開いたほうがやめても、もう片方は開ける。みんながやめたら受け取るのも止まり、また開ける', async () => {
+  const { w, phone, mac } = await family();
+  const g = await phone.create('things', 'private');
+  const id = await attach(phone, g, 'a', TEXT);
+  await send(phone);
+  await mac.sync();
+  const { receive } = mac.files;
+  let count = 0;
+  let signal!: AbortSignal;
+  mac.files.receive = async (key, file, from, stop) => {
+    count++;
+    signal = stop;
+    await new Promise<void>((go, fail) => {
+      const timer = setTimeout(go, 20);
+      stop.addEventListener('abort', () => {
+        clearTimeout(timer);
+        fail(new Error('offline'));
+      });
+    });
+    return receive(key, file, from, stop);
+  };
+  const start = (stop: AbortController) => mac.cloud.openFile(g, id, { signal: stop.signal });
+  const begun = () => new Promise((done) => setTimeout(done, 5));
+  const [one, two, three] = [new AbortController(), new AbortController(), new AbortController()];
+  const first = start(one);
+  const second = open(mac, g, id);
+  await begun();
+  one.abort();
+  await assert.rejects(first, code('offline'));
+  assert.equal(await second, TEXT);
+  assert.equal(count, 1);
+
+  await mac.store.tx('readwrite', async (tx) => {
+    for (const f of await tx.all('files')) tx.del('files', f.k);
+    for (const h of await tx.all('hashes')) tx.del('hashes', h.k);
+  });
+  const both = [start(two), start(three)];
+  await begun();
+  two.abort();
+  assert.equal(signal.aborted, false);
+  three.abort();
+  for (const b of both) await assert.rejects(b, code('offline'));
+  assert.equal(signal.aborted, true);
+  assert.equal(await open(mac, g, id), TEXT);
+  assert.equal(count, 3);
+  w.end();
+});
+
+test('ファイルを預けた直後に止まり、使う件を送っていなくても、次の sendFiles で送る', async () => {
+  const { w, phone, mac } = await family();
+  const g = await phone.create('things', 'private');
+  await phone.sync();
+  const id = await attach(phone, g, 'a', TEXT);
+  // 預かったと記録したあと、使う件を送る前に、アプリが落ちる
+  phone.onArrive = async (path) => {
+    if (path !== '/v1/sync') return () => undefined;
+    phone.cloud.close();
+    return new Promise(() => undefined);
+  };
+  void phone.cloud.sendFiles();
+  while ((await phone.cloud.files())[0]!.state !== 'here') await new Promise((done) => setTimeout(done, 1));
+  phone.onArrive = null;
+  await phone.reopen();
+  w.now += 16_000; // 落ちたアプリが持っていた、送る役の期限が切れるまで
+  assert.deepEqual([await phone.cloud.pendingCount(), (await phone.cloud.files())[0]!.state], [1, 'here']);
+  assert.equal(await phone.cloud.sendFiles(), 'ok');
+  assert.equal(await phone.cloud.pendingCount(), 0);
+  await mac.sync();
+  assert.equal(await open(mac, g, id), TEXT);
+  w.end();
+});
+
+test('start() で動かしていて、置き場がいっぱいで送れないファイルが残っても、同期を続けて繰り返さない', async () => {
+  const { w, phone } = await family();
+  const g = await phone.create('things', 'private');
+  await phone.sync();
+  await attach(phone, g, 'a', TEXT);
+  phone.files.send = async () => ({ status: 507, body: {} });
+  let syncs = 0;
+  phone.onArrive = async (path) => {
+    if (path === '/v1/sync') syncs++;
+    return () => undefined;
+  };
+  phone.cloud.start(1_000_000);
+  await new Promise((done) => setTimeout(done, 50));
+  phone.cloud.stop();
+  assert.ok(syncs >= 1 && syncs <= 2, `${syncs} 回`);
+  assert.equal(await phone.cloud.pendingCount(), 1);
+  w.end();
+});
+
+test('受け取っている最中のものを別のタブが捨てても、記録のない中身を端末に残さず、次のファイルを足せる', async () => {
+  const { w, phone } = await family();
+  const g = await phone.create('things', 'private');
+  const id = await attach(phone, g, 'a', 'a'.repeat(60));
+  await send(phone);
+  const mac = await w.device(phone.person, { store: small(100) });
+  const tab = new Device(w, phone.person, { store: mac.store });
+  await tab.reopen();
+  await mac.sync();
+  const { half, go } = halfway(mac);
+  const opening = open(mac, g, id);
+  await half;
+  const other = await tab.cloud.addFile(g, blob('b'.repeat(90)));
+  assert.equal(await tab.cloud.stopFile(g, other), true);
+  go();
+  assert.equal(await opening, 'a'.repeat(60));
+  assert.deepEqual(await mac.store.bodies.keys(), []);
+  assert.equal(await open(mac, g, await mac.cloud.addFile(g, blob('c'.repeat(90)))), 'c'.repeat(90));
+  w.end();
+});
+
+test('置き場が足りない端末でも、受け取っている間に、自分のファイルを足せる。受け取っているほうも開ける', async () => {
+  const { w, phone } = await family();
+  const g = await phone.create('things', 'private');
+  const [first, id] = [await attach(phone, g, 'a', 'a'.repeat(20)), await attach(phone, g, 'b', 'b'.repeat(60))];
+  await send(phone);
+  const mac = await w.device(phone.person, { store: small(100) });
+  await mac.sync();
+  await open(mac, g, first);
+  const { half, go } = halfway(mac);
+  const opening = open(mac, g, id);
+  await half;
+  // 捨てるのは、受け取り終えているものが先
+  const little = await mac.cloud.addFile(g, blob('c'.repeat(60)));
+  assert.deepEqual((await mac.cloud.files()).map((f) => f.state).sort(), ['receiving', 'waiting']);
+  assert.equal(await mac.cloud.stopFile(g, little), true);
+  const mine = await mac.cloud.addFile(g, blob('d'.repeat(80)));
+  go();
+  assert.equal(await opening, 'b'.repeat(60));
+  assert.equal(await open(mac, g, mine), 'd'.repeat(80));
+  assert.equal((await mac.store.bodies.keys()).length, 1);
+  w.end();
+});
+
+test('受け取っている間にまとまりが見えなくなったら、端末に残せるかどうかによらず、渡さない', async () => {
+  for (const limit of [10, 100]) {
+    const { w, phone, two } = await family();
+    const g = await phone.create('things', 'family');
+    const id = await attach(phone, g, 'a', 'a'.repeat(60));
+    await send(phone);
+    const other = await w.device(two, { store: small(limit) });
+    await other.sync();
+    const { half, go } = halfway(other);
+    const opening = open(other, g, id);
+    opening.catch(() => undefined);
+    await half;
+    await phone.share(g, 'private');
+    await phone.sync();
+    await other.sync();
+    go();
+    await assert.rejects(opening, code('not_found'), `${limit}`);
+    assert.deepEqual(await other.store.bodies.keys(), []);
     w.end();
   }
 });
