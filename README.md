@@ -209,7 +209,7 @@ npm run test:long -- --minutes 30      # 長いランダム試験（--rewind、-
 npm run test:long -- --seed 123        # 同じ種なら、必ず同じ結果になる
 npm run test:long -- --small 4         # 小さな場面を、4手までの全部の手順で調べる（数時間）
 npm run test:long -- --small 3 --rebuild  # 控えなしの作り直しも混ぜる
-npm run test:long -- --small 3 --client rust  # Rust 版の端末で調べる（mix なら混ぜる）
+npm run test:long -- --small 3 --client rust  # Rust 版の端末で調べる（mix なら混ぜる）。--seed が同じなら、どの版でも、通り数も手数も同じになる
 npm run test:big                       # 2GB のファイルを送り、受け取り、控えて戻し、速さとメモリを測る（空きが 7GB ほど要る）
 ```
 

@@ -27,11 +27,13 @@ testing.client = values.client as Engine;
 
 if (values.small !== undefined) {
   let failed = 0;
+  const seed = Number(values.seed ?? Math.floor(Math.random() * 1e9));
+  console.log(`種 ${seed}`);
   for (const devices of [['phone', 'other'], ['phone', 'mac'], ['phone', 'mac', 'other']] as Name[][])
     for (const start of ['あり', '遅れ', 'なし', '印'] as SmallOptions['start'][]) for (const scope of ['family', 'private'] as const) {
       if ((values.devices ?? devices.join()) !== devices.join() || (values.start ?? start) !== start || (values.scope ?? scope) !== scope) continue;
       const from = Date.now();
-      const s = await Small.open({ devices, start, scope, steps: Number(values.small), rebuild: values.rebuild });
+      const s = await Small.open({ devices, start, scope, steps: Number(values.small), rebuild: values.rebuild, seed });
       const { states } = await s.explore((path, e) => {
         if (failed++ < 10) console.log(`手順「${path.join(' ')}」で失敗`, e);
       });

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { copyFileSync } from 'node:fs';
 import { MemoryStore, type Store, TABLES, type Table, type Tx } from '../src/client/store.ts';
-import { Device, World, testing } from './harness.ts';
+import { Device, World, random, testing } from './harness.ts';
 import { RustSnapStore } from './rust-client.ts';
 import { Server } from './testkit.ts';
 
@@ -20,6 +20,8 @@ export interface SmallOptions {
   steps: number;
   /** 控えなしの作り直しも、手順に入れる */
   rebuild?: boolean;
+  /** ID と鍵を作る種。同じ種なら、通り数も手数も、いつも同じになる。端末の版が違っても同じ */
+  seed?: number;
   /** 終わる時刻。過ぎたら、そこまでの数を返す */
   until?: number;
 }
@@ -104,7 +106,7 @@ interface Item { data: unknown; deleted: boolean | number; ver: string; was: str
 interface Pending { op: { kind: string; uid: string; data?: unknown } }
 
 export class Small {
-  readonly #w = new World();
+  readonly #w: World;
   readonly #o: SmallOptions;
   #devices: Device[] = [];
   #stores: (SnapStore | RustSnapStore)[] = [];
@@ -130,6 +132,7 @@ export class Small {
   transitions = 0;
 
   private constructor(o: SmallOptions) {
+    this.#w = new World(o.seed === undefined ? null : random(o.seed));
     this.#o = o;
   }
   static async open(o: SmallOptions): Promise<Small> {
