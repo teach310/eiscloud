@@ -47,6 +47,10 @@ pub trait Shelf {
     fn link(&self, from: &str, to: &str) -> Result<()>;
     /// あと何バイト書けるか。分からなければ None
     fn free(&self) -> Result<Option<u64>>;
+    /// 指定された道の先が、いまも、使っているフォルダか。控えの側でだけ使う
+    fn in_place(&self) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 pub struct Folder {
@@ -264,6 +268,8 @@ fn upward(at: impl AsFd, path: &Path, moved: &AtomicU64) -> Result<Vec<Same>> {
 /// リンクやパイプを見つけたら、触らずに `odd` の失敗を返す
 pub struct Guarded {
     root: File,
+    /// 指定された道。開き直すのには使わない。`in_place` で比べるだけ
+    path: PathBuf,
     moved: Arc<AtomicU64>,
 }
 impl Guarded {
@@ -271,6 +277,7 @@ impl Guarded {
     /// data がまだなければ、作ることになる場所で見る
     pub fn open(root: &Path, data: &[&Path], moved: Arc<AtomicU64>) -> Result<Option<Guarded>> {
         moved.fetch_add(1, Ordering::Relaxed);
+        let path = root.to_owned();
         let root = File::from(rustix::fs::open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
         let above = upward(&root, Path::new("."), &moved)?;
         for data in data {
@@ -288,7 +295,7 @@ impl Guarded {
                 break;
             }
         }
-        Ok(Some(Guarded { root, moved }))
+        Ok(Some(Guarded { root, path, moved }))
     }
     /// path にあるファイルが、この置き場所の中にあるか
     pub fn holds(&self, path: &Path) -> Result<bool> {
@@ -413,6 +420,15 @@ impl Shelf for Guarded {
     fn free(&self) -> Result<Option<u64>> {
         let s = fstatvfs(self.open_dir("")?).map_err(Error::from)?;
         Ok((s.f_blocks > 0).then(|| s.f_bavail.saturating_mul(s.f_frsize)))
+    }
+    fn in_place(&self) -> Result<bool> {
+        self.moved.fetch_add(1, Ordering::Relaxed);
+        match statat(CWD, &self.path, AtFlags::empty()) {
+            Ok(found) => Ok(same(&found) == same(&fstat(&self.root)?)),
+            // なくなったか、途中がフォルダでなくなった
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 }
 

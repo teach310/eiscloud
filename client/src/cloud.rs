@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use rusqlite::params;
+use rusqlite::{Row, params};
 
 use crate::enqueue::{Change, Queue, view};
 use crate::error::{Code, Error, Result};
@@ -13,7 +13,7 @@ use crate::outside::{Net, Outside, Reply, new_id};
 use crate::protocol::{OPS_PER_REQUEST, PART_BYTES, SERVERS, Scope, owner_of};
 use crate::receive::Receiver;
 use crate::recover::refs;
-use crate::store::{Store, Tx};
+use crate::store::{Forgot, Store, Tx};
 use crate::wire::{Account, Device, Fields, FileRef, History, Json, Me, Person, Trash, Version};
 
 /// 1回に送る量の目安。サーバーが受け取る上限より、十分小さくする
@@ -246,14 +246,14 @@ impl Cloud {
         Ok(())
     }
 
-    /// この端末に残っているものを全部消す。送れていない変更と、送れなかった分も消える
-    pub async fn forget(&self) -> Result<()> {
-        self.store.tx(|tx| tx.wipe())?;
-        self.store.forget_log();
+    /// この端末に残っているものを全部消す。送れていない変更と、送れなかった分も消える。置き場がいっぱいでも消せる
+    pub async fn forget(&self) -> Result<Forgot> {
+        let forgot = self.store.erase()?;
         *self.me.borrow_mut() = None;
-        self.collect().await?;
+        // ファイルの中身が消えなければ、次に開いたときに、また消す
+        let files = self.collect().await;
         self.changed();
-        Ok(())
+        Ok(if files.is_ok() { forgot } else { Forgot::Partly })
     }
 
     // ---- 読む ----
@@ -286,7 +286,7 @@ impl Cloud {
             let last = "SELECT max(k) FROM outbox o WHERE o.group_id = ?1 AND o.id = i.id";
             tx.each(
                 &format!(
-                    "SELECT i.id, i.data, i.stamp FROM items i WHERE i.group_id = ?1 AND i.deleted = 0 AND ({last}) IS NULL ORDER BY i.id"
+                    "SELECT i.id, c.data, i.stamp FROM items i JOIN contents c USING (n) WHERE i.group_id = ?1 AND i.deleted = 0 AND ({last}) IS NULL ORDER BY i.id"
                 ),
                 [group],
                 |r| {
@@ -297,17 +297,20 @@ impl Cloud {
                     Ok(true)
                 },
             )?;
-            tx.each(
-                "SELECT i.id, i.data, i.at, i.k FROM outbox i WHERE i.group_id = ?1 AND i.kind = 'put'
+            // 番号だけを先に並べる。中身ごと並べ替えると、SQLite が中身を一時ファイルに書く
+            let waiting: Vec<i64> = tx.all(
+                "SELECT i.k FROM outbox i WHERE i.group_id = ?1 AND i.kind = 'put'
                  AND i.k = (SELECT max(k) FROM outbox o WHERE o.group_id = ?1 AND o.id = i.id) ORDER BY i.k",
                 [group],
-                |r| {
-                    let id: String = r.get(0)?;
-                    let files = pending_files(tx, group, &id, r.get(3)?)?;
-                    each(ItemView { id, data: r.get(1)?, updated_at: r.get(2)?, pending: true, files });
-                    Ok(true)
-                },
-            )
+                |r| r.get(0),
+            )?;
+            for k in waiting {
+                let read = |r: &Row<'_>| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?));
+                let (id, data, updated_at) = tx.get("SELECT id, data, at FROM outbox WHERE k = ?", [k], read)?.ok_or(Code::Local)?;
+                let files = pending_files(tx, group, &id, k)?;
+                each(ItemView { id, data, updated_at, pending: true, files });
+            }
+            Ok(())
         })
     }
 
@@ -365,11 +368,15 @@ impl Cloud {
 
     /// クラウドに入れられず、この端末だけに残っている、自分が書いた分。本人が選ぶまで消えない。
     /// reason が `ScopeChanged` か `NoFile` なら [`Cloud::resend_held`]、`NotFound` なら [`Cloud::save_held_as_new`] で救える
-    pub fn held(&self, service: Option<&str>) -> Result<Vec<Held>> {
+    /// 1つずつ渡す。全部をメモリに載せない。each の中から、この [`Cloud`] を呼ばないこと
+    pub fn each_held(&self, service: Option<&str>, mut each: impl FnMut(Held)) -> Result<()> {
         self.store.read(|tx| {
             let keys: Vec<String> =
                 tx.all("SELECT k FROM held WHERE kind = 'put' AND (?1 IS NULL OR service = ?1) ORDER BY k", [service], |r| r.get(0))?;
-            keys.iter().map(|k| Ok(held(tx, k)?.ok_or(Code::Local)?)).collect()
+            for k in &keys {
+                each(held(tx, k)?.ok_or(Code::Local)?);
+            }
+            Ok(())
         })
     }
     /// 「家族にする」を取りやめたまとまり。押したときの画面になかった中身があったか、サーバーを控えから戻したので、
@@ -525,6 +532,7 @@ impl Cloud {
 
     /// 送って、受け取る。動いている最中に呼ぶと、その時点までの変更も送り終えてから返る
     pub async fn sync(&self) -> Outcome {
+        self.store.erase_rest();
         let work = async || self.sync_all().await.map_or_else(Outcome::from, |()| Outcome::Ok);
         self.syncing.run(|| self.again.set(true), work).await
     }

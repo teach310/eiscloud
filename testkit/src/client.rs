@@ -20,7 +20,7 @@ use eiscloud_client::outside::{Incoming, Later, Net, Offline, Outside, PartInfo,
 use eiscloud_client::protocol::Scope;
 use eiscloud_client::store::Store;
 use eiscloud_client::{
-    Body, Cloud, Error, FileRef, FileState, FileView, GroupView, Held, ItemView, NewFile, Options, Outcome, Progress, Result, Version,
+    Body, Cloud, Error, FileRef, FileState, FileView, Forgot, GroupView, Held, ItemView, NewFile, Options, Outcome, Progress, Result, Version,
 };
 
 use crate::{Scripted, text, whole};
@@ -374,7 +374,7 @@ fn start(cloud: Rc<Cloud>, args: Object<'_>, task: i64, events: &Events) -> Late
             let (code, name) = (text("code"), text("name"));
             Box::pin(async move { cloud.register(&code, &name).await.map(nothing) })
         }
-        "forget" => Box::pin(async move { cloud.forget().await.map(nothing) }),
+        "forget" => Box::pin(async move { Ok((cloud.forget().await? == Forgot::All).to_string()) }),
         "sync" => Box::pin(async move { Ok(outcome(cloud.sync().await)) }),
         "groups" => Box::pin(async move { Ok(list(cloud.groups(&service.unwrap_or_default())?, |g| group_json(&g))) }),
         "items" => Box::pin(async move {
@@ -411,7 +411,11 @@ fn start(cloud: Rc<Cloud>, args: Object<'_>, task: i64, events: &Events) -> Late
                 Ok(list(made, |g| string(&g)))
             })
         }
-        "held" => Box::pin(async move { Ok(list(cloud.held(service.as_deref())?, |h| held_json(&h))) }),
+        "held" => Box::pin(async move {
+            let mut out = Vec::new();
+            cloud.each_held(service.as_deref(), |h| out.push(held_json(&h)))?;
+            Ok(format!("[{}]", out.join(",")))
+        }),
         "blockedShares" => Box::pin(async move { Ok(list(cloud.blocked_shares(service.as_deref())?, |g| string(&g))) }),
         "resendHeld" => Box::pin(async move { cloud.resend_held(&key, scope).await.map(nothing) }),
         "saveHeldAsNew" => {
@@ -626,7 +630,7 @@ fn dump(store: &Store, table: &str) -> String {
         ),
         "items" => (
             format!(
-                "'k', group_id || '/' || id, 'group', group_id, 'id', id, 'deleted', {}, 'data', json(data), 'ver', ver, 'stamp', stamp,
+                "'k', group_id || '/' || id, 'group', group_id, 'id', id, 'deleted', {}, 'data', json((SELECT data FROM contents c WHERE c.n = t.n)), 'ver', ver, 'stamp', stamp,
                  'rev', rev, 'born', born, 'seq', seq, 'was', was, 'known', known, 'mark', mark, 'foreign', iif(other, json('true'), NULL),
                  'files', json({FILES_OF_ITEM})",
                 flag("deleted")
@@ -699,9 +703,10 @@ const LOAD: [(&str, &[&str]); 5] = [
     (
         "items",
         &[
-            "INSERT INTO items SELECT value->>'group', value->>'id', value->>'deleted', value->'data', value->>'ver', value->>'stamp',
+            "INSERT INTO items SELECT key + 1, value->>'group', value->>'id', value->>'deleted', value->>'ver', value->>'stamp',
                value->>'rev', value->>'born', value->>'seq', value->>'was', value->>'known', value->>'mark', coalesce(value->>'foreign', 0)
              FROM json_each(?)",
+            "INSERT INTO contents SELECT key + 1, value->'data' FROM json_each(?)",
             "INSERT INTO refs SELECT i.value->>'group', i.value->>'id', f.key, f.value->>'id', f.value->>'size', f.value->>'hash',
                f.value->>'missing' FROM json_each(?) i, json_each(i.value, '$.files') f",
         ],

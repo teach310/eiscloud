@@ -17,5 +17,6 @@ mod net;
 pub mod protocol;
 pub mod room;
 pub mod seal;
+mod seats;
 pub mod shelf;
 mod worker;

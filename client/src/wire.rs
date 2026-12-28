@@ -122,9 +122,12 @@ impl<'a> Fields<'a> {
     pub fn scope(&self, key: &str) -> Result<Scope> {
         Ok(Scope::parse(&self.text(key)?).ok_or(Code::Server)?)
     }
-    /// なければ空
+    /// なければ、おかしな返事。空とみなすと、結果がまだ届いていないものとして、送り続けてしまう
     pub fn list(&self, key: &str) -> Result<Vec<Raw<'a>>> {
-        self.get(key).map_or(Ok(Vec::new()), |v| Ok(v.array(usize::MAX).ok_or(Code::Server)?))
+        Ok(self.maybe_list(key)?.ok_or(Code::Server)?)
+    }
+    pub fn maybe_list(&self, key: &str) -> Result<Option<Vec<Raw<'a>>>> {
+        self.get(key).map(|v| v.array(usize::MAX).ok_or_else(|| Code::Server.into())).transpose()
     }
     pub fn data(&self, key: &str) -> Result<String> {
         self.0.get(key).map_or(Ok("null".into()), |v| Ok(v.rewrite(DATA_DEPTH).ok_or(Code::Server)?))
@@ -134,7 +137,7 @@ impl<'a> Fields<'a> {
             let f = Fields::of(Some(v))?;
             Ok(FileRef { id: f.text("id")?, size: f.int("size")?, hash: f.text("hash")?, missing: f.flag("missing") })
         };
-        self.list("files")?.into_iter().map(one).collect()
+        self.maybe_list("files")?.unwrap_or_default().into_iter().map(one).collect()
     }
 }
 pub(crate) fn status(v: Raw<'_>) -> Result<Status> {
@@ -168,7 +171,8 @@ impl Account {
     /// サーバーの返事か、手元に残した形
     pub fn parse(text: &str) -> Option<Account> {
         let f = Fields::parse(text).ok()?;
-        let past = f.list("past").ok()?.into_iter().map(|v| Some(v.string()?.into_owned())).collect::<Option<_>>()?;
+        let past =
+            f.maybe_list("past").ok()?.unwrap_or_default().into_iter().map(|v| Some(v.string()?.into_owned())).collect::<Option<_>>()?;
         let [key, device, person, secret, server] = ["key", "device", "person", "secret", "server"].map(|k| f.maybe(k));
         Some(Account { key: key?, device: device?, person: person?, secret: secret?, server: server?, past })
     }

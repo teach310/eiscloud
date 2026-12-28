@@ -168,7 +168,7 @@ test('控えを取る間のどの瞬間に、フォルダや書きかけをリ�
   w.end();
 });
 
-test('控えや戻しの間のどの瞬間に、控えのフォルダそのものを、ほかのフォルダへのリンクに替えられても、はじめに開いたフォルダだけを使う', async () => {
+test('控えや戻しの間のどの瞬間に、控えのフォルダそのものを替えられても、はじめに開いたフォルダだけを使い、控えが指定した場所になければ失敗にする', async () => {
   const { w, to } = await scene();
   // 替えられた先。データベースと、控えと同じ形の名前と、本物の印がある
   const home = join(w.dir, 'home');
@@ -176,12 +176,12 @@ test('控えや戻しの間のどの瞬間に、控えのフォルダそのも�
   for (const name of ['eiscloud.db', 'eiscloud.db-wal', '20200101-000000.db', '20200101-000000.list.part', `files/${'0'.repeat(32)}`]) writeFileSync(join(home, name), 'keep');
   const before = everything(home);
   const [place, away] = [join(w.dir, 'place'), join(w.dir, 'away')];
-  const swapping = (at: number, run: (then: { at: number; header: string }[]) => void) => {
+  const swapping = (at: number, run: (then: { at: number; header: string }[]) => void, target: string | null = home) => {
     cpSync(to, place, { recursive: true });
-    run([{ at, header: JSON.stringify({ op: 'swap', path: place, to: home, away }) }]);
-    assert.ok(isLink(place), `${at} 回目に替えた`);
+    run([{ at, header: JSON.stringify({ op: 'swap', path: place, away, ...(target === null ? {} : { to: target }) }) }]);
+    assert.ok(target === home ? isLink(place) : existsSync(away), `${at} 回目に替えた`);
     assert.deepEqual(everything(home), before, `${at} 回目に`);
-    rmSync(place);
+    rmSync(place, { recursive: true, force: true });
     rmSync(away, { recursive: true });
   };
   const trial = join(w.dir, 'trial');
@@ -189,12 +189,25 @@ test('控えや戻しの間のどの瞬間に、控えのフォルダそのも�
   // 印を読む前から、片づけの終わりまで。古い世代を消す回にする
   const { steps, dropped } = tool.backup(w.places(trial), { days: 0, weeks: 0 });
   assert.equal(dropped, 1);
-  for (let at = 1; at <= steps; at++) {
-    swapping(at, (then) => {
-      const r = tool.backup(w.places(place), { days: 0, weeks: 0, then });
-      assert.deepEqual([r.ok, r.added, r.dropped], [true, 1, 1], `${at} 回目に`);
-      assert.deepEqual([lists(away).length, tool.check(w.places(away)).error], [2, null], '控えは、はじめに開いたほうに入る');
-    });
+  const record = join(w.dir, readdirSync(w.dir).find((n) => n.endsWith('.backup-ok'))!);
+  const old = '2020-01-01T00:00:00.000Z';
+  // リンクに替える、名前を変えるだけ、空のフォルダを代わりに置く
+  for (const target of [home, null, '']) {
+    const oks: boolean[] = [];
+    for (let at = 1; at <= steps; at++) {
+      writeFileSync(record, `${old}\n`);
+      swapping(at, (then) => {
+        const r = tool.backup(w.places(place), { days: 0, weeks: 0, then });
+        // 指定した場所には控えがないので、成功とは言わない
+        assert.deepEqual([r.ok, r.saved, r.error, r.lastOk], r.ok ? [true, true, null, r.at] : [false, false, 'moved', old], `${at} 回目に`);
+        assert.deepEqual([r.added, r.dropped], [1, 1], `${at} 回目に`);
+        assert.deepEqual([lists(away).length, tool.check(w.places(away)).error], [2, null], '控えは、はじめに開いたほうに入る');
+        oks.push(r.ok);
+      }, target);
+    }
+    // 成功と言えるのは、最後に比べたあとに替えられたときだけ。そのあとは、サーバーの側に記録を残すだけ
+    const compared = oks.indexOf(true);
+    assert.ok(compared > 0 && steps - compared < 15 && oks.slice(compared).every(Boolean), `${steps} 回のうち ${compared} 回`);
   }
   const good = elsewhere(w, to);
   const restoring = tool.restore(good).steps;

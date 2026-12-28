@@ -1,9 +1,12 @@
 //! 手元の記録。途中で落ちても、トランザクションの前か後のどちらかになる
 
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OptionalExtension, Params, Row, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Params, Row, TransactionBehavior};
 
 use crate::bodies::Bodies;
 use crate::error::{Code, Result};
@@ -13,57 +16,135 @@ use crate::wire::Account;
 /// 記録の形の番号。形を変えたら上げて、前の形から移す
 pub const VERSION: i64 = 1;
 const SCHEMA: &str = include_str!("schema.sql");
-/// 全部消すときの表。残りは、これらの行と一緒に消える
-const TABLES: [&str; 7] = ["meta", "groups", "items", "outbox", "held", "files", "hashes"];
+/// 全部消したあと、ディスクにまだ残っているもの。ないときは、行もない
+const ERASING: &str = "erasing";
+/// 全部消すときのために、先に取っておく大きさ。消すにも、少し書く場所が要る（1GB の記録で 1MB ほど）
+const SPARE: usize = 1 << 20;
+/// ほかの接続を待つ時間
+const WAIT: Duration = Duration::from_secs(5);
+
+/// 全部消した結果。どちらでも、もう画面にも送信にも出ない
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Forgot {
+    /// 中身も鍵も、記録のファイルに残っていない
+    All,
+    /// 別の接続が読んでいるか、置き場が足りず、消した中身と鍵が、記録のファイルにまだ残っている。
+    /// 次に書くか、同期するか、開くときに、もう一度消す。いま消すなら、もう一度 [`crate::Cloud::forget`] を呼ぶ
+    Partly,
+}
 
 /// 手元の記録。同じ記録を、2つの [`crate::Cloud`] で使ってもよい
 pub struct Store {
     pub raw: Connection,
+    spare: Option<PathBuf>,
+    /// 消したものが、まだ残っている
+    erasing: Cell<bool>,
     pub(crate) bodies: Bodies,
 }
 
 impl Store {
     /// フォルダの中の記録を開く。なければ作る。ほかの利用者には読めない形にする
     pub fn open(dir: &Path) -> Result<Store> {
-        // 登録の鍵を置く。-wal と -shm は、SQLite がこのファイルと同じ権限で作る
-        private(dir, "cloud.db").map_err(|_| Code::Local)?;
-        Store::with(Connection::open(dir.join("cloud.db"))?, dir.join("bodies"))
+        let path = dir.join("cloud.db");
+        private_db(dir, &path).map_err(|_| Code::Local)?;
+        Store::with(Connection::open(path)?, Some(dir.join("cloud.spare")), dir.join("bodies"))
     }
     /// 記録を端末に残さない。ファイルの中身だけは、bodies に置く
     pub fn in_memory(bodies: PathBuf) -> Result<Store> {
-        Store::with(Connection::open_in_memory()?, bodies)
+        Store::with(Connection::open_in_memory()?, None, bodies)
     }
-    fn with(raw: Connection, bodies: PathBuf) -> Result<Store> {
+    fn with(raw: Connection, spare: Option<PathBuf>, bodies: PathBuf) -> Result<Store> {
         raw.set_prepared_statement_cache_capacity(96);
-        raw.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -2048; PRAGMA foreign_keys = ON;")?;
+        raw.execute_batch("PRAGMA cache_size = -2048; PRAGMA foreign_keys = ON;")?;
+        raw.busy_timeout(WAIT)?;
         // 新しい版のアプリが作った記録なら、何も書かずに断る。WAL に変えるのも、確認したあと
         let version = |raw: &Connection| raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
         if version(&raw)? > VERSION {
             return Err(Code::NewerStore.into());
         }
+        to_wal(&raw)?;
         // FULL と fullfsync: 「書けた」と返す前に、ディスクへ書き切る。Mac では、頼まないとディスクの中のメモリに残る
         raw.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;
+            "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;
              PRAGMA secure_delete = ON; PRAGMA journal_size_limit = 4194304;",
         )?;
-        let store = Store { raw, bodies: Bodies::new(bodies) };
+        let store = Store { raw, spare, erasing: Cell::new(false), bodies: Bodies::new(bodies) };
         store.tx(|tx| match version(&tx.0.raw)? {
             0 => Ok(tx.0.raw.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {VERSION};"))?),
             VERSION => Ok(()),
             _ => Err(Code::NewerStore.into()),
         })?;
+        store.erasing.set(store.read(|tx| tx.meta(ERASING))?.is_some());
+        store.erase_rest();
+        store.keep_spare();
         Ok(store)
     }
 
-    /// 追記用のファイル（-wal）に残っている、消したものの前の姿を捨てる。
-    /// 別の接続が読んでいる最中ならできないが、次に閉じたときに消える
-    pub(crate) fn forget_log(&self) {
-        let _ = self.raw.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    /// 全部消す。中身を塗りつぶすと、記録と同じだけの空きが要るので、行を外してから、ファイルを小さく作り直す
+    pub(crate) fn erase(&self) -> Result<Forgot> {
+        self.with_spare(|| self.wipe())?;
+        self.erasing.set(true);
+        let all = self.with_spare(|| self.clean()).unwrap_or(false);
+        self.keep_spare();
+        Ok(if all { Forgot::All } else { Forgot::Partly })
+    }
+    /// 前に消し切れなかったものがあれば、もう一度試す。読んでいる相手は待たない
+    pub(crate) fn erase_rest(&self) {
+        if self.erasing.get() && self.raw.busy_timeout(Duration::ZERO).is_ok() {
+            let _ = self.clean();
+            let _ = self.raw.busy_timeout(WAIT);
+        }
+    }
+    fn wipe(&self) -> Result<()> {
+        // 表を順に空にするので、つながる行を1つずつ消すのも、塗りつぶすのも、要らない
+        self.raw.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA secure_delete = OFF")?;
+        let done = self.tx(|tx| {
+            for table in tx.all("SELECT name FROM sqlite_schema WHERE type = 'table'", [], |r| r.get::<_, String>(0))? {
+                tx.run(&format!("DELETE FROM {table}"), [])?;
+            }
+            tx.set_text(ERASING, "pages")
+        });
+        self.raw.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON")?;
+        done
+    }
+    /// 消したものの前の姿を、記録のファイルと、追記用のファイル（-wal）から捨てる。別の接続が読んでいて、できなければ false
+    fn clean(&self) -> Result<bool> {
+        let left = self.raw.query_row("SELECT v FROM meta WHERE k = ?", [ERASING], |r| r.get::<_, String>(0)).optional()?;
+        if left.as_deref() == Some("\"pages\"") {
+            self.raw.execute_batch("VACUUM")?;
+            self.raw.execute("UPDATE meta SET v = '\"log\"' WHERE k = ?", [ERASING])?;
+        }
+        if left.is_some() {
+            if self.raw.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, bool>(0))? {
+                return Ok(false);
+            }
+            self.raw.execute("DELETE FROM meta WHERE k = ?", [ERASING])?;
+        }
+        self.erasing.set(false);
+        Ok(true)
+    }
+    /// できなければ、取っておいた場所を空けて、もう一度
+    fn with_spare<T>(&self, work: impl Fn() -> Result<T>) -> Result<T> {
+        work().or_else(|e| match &self.spare {
+            Some(path) if std::fs::remove_file(path).is_ok() => work(),
+            _ => Err(e),
+        })
+    }
+    /// 取れなくても、使うのに差し支えはない。次に開いたときに、また試す
+    fn keep_spare(&self) {
+        let Some(path) = &self.spare else { return };
+        let Ok(mut file) = create(path) else { return };
+        if std::io::copy(&mut std::io::repeat(0).take(SPARE as u64), &mut file).is_err() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// 途中で失敗したら全部なかったことになる、ひとまとまりの読み書き。work の中では待てない
     pub fn tx<T>(&self, work: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
-        self.run(TransactionBehavior::Immediate, work)
+        let out = self.run(TransactionBehavior::Immediate, work)?;
+        self.erase_rest();
+        Ok(out)
     }
     /// 読むだけのひとまとまり。ある1つの時点の姿が見える
     pub fn read<T>(&self, work: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
@@ -78,22 +159,66 @@ impl Store {
     }
 }
 
-/// 本人だけのフォルダの中の、本人だけのファイルを、読み書きできるように開く。なければ作る。前からあるものも、本人だけのものに直す
+/// 本人だけのフォルダにする。なければ作る
 #[cfg(unix)]
-pub(crate) fn private(dir: &Path, name: &str) -> std::io::Result<File> {
+fn private_dir(dir: &Path) -> std::io::Result<()> {
     use std::fs::{DirBuilder, set_permissions};
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    set_permissions(dir, PermissionsExt::from_mode(0o700))?;
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(dir.join(name))?;
-    file.set_permissions(PermissionsExt::from_mode(0o600))?;
-    Ok(file)
+    set_permissions(dir, PermissionsExt::from_mode(0o700))
 }
 /// 権限の仕組みが違う OS では、置き場所のフォルダの決まりに任せる。使う側が、本人だけのフォルダを渡す
 #[cfg(not(unix))]
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+/// 前からあるファイルを、開かずに、本人だけのものに直す
+fn private_file(_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(())
+}
+/// 本人だけのフォルダの中の、本人だけのファイルを、読み書きできるように開く。なければ作る。前からあるものも、本人だけのものに直す
 pub(crate) fn private(dir: &Path, name: &str) -> std::io::Result<File> {
-    std::fs::create_dir_all(dir)?;
-    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(name))
+    private_dir(dir)?;
+    let path = dir.join(name);
+    let mut how = private_options();
+    let file = how.read(true).create(true).truncate(false).open(&path)?;
+    private_file(&path)?;
+    Ok(file)
+}
+/// 登録の鍵を置く記録のファイルを、本人だけのものにして用意する。-wal と -shm は、SQLite が同じ権限で作る。
+/// 前からあるファイルは、開かない。SQLite のロックは、同じプロセスがそのファイルをどこかで閉じると、全部外れる
+fn private_db(dir: &Path, path: &Path) -> std::io::Result<()> {
+    private_dir(dir)?;
+    match create(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+        _ => private_file(path),
+    }
+}
+/// ないときだけ、本人だけのファイルを作る
+fn create(path: &Path) -> std::io::Result<File> {
+    private_options().create_new(true).open(path)
+}
+/// 作るときは、はじめから本人だけのものにする
+fn private_options() -> OpenOptions {
+    let mut how = OpenOptions::new();
+    how.write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+    how
+}
+/// 追記して書く形にする。はじめて開くのが、ほかのプロセスと同時だと、SQLite は待たずに断るので、ここで待つ
+fn to_wal(raw: &Connection) -> Result<()> {
+    let until = Instant::now() + WAIT;
+    loop {
+        match raw.execute_batch("PRAGMA journal_mode = WAL") {
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return Ok(done?),
+        }
+    }
 }
 
 /// トランザクションの中での読み書き
@@ -158,8 +283,5 @@ impl Tx<'_> {
     }
     pub(crate) fn set_account(&self, me: &Account) -> Result<()> {
         self.set_meta("me", &me.json())
-    }
-    pub(crate) fn wipe(&self) -> Result<()> {
-        TABLES.iter().try_for_each(|t| self.run(&format!("DELETE FROM {t}"), []).map(drop))
     }
 }
