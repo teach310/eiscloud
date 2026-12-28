@@ -128,15 +128,20 @@ impl Disk {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 // 前に、名前を変えたところまで済んでいた
-                match File::open(&whole) {
-                    Ok(done) if fits(&done)? => {
-                        sync_dir(&self.dir.join("whole"))?;
-                        return Ok(true);
-                    }
-                    // 空のファイルは、部分が1つもないので、ここで作る
-                    _ if size == 0 => create(&part)?,
-                    _ => return Ok(false),
+                let done = match File::open(&whole) {
+                    Ok(done) => fits(&done)?,
+                    Err(e) if e.kind() == ErrorKind::NotFound => false,
+                    Err(e) => return Err(e),
+                };
+                if done {
+                    sync_dir(&self.dir.join("whole"))?;
+                    return Ok(true);
                 }
+                if size != 0 {
+                    return Ok(false);
+                }
+                // 空のファイルは、部分が1つもないので、ここで作る
+                create(&part)?
             }
             Err(e) => return Err(e),
         };
@@ -163,9 +168,15 @@ impl Disk {
             Err(e) => Err(e),
         }
     }
-    /// 使われていないと言われたものを消す。最後に使われたのが since より新しければ、消さずに、その時刻を返す
+    /// 使われていないと言われたものを消す。最後に使われたのが since より新しければ、消さずに、その時刻を返す。
+    /// 最後に使われた時を調べられなければ、消さずに失敗にする
     pub fn expire(&self, whole: bool, name: &str, since: i64) -> Result<Option<i64>> {
-        if whole && let Ok(meta) = std::fs::metadata(self.path(true, name)) {
+        let meta = match std::fs::metadata(self.path(true, name)) {
+            _ if !whole => None,
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            meta => Some(meta?),
+        };
+        if let Some(meta) = meta {
             let used = meta.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
             let used = i64::try_from(used).unwrap_or(i64::MAX);
             if used > since {
@@ -284,6 +295,36 @@ pub fn read_at(file: &File, at: i64, size: usize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 調べることも開くこともできないが、消すことはできるもの。自分を指すリンクで作る
+    fn unreadable(path: &Path) {
+        std::os::unix::fs::symlink(path, path).unwrap();
+        let failed = |e: std::io::Error| e.kind() != ErrorKind::NotFound;
+        assert!(std::fs::metadata(path).is_err_and(failed) && File::open(path).is_err_and(failed));
+    }
+
+    #[test]
+    fn 読めないだけのものを_ないことにしない() {
+        let dir = std::env::temp_dir().join(format!("eiscloud-unreadable-{}", std::process::id()));
+        let disk = Disk::open(&dir).unwrap();
+        let (from, to) = ("a".repeat(32), "b".repeat(32));
+        let path = disk.path(true, &to);
+        unreadable(&path);
+        // 最後に使われた時が分からないので、消さない
+        assert!(disk.expire(true, &to, 0).is_err());
+        assert!(path.symlink_metadata().is_ok());
+        // 送りかけがなく、できているはずのものが読めない。「そろっていない」とも言わず、空のもので置き換えもしない
+        for size in [5, 0] {
+            assert!(disk.complete(&from, &to, size, 0).is_err());
+            assert!(path.symlink_metadata().unwrap().is_symlink());
+        }
+        // 本当にないときは、前のまま
+        remove_file(&path).unwrap();
+        assert_eq!(disk.expire(true, &to, 0).unwrap(), None);
+        assert!(!disk.complete(&from, &to, 5, 0).unwrap());
+        assert!(disk.complete(&from, &to, 0, 0).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn 一覧を取る間に消えたものがあっても続ける() {

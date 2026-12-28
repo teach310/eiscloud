@@ -234,6 +234,11 @@ impl<'a> Place<'a> {
         Ok(root.done() == self.body.hash)
     }
 }
+/// サーバーの側にあるファイルの中身のハッシュ。決められなければ、そのわけ
+fn hash_here(home: &Home<'_>, id: &Id, size: u64) -> std::result::Result<Hash, Copied> {
+    let path = in_whole(id);
+    hash_of(home.files, &path, size, home.part).map_err(|e| Copied::failed(&e, home.files, &path, size))
+}
 /// サーバーの側にあるもののハッシュ
 fn hash_of(shelf: &dyn Shelf, path: &str, size: u64, part: u64) -> io::Result<Hash> {
     let mut root = Root::default();
@@ -251,6 +256,17 @@ enum Copied {
     Broken,
     /// 元を読めない
     Unread,
+}
+impl Copied {
+    /// 元を読めなかったわけ。size は、あるはずの大きさ。「ない」とみなすのは、本当にないときだけ。
+    /// 本当に短く切れているのなら、何度読んでも同じ。読めなかっただけのものとは分ける
+    fn failed(e: &io::Error, shelf: &dyn Shelf, path: &str, size: u64) -> Copied {
+        match e.kind() {
+            ErrorKind::NotFound => Copied::Gone,
+            ErrorKind::UnexpectedEof if matches!(shelf.size(path), Ok(Some(have)) if have < size) => Copied::Broken,
+            _ => Copied::Unread,
+        }
+    }
 }
 /// 書きかけの名前に写し、読み直して確認してから、名前を変える。前の書きかけがあれば、続きから。
 /// 良いものがもうある所へ、壊れたものを上書きすることはない。返す失敗は、書く側のものと、読む側にあったリンクなど
@@ -283,14 +299,13 @@ fn copy(from: &Place<'_>, to: &Place<'_>) -> io::Result<Copied> {
                     to.shelf.remove(&half.path)?;
                     return Ok(Copied::Broken);
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Copied::Gone),
                 Err(e) if odd(&e).is_some() => return Err(e),
                 Err(e) => {
-                    // 本当に短く切れているのなら、何度読んでも同じ。読めなかっただけのものとは分ける
-                    let short = e.kind() == ErrorKind::UnexpectedEof
-                        && matches!(from.shelf.size(&from.path), Ok(Some(size)) if size < from.stored());
-                    to.shelf.remove(&half.path)?;
-                    return Ok(if short { Copied::Broken } else { Copied::Unread });
+                    let why = Copied::failed(&e, from.shelf, &from.path, from.stored());
+                    if !matches!(why, Copied::Gone) {
+                        to.shelf.remove(&half.path)?;
+                    }
+                    return Ok(why);
                 }
             }
         }
@@ -792,13 +807,12 @@ fn take(home: &Home<'_>, vault: &Vault<'_>, rules: &Rules, r: &mut Report) -> Re
     let mut careful = r.damaged + r.unread > 0;
     let mut shelf = Files::read(vault)?;
 
-    // 写しに載っているのに、サーバーにないもの。写しを取り直しても同じなら、壊れている
+    // 写しに載っているのに、サーバーにないもの。写しを取り直しても同じなら、なくなっている
     let mut gone: HashSet<Id> = HashSet::new();
     let mut added: HashSet<Id> = HashSet::new();
     let needed = loop {
-        let (needed, mut missing) = needed(home, &snap, &store);
+        let (needed, mut bad) = needed(home, &snap, &store);
         make_room(vault, &mut store, &mut shelf, &needed, snap.db.size, rules, careful, r)?;
-        let mut broken = HashSet::new();
         // 前の世代だけが使うものも、なくなっていれば取り直す
         let old = store.bodies.iter().filter(|(id, _)| !needed.contains_key(*id));
         let wanted = needed.iter().chain(old).filter(|(id, body)| !shelf.has(id, body));
@@ -814,18 +828,21 @@ fn take(home: &Home<'_>, vault: &Vault<'_>, rules: &Rules, r: &mut Report) -> Re
                     }
                 }
                 _ if !needed.contains_key(&id) => lost += 1,
-                Copied::Gone => drop(missing.insert(id)),
-                Copied::Broken | Copied::Unread => drop(broken.insert(id)),
+                why => drop(bad.insert(id, why)),
             }
         }
         // 写したあとに、期限で消えたのかもしれない。写しを取り直して、まだ載っているかを見る
-        if missing.iter().any(|id| !gone.contains(id)) {
-            gone.extend(missing);
+        let missing = || bad.iter().filter(|(_, why)| matches!(why, Copied::Gone)).map(|(id, _)| *id);
+        if missing().any(|id| !gone.contains(&id)) {
+            gone.extend(missing());
             snap = snapshot(home)?;
             continue;
         }
         r.damaged += lost;
-        r.broken += missing.len() + broken.len();
+        // 読めないだけのものを、壊れているとも、なくなったとも数えない
+        let unread = bad.values().filter(|why| matches!(why, Copied::Unread)).count();
+        r.unread += unread;
+        r.broken += bad.len() - unread;
         break needed;
     };
 
@@ -846,10 +863,14 @@ fn take(home: &Home<'_>, vault: &Vault<'_>, rules: &Rules, r: &mut Report) -> Re
         checked = id;
         r.checked_bytes += body.size;
         let (source, target) = (home.whole(&id, body), vault.file(&id, &body));
-        if needed.contains_key(&id) && matches!(home.files.size(&source.path), Ok(Some(_))) && !source.is_whole().unwrap_or(false) {
-            // 読む間に期限で消えたのなら、壊れてはいない
-            if matches!(home.files.size(&source.path), Ok(Some(_))) {
-                r.broken += 1;
+        if needed.contains_key(&id) {
+            let same = source.is_whole();
+            // 期限で消えたのなら、壊れてはいない
+            match same.and_then(|same| Ok(same || home.files.size(&source.path)?.is_none())) {
+                Ok(true) => {}
+                Ok(false) => r.broken += 1,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => r.unread += 1,
             }
         }
         match target.is_whole() {
@@ -972,18 +993,18 @@ impl<'a> Files<'a> {
         self.whole.values().chain(self.half.values()).sum()
     }
 }
-/// 写しに載っているファイル。2つ目は、サーバーにないもの
-fn needed(home: &Home<'_>, snap: &Snapshot, store: &Store) -> (HashMap<Id, Body>, HashSet<Id>) {
-    let (mut out, mut missing) = (HashMap::new(), HashSet::new());
+/// 写しに載っているファイル。2つ目は、ハッシュの記録がなく、サーバーの側からも決められないものと、そのわけ
+fn needed(home: &Home<'_>, snap: &Snapshot, store: &Store) -> (HashMap<Id, Body>, HashMap<Id, Copied>) {
+    let (mut out, mut bad) = (HashMap::new(), HashMap::new());
     for (id, (size, hash)) in &snap.files {
         let known = || store.bodies.get(id).filter(|b| b.size == *size).map(|b| b.hash);
         // 記録のないファイルのハッシュは、ここで読んで決める
-        match hash.or_else(known).map_or_else(|| hash_of(home.files, &in_whole(id), *size, home.part), Ok) {
+        match hash.or_else(known).map_or_else(|| hash_here(home, id, *size), Ok) {
             Ok(hash) => drop(out.insert(*id, Body { size: *size, hash })),
-            Err(_) => drop(missing.insert(*id)),
+            Err(why) => drop(bad.insert(*id, why)),
         }
     }
-    (out, missing)
+    (out, bad)
 }
 
 /// 新しい控えが入るように、要るだけ古い世代を消す。入らないと分かったら、何も消さずに失敗にする
