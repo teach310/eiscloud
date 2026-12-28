@@ -86,9 +86,9 @@ sudo install -m 700 /dev/stdin /etc/eiscloud/before <<END
 case \$(cat $MODE) in
   asleep) exit 1 ;;
   nothing) exit 0 ;;
+  # 機械を起こしたり、つないだりするのに、ネットワークが使えること（サーバーを止めているときは試せない）
+  ok) curl -s -m 5 -X POST $URL | grep -q unauthorized || exit 1 ;;
 esac
-# 機械を起こしたり、つないだりするのに、ネットワークが使えること
-curl -s -m 5 -X POST $URL | grep -q unauthorized || exit 1
 mount --bind $SHARE $TO
 END
 sudo install -m 700 /dev/stdin /etc/eiscloud/after <<END
@@ -159,6 +159,7 @@ answers
 say '控えから戻す'
 eis person add あとからの人 >/dev/null
 sudo systemctl stop eiscloud-backup.timer eiscloud-backup-watch.timer eiscloud
+mode stopped
 sudo /etc/eiscloud/before
 eis backups $TO
 eis restore $TO
