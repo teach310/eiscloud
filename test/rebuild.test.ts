@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { CloudError } from '../src/client/index.ts';
-import { DAY, type Device, World } from './harness.ts';
+import { DAY, type Device, World, withFiles } from './harness.ts';
 
 const YEAR = 365 * DAY * 1000;
 /** 端末が覚えている登録 */
 const me = (d: Device) => d.store.tx('readonly', async (tx) => (await tx.get('meta', 'me'))!.v as { person: string; secret: string });
 const code = (want: string) => (e: unknown) => e instanceof CloudError && e.code === want;
 
-test('控えなしで作り直しても、端末をつなぎ直せば、件、共有していた件、ファイルが戻る。つなぐ順番によらない', async () => {
+test('控えなしで作り直しても、端末をつなぎ直せば、件、共有していた件、ファイルが戻る。つなぐ順番によらない', withFiles, async () => {
   for (const order of [[0, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]]) {
     const w = new World();
     const [one, two] = [w.person('one'), w.person('two')];

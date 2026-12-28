@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["server", "testkit"]
+members = ["client", "server", "testkit"]
 # ふつうにビルドすると、本番のサーバーだけができる。試験用の入口（testkit）は入らない
 default-members = ["server"]
 

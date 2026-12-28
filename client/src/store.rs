@@ -1,0 +1,263 @@
+//! 手元の記録。途中で落ちても、トランザクションの前か後のどちらかになる
+
+use std::cell::Cell;
+use std::fs::{File, OpenOptions};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Params, Row, TransactionBehavior};
+
+use crate::error::{Code, Result};
+use crate::json::{Raw, push_string};
+use crate::wire::Account;
+
+/// 記録の形の番号。形を変えたら上げて、前の形から移す
+pub const VERSION: i64 = 1;
+const SCHEMA: &str = include_str!("schema.sql");
+/// 全部消したあと、ディスクにまだ残っているもの。ないときは、行もない
+const ERASING: &str = "erasing";
+/// 全部消すときのために、先に取っておく大きさ。消すにも、少し書く場所が要る（1GB の記録で 1MB ほど）
+const SPARE: usize = 1 << 20;
+/// ほかの接続を待つ時間
+const WAIT: Duration = Duration::from_secs(5);
+
+/// 全部消した結果。どちらでも、もう画面にも送信にも出ない
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Forgot {
+    /// 中身も鍵も、記録のファイルに残っていない
+    All,
+    /// 別の接続が読んでいるか、置き場が足りず、消した中身と鍵が、記録のファイルにまだ残っている。
+    /// 次に書くか、同期するか、開くときに、もう一度消す。いま消すなら、もう一度 [`crate::Cloud::forget`] を呼ぶ
+    Partly,
+}
+
+/// 手元の記録。同じ記録を、2つの [`crate::Cloud`] で使ってもよい
+pub struct Store {
+    pub raw: Connection,
+    spare: Option<PathBuf>,
+    /// 消したものが、まだ残っている
+    erasing: Cell<bool>,
+}
+
+impl Store {
+    /// フォルダの中の記録を開く。なければ作る。ほかの利用者には読めない形にする
+    pub fn open(dir: &Path) -> Result<Store> {
+        let path = dir.join("cloud.db");
+        private(dir, &path).map_err(|_| Code::Local)?;
+        Store::with(Connection::open(path)?, Some(dir.join("cloud.spare")))
+    }
+    /// 端末に残さない
+    pub fn in_memory() -> Result<Store> {
+        Store::with(Connection::open_in_memory()?, None)
+    }
+    fn with(raw: Connection, spare: Option<PathBuf>) -> Result<Store> {
+        raw.set_prepared_statement_cache_capacity(96);
+        raw.execute_batch("PRAGMA cache_size = -2048; PRAGMA foreign_keys = ON;")?;
+        raw.busy_timeout(WAIT)?;
+        // 新しい版のアプリが作った記録なら、何も書かずに断る。WAL に変えるのも、確認したあと
+        let version = |raw: &Connection| raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+        if version(&raw)? > VERSION {
+            return Err(Code::NewerStore.into());
+        }
+        to_wal(&raw)?;
+        // FULL と fullfsync: 「書けた」と返す前に、ディスクへ書き切る。Mac では、頼まないとディスクの中のメモリに残る
+        raw.execute_batch(
+            "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;
+             PRAGMA secure_delete = ON; PRAGMA journal_size_limit = 4194304;",
+        )?;
+        let store = Store { raw, spare, erasing: Cell::new(false) };
+        store.tx(|tx| match version(&tx.0.raw)? {
+            0 => Ok(tx.0.raw.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {VERSION};"))?),
+            VERSION => Ok(()),
+            _ => Err(Code::NewerStore.into()),
+        })?;
+        store.erasing.set(store.read(|tx| tx.meta(ERASING))?.is_some());
+        store.erase_rest();
+        store.keep_spare();
+        Ok(store)
+    }
+
+    /// 全部消す。中身を塗りつぶすと、記録と同じだけの空きが要るので、行を外してから、ファイルを小さく作り直す
+    pub(crate) fn erase(&self) -> Result<Forgot> {
+        self.with_spare(|| self.wipe())?;
+        self.erasing.set(true);
+        let all = self.with_spare(|| self.clean()).unwrap_or(false);
+        self.keep_spare();
+        Ok(if all { Forgot::All } else { Forgot::Partly })
+    }
+    /// 前に消し切れなかったものがあれば、もう一度試す。読んでいる相手は待たない
+    pub(crate) fn erase_rest(&self) {
+        if self.erasing.get() && self.raw.busy_timeout(Duration::ZERO).is_ok() {
+            let _ = self.clean();
+            let _ = self.raw.busy_timeout(WAIT);
+        }
+    }
+    fn wipe(&self) -> Result<()> {
+        // 表を順に空にするので、つながる行を1つずつ消すのも、塗りつぶすのも、要らない
+        self.raw.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA secure_delete = OFF")?;
+        let done = self.tx(|tx| {
+            for table in tx.all("SELECT name FROM sqlite_schema WHERE type = 'table'", [], |r| r.get::<_, String>(0))? {
+                tx.run(&format!("DELETE FROM {table}"), [])?;
+            }
+            tx.set_text(ERASING, "pages")
+        });
+        self.raw.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON")?;
+        done
+    }
+    /// 消したものの前の姿を、記録のファイルと、追記用のファイル（-wal）から捨てる。別の接続が読んでいて、できなければ false
+    fn clean(&self) -> Result<bool> {
+        let left = self.raw.query_row("SELECT v FROM meta WHERE k = ?", [ERASING], |r| r.get::<_, String>(0)).optional()?;
+        if left.as_deref() == Some("\"pages\"") {
+            self.raw.execute_batch("VACUUM")?;
+            self.raw.execute("UPDATE meta SET v = '\"log\"' WHERE k = ?", [ERASING])?;
+        }
+        if left.is_some() {
+            if self.raw.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, bool>(0))? {
+                return Ok(false);
+            }
+            self.raw.execute("DELETE FROM meta WHERE k = ?", [ERASING])?;
+        }
+        self.erasing.set(false);
+        Ok(true)
+    }
+    /// できなければ、取っておいた場所を空けて、もう一度
+    fn with_spare<T>(&self, work: impl Fn() -> Result<T>) -> Result<T> {
+        work().or_else(|e| match &self.spare {
+            Some(path) if std::fs::remove_file(path).is_ok() => work(),
+            _ => Err(e),
+        })
+    }
+    /// 取れなくても、使うのに差し支えはない。次に開いたときに、また試す
+    fn keep_spare(&self) {
+        let Some(path) = &self.spare else { return };
+        let Ok(mut file) = create(path) else { return };
+        if std::io::copy(&mut std::io::repeat(0).take(SPARE as u64), &mut file).is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// 途中で失敗したら全部なかったことになる、ひとまとまりの読み書き。work の中では待てない
+    pub fn tx<T>(&self, work: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        let out = self.run(TransactionBehavior::Immediate, work)?;
+        self.erase_rest();
+        Ok(out)
+    }
+    /// 読むだけのひとまとまり。ある1つの時点の姿が見える
+    pub fn read<T>(&self, work: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        self.run(TransactionBehavior::Deferred, work)
+    }
+    fn run<T>(&self, kind: TransactionBehavior, work: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        // 途中で返ると、変数がなくなるときに、なかったことになる
+        let open = rusqlite::Transaction::new_unchecked(&self.raw, kind)?;
+        let out = work(&Tx(self))?;
+        open.commit()?;
+        Ok(out)
+    }
+}
+
+/// フォルダと記録のファイルを、本人だけのものにして用意する。登録の鍵を置くので、前からあるものも直す。
+/// -wal と -shm は、SQLite が記録のファイルと同じ権限で作る
+///
+/// 前からある記録のファイルは、開かない。SQLite のロックは、同じプロセスがそのファイルをどこかで閉じると、全部外れる
+#[cfg(unix)]
+fn private(dir: &Path, file: &Path) -> std::io::Result<()> {
+    use std::fs::{DirBuilder, set_permissions};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    set_permissions(dir, PermissionsExt::from_mode(0o700))?;
+    match create(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+        _ => set_permissions(file, PermissionsExt::from_mode(0o600)),
+    }
+}
+/// 権限の仕組みが違う OS では、置き場所のフォルダの決まりに任せる。使う側が、本人だけのフォルダを渡す
+#[cfg(not(unix))]
+fn private(dir: &Path, _file: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+/// ないときだけ、本人だけのファイルを作る
+fn create(path: &Path) -> std::io::Result<File> {
+    let mut how = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+    how.write(true).create_new(true).open(path)
+}
+/// 追記して書く形にする。はじめて開くのが、ほかのプロセスと同時だと、SQLite は待たずに断るので、ここで待つ
+fn to_wal(raw: &Connection) -> Result<()> {
+    let until = Instant::now() + WAIT;
+    loop {
+        match raw.execute_batch("PRAGMA journal_mode = WAL") {
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return Ok(done?),
+        }
+    }
+}
+
+/// トランザクションの中での読み書き
+pub struct Tx<'a>(&'a Store);
+
+impl Tx<'_> {
+    pub(crate) fn get<T>(&self, sql: &str, args: impl Params, row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>) -> Result<Option<T>> {
+        Ok(self.0.raw.prepare_cached(sql)?.query_row(args, row).optional()?)
+    }
+    pub(crate) fn all<T>(&self, sql: &str, args: impl Params, row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>) -> Result<Vec<T>> {
+        let mut stmt = self.0.raw.prepare_cached(sql)?;
+        let rows = stmt.query_map(args, row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    /// 1行ずつ見る。続けるなら true を返す
+    pub(crate) fn each(&self, sql: &str, args: impl Params, mut row: impl FnMut(&Row<'_>) -> Result<bool>) -> Result<()> {
+        let mut stmt = self.0.raw.prepare_cached(sql)?;
+        let mut rows = stmt.query(args)?;
+        while let Some(r) = rows.next()? {
+            if !row(r)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn run(&self, sql: &str, args: impl Params) -> Result<usize> {
+        Ok(self.0.raw.prepare_cached(sql)?.execute(args)?)
+    }
+
+    // ---- meta ----
+
+    fn meta(&self, k: &str) -> Result<Option<String>> {
+        self.get("SELECT v FROM meta WHERE k = ?", [k], |r| r.get(0))
+    }
+    fn set_meta(&self, k: &str, v: &str) -> Result<()> {
+        self.run("INSERT OR REPLACE INTO meta VALUES (?, ?)", [k, v]).map(drop)
+    }
+    pub(crate) fn text(&self, k: &str) -> Result<Option<String>> {
+        Ok(self.meta(k)?.and_then(|v| Some(Raw::parse(&v)?.string()?.into_owned())))
+    }
+    pub(crate) fn set_text(&self, k: &str, v: &str) -> Result<()> {
+        let mut json = String::with_capacity(v.len() + 2);
+        push_string(&mut json, v);
+        self.set_meta(k, &json)
+    }
+    pub(crate) fn number(&self, k: &str) -> Result<i64> {
+        Ok(self.meta(k)?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+    pub(crate) fn set_number(&self, k: &str, v: i64) -> Result<()> {
+        self.set_meta(k, &v.to_string())
+    }
+    pub(crate) fn flag(&self, k: &str) -> Result<bool> {
+        Ok(self.meta(k)?.as_deref() == Some("true"))
+    }
+    pub(crate) fn set_flag(&self, k: &str, v: bool) -> Result<()> {
+        self.set_meta(k, if v { "true" } else { "false" })
+    }
+    /// いま保存されている登録。別の [`crate::Cloud`] が変えることがあるので、覚えている分ではなく、いつもこちらを正とする
+    pub(crate) fn account(&self) -> Result<Option<Account>> {
+        // 読めない登録を「ない」とすると、手元のものを別の人のものとして扱ってしまう
+        self.meta("me")?.map(|v| Account::parse(&v).ok_or_else(|| Code::Local.into())).transpose()
+    }
+    pub(crate) fn set_account(&self, me: &Account) -> Result<()> {
+        self.set_meta("me", &me.json())
+    }
+}

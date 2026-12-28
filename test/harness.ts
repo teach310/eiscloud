@@ -4,10 +4,18 @@ import { join } from 'node:path';
 import { Cloud, type CloudOptions } from '../src/client/index.ts';
 import { MemoryStore, type Store } from '../src/client/store.ts';
 import type { FileTransport } from '../src/client/index.ts';
+import { type Client, RustCloud, RustStore } from './rust-client.ts';
 import { type Outside, PART, Server, secureRandom } from './testkit.ts';
 
 export const MIN = 60_000;
 export const DAY = 24 * 60 * MIN;
+
+/** 端末に、どちらの版を使うか。ts は src/client/、rust は client/、mix は端末ごとに混ぜる */
+export type Engine = 'ts' | 'rust' | 'mix';
+/** 試験で使う版。環境変数 EISCLOUD_CLIENT で変える */
+export const testing: { client: Engine } = { client: (process.env['EISCLOUD_CLIENT'] ?? 'ts') as Engine };
+/** ファイルを使う試験に付ける。Rust 版には、まだファイルがない */
+export const withFiles = { skip: testing.client !== 'ts' && 'Rust 版には、まだファイルがない' };
 
 export type Fault = 'none' | 'drop_request' | 'drop_reply';
 
@@ -28,6 +36,15 @@ export class World implements Outside {
   readonly failures: string[] = [];
   readonly #people = new Map<string, string>();
   #files = 0;
+  readonly #stores: Store[] = [];
+  /** 端末の、手元の記録の置き場所。これで、どちらの版を使うかが決まる */
+  store(): Store {
+    const { client } = testing;
+    const rust = client === 'rust' || (client === 'mix' && (this.random ? this.random.chance(0.5) : this.#stores.length % 2 === 0));
+    const store = rust ? new RustStore() : new MemoryStore();
+    this.#stores.push(store);
+    return store;
+  }
 
   /** random を渡すと、ID も鍵もそこから作る */
   constructor(given: Random | null = null) {
@@ -122,6 +139,7 @@ export class World implements Outside {
   }
   end(): void {
     this.app.close();
+    for (const s of this.#stores) s.close();
     rmSync(this.dir, { recursive: true, force: true });
     if (this.failures.length > 0) throw new Error(`サーバーの中で失敗した: ${this.failures.join()}`);
   }
@@ -132,7 +150,7 @@ export class Device {
   readonly person: string;
   readonly #options: CloudOptions;
   readonly store: Store;
-  cloud!: Cloud;
+  cloud!: Client;
   /** 端末の時計のずれ */
   skew = 0;
   offline = false;
@@ -148,11 +166,11 @@ export class Device {
     this.world = world;
     this.person = person;
     this.#options = options;
-    this.store = options.store ?? new MemoryStore();
+    this.store = options.store ?? (options.mode === 'online' ? new MemoryStore() : world.store());
   }
   /** アプリを開き直す。端末に残したものだけが引き継がれる */
   async reopen(): Promise<void> {
-    this.cloud = await Cloud.open({
+    const options: CloudOptions = {
       store: this.store,
       mergeMs: 0,
       now: () => this.world.now + this.skew,
@@ -171,7 +189,9 @@ export class Device {
       files: this.files,
       partBytes: PART,
       ...this.#options,
-    });
+    };
+    if (this.cloud instanceof RustCloud) this.cloud.kill();
+    this.cloud = this.store instanceof RustStore ? new RustCloud(this.store, options, this.world.random) : await Cloud.open(options);
   }
   /** ファイルの中身の通り道。ほかの通信と同じ失敗をする */
   readonly files: FileTransport = {
