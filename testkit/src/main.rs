@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -16,10 +17,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use eiscloud::accounts;
 use eiscloud::app::{App, FILE_FINISH, REGISTER, Reply, file_key, tidy};
+use eiscloud::backup::{self, Home, Rules};
 use eiscloud::db::{Error, Outside, Real, Result};
 use eiscloud::disk::{Stopped, read_at};
 use eiscloud::files::Files;
 use eiscloud::json::{Object, Raw, push_string};
+use eiscloud::shelf::{Folder, Shelf};
 use rusqlite::types::{Value, ValueRef};
 
 /// 試験の側が決める、時刻、乱数の状態（なければ本物の乱数）、ディスクの空き
@@ -125,6 +128,204 @@ fn part(app: &App, h: &Object<'_>, body: &[u8]) -> Result<Reply> {
     app.part_done(n, part, &hash)
 }
 
+/// 控えと戻しの途中で起こすこと。数は、フォルダの読み書きを頼んだ回数
+struct Trouble<'a> {
+    kit: &'a mut Kit,
+    count: i64,
+    /// この回数から先は、全部失敗する。to なら控えの置き場所だけ、all なら両方（強制終了と同じ）
+    die: i64,
+    only_to: bool,
+    /// 控えの置き場所への、この回数目の書き込みで、中身を1文字変える
+    flip: i64,
+    writes: i64,
+    /// 控えの置き場所から読むとき、この間の回数は、読めないか、違う中身が返る
+    lies: Vec<Lie>,
+    /// 控えの置き場所に、あと書ける量
+    room: i64,
+    /// この回数のときに、動いているサーバーに頼むこと
+    then: Vec<(i64, String, String)>,
+}
+struct Lie {
+    from: i64,
+    to: i64,
+    /// 名前がこれで終わるものだけ
+    end: String,
+    /// 読めない。そうでなければ、中身が1文字違う
+    blind: bool,
+}
+struct Faulty<'a, 'b> {
+    folder: Folder,
+    to: bool,
+    trouble: &'a RefCell<Trouble<'b>>,
+}
+impl Faulty<'_, '_> {
+    /// 失敗させるなら Err。二つ目の値は、書く途中で止まる回か
+    fn step(&self) -> std::io::Result<bool> {
+        let mut t = self.trouble.borrow_mut();
+        t.count += 1;
+        let count = t.count;
+        while let Some(n) = t.then.iter().position(|(at, ..)| *at <= count) {
+            let (_, header, body) = t.then.remove(n);
+            let header = Raw::parse(&header).and_then(Raw::object).expect("JSON");
+            let _ = t.kit.answer(&header, body.as_bytes()).expect("途中の操作");
+        }
+        if t.die == count && (self.to || !t.only_to) {
+            return Ok(true);
+        }
+        if t.die > 0 && count >= t.die && (self.to || !t.only_to) { Err(std::io::ErrorKind::NotConnected.into()) } else { Ok(false) }
+    }
+    fn whole(&self) -> std::io::Result<()> {
+        if self.step()? { Err(std::io::ErrorKind::NotConnected.into()) } else { Ok(()) }
+    }
+}
+impl Shelf for Faulty<'_, '_> {
+    fn list(&self, dir: &str) -> std::io::Result<Vec<(String, u64)>> {
+        self.whole()?;
+        self.folder.list(dir)
+    }
+    fn size(&self, path: &str) -> std::io::Result<Option<u64>> {
+        self.whole()?;
+        self.folder.size(path)
+    }
+    fn read(&self, path: &str, at: u64, size: usize) -> std::io::Result<Vec<u8>> {
+        self.whole()?;
+        let mut bytes = self.folder.read(path, at, size)?;
+        let t = self.trouble.borrow();
+        for lie in t.lies.iter().filter(|l| self.to && (l.from..=l.to).contains(&t.count) && path.ends_with(&l.end)) {
+            if lie.blind {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            if let Some(b) = bytes.last_mut() {
+                *b ^= 1;
+            }
+        }
+        Ok(bytes)
+    }
+    fn write(&self, path: &str, at: u64, bytes: &[u8]) -> std::io::Result<()> {
+        if self.step()? {
+            // 書いている途中で止まった
+            self.folder.write(path, at, &bytes[..bytes.len() / 2])?;
+            return Err(std::io::ErrorKind::NotConnected.into());
+        }
+        let mut bytes = bytes.to_vec();
+        if self.to {
+            let mut t = self.trouble.borrow_mut();
+            t.writes += 1;
+            if t.writes == t.flip
+                && let Some(b) = bytes.first_mut()
+            {
+                *b ^= 1;
+            }
+            if t.room < bytes.len() as i64 {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            t.room -= bytes.len() as i64;
+        }
+        self.folder.write(path, at, &bytes)
+    }
+    fn sync(&self, path: &str) -> std::io::Result<()> {
+        self.whole()?;
+        self.folder.sync(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.whole()?;
+        self.folder.rename(from, to)
+    }
+    fn remove(&self, path: &str) -> std::io::Result<()> {
+        self.whole()?;
+        self.folder.remove(path)
+    }
+    fn make_dir(&self, dir: &str) -> std::io::Result<()> {
+        self.whole()?;
+        self.folder.make_dir(dir)
+    }
+    fn remove_dir(&self, dir: &str) -> std::io::Result<()> {
+        self.whole()?;
+        self.folder.remove_dir(dir)
+    }
+    fn sync_dir(&self, dir: &str) -> std::io::Result<()> {
+        self.whole()?;
+        self.folder.sync_dir(dir)
+    }
+    fn link(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.whole()?;
+        self.folder.link(from, to)
+    }
+    fn free(&self) -> std::io::Result<Option<u64>> {
+        self.whole()?;
+        Ok(None)
+    }
+}
+
+/// 控え、戻し、続き、確認。どれもサーバーの外の仕事で、データベースの場所だけを受け取る
+fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
+    let outside = Scripted::default();
+    outside.with(|s| *s = (whole(h, "now").unwrap_or_default(), None, i64::MAX));
+    let then = h.get("then").and_then(|v| v.array(99)).unwrap_or_default().into_iter().filter_map(Raw::object);
+    let then =
+        then.map(|t| (whole(&t, "at").unwrap_or_default(), text(&t, "header").unwrap_or_default(), text(&t, "body").unwrap_or_default()));
+    let lies = h.get("lies").and_then(|v| v.array(99)).unwrap_or_default().into_iter().filter_map(Raw::object);
+    let trouble = RefCell::new(Trouble {
+        kit,
+        count: 0,
+        die: whole(h, "die").unwrap_or_default(),
+        only_to: h.get("onlyTo").is_some_and(Raw::truthy),
+        flip: whole(h, "flip").unwrap_or_default(),
+        writes: 0,
+        lies: lies
+            .map(|l| Lie {
+                from: whole(&l, "from").unwrap_or_default(),
+                to: whole(&l, "to").unwrap_or(i64::MAX),
+                end: text(&l, "end").unwrap_or_default(),
+                blind: l.get("blind").is_some_and(Raw::truthy),
+            })
+            .collect(),
+        room: whole(h, "room").unwrap_or(i64::MAX),
+        then: then.collect(),
+    });
+    let path = text(h, "path").unwrap_or_default();
+    let db = Path::new(&path);
+    let folder = |at: &Path, to: bool| Faulty { folder: Folder::new(at, Arc::default()), to, trouble: &trouble };
+    let dir = folder(db.parent().unwrap_or(db), false);
+    let files = folder(Path::new(&text(h, "files").unwrap_or_default()), false);
+    let to = folder(Path::new(&text(h, "to").unwrap_or_default()), true);
+    let part = whole(h, "part").unwrap_or(1).unsigned_abs();
+    let home = Home { db, dir: &dir, files: &files, part };
+    let name = text(h, "name");
+    let count = |key, or: usize| whole(h, key).and_then(|n| usize::try_from(n).ok()).unwrap_or(or);
+    let out = match op {
+        "backup" => {
+            let limit = whole(h, "limit").map_or(u64::MAX / 4, i64::unsigned_abs);
+            let new = h.get("new").is_some_and(Raw::truthy);
+            backup::backup(&home, &to, &Rules { limit, days: count("days", 7), weeks: count("weeks", 4), new }, &outside).json()
+        }
+        "restore" => match backup::restore(&home, &to, name.as_deref(), h.get("lacking").is_some_and(Raw::truthy), &outside) {
+            Ok(r) => format!(r#"{{"error":null,"name":"{}","newer":{},"files":{},"lacking":{}}}"#, r.name, r.newer, r.files, r.lacking),
+            Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
+        },
+        "finish" => match backup::finish(&home) {
+            Ok(()) => r#"{"error":null}"#.into(),
+            Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
+        },
+        "check" => match backup::check(&to, name.as_deref(), part) {
+            Ok(c) => format!(
+                r#"{{"error":null,"name":"{}","newer":{},"files":{},"lacking":{},"badDb":{},"bad":{},"unread":{}}}"#,
+                c.name, c.newer, c.files, c.lacking, c.bad_db, c.bad, c.unread
+            ),
+            Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
+        },
+        _ => match backup::list(&to) {
+            Ok(l) => {
+                let names: Vec<String> = l.all.iter().map(|e| format!("\"{}\"", e.name)).collect();
+                format!(r#"{{"error":null,"names":[{}],"damaged":{},"unread":{}}}"#, names.join(","), l.damaged, l.unread)
+            }
+            Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
+        },
+    };
+    let ops = trouble.borrow().count;
+    format!(r#"{{"steps":{ops},"result":{out}}}"#)
+}
+
 #[derive(Default)]
 struct Kit {
     worlds: HashMap<i64, (App, Scripted)>,
@@ -147,8 +348,12 @@ impl Kit {
             let app = App::open(&text(h, "path").unwrap_or_default(), files, Box::new(outside.clone()))?;
             clean(&app)?;
             let state = outside.clone();
+            let name = format!("\"{}\"", app.room.id());
             self.worlds.insert(id, (app, state));
-            return done("null".into());
+            return done(name);
+        }
+        if matches!(op.as_str(), "backup" | "restore" | "finish" | "check" | "backups") {
+            return done(keep(self, &op, h));
         }
         if op == "close" {
             self.worlds.remove(&id);
@@ -200,13 +405,20 @@ impl Kit {
             "sql" => return done(sql(app, h)?),
             "addPerson" => {
                 let admin = h.get("admin").is_some_and(Raw::truthy);
-                let id = accounts::add_person(&app.db, outside, &text(h, "name").unwrap_or_default(), admin, None)?;
+                let id = accounts::add_person(&app.db, outside, &text(h, "name").unwrap_or_default(), admin, text(h, "id").as_deref())?
+                    .ok_or(Error::Version)?;
                 return done(format!(r#"{{"id":"{id}"}}"#));
             }
             "issueCode" => {
                 let code = accounts::issue_code(&app.db, outside, &person.unwrap_or_default())?;
                 return done(code.map_or("null".into(), |c| format!(r#"{{"code":"{}","expiresAt":{}}}"#, c.code, c.expires_at)));
             }
+            "issueRebuild" => {
+                let admin = h.get("admin").is_some_and(Raw::truthy);
+                let c = accounts::issue_rebuild(&app.db, outside, &text(h, "name").unwrap_or_default(), admin)?;
+                return done(format!(r#"{{"code":"{}","expiresAt":{}}}"#, c.code, c.expires_at));
+            }
+            "cancelPerson" => return done(accounts::cancel_person(&app.db, &person.unwrap_or_default())?.to_string()),
             "removeDevice" => {
                 return done(accounts::remove_device(&app.db, &text(h, "device").unwrap_or_default(), person.as_deref())?.to_string());
             }

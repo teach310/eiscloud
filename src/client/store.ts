@@ -18,6 +18,8 @@ export interface StoredGroup {
 export interface StoredItem extends Omit<ItemRow, 't'> {
   k: string;
   mark: number;
+  /** 前に登録していた、別のサーバーから受け取った。番号は、いまのサーバーの番号と比べられない */
+  foreign?: true;
 }
 /** まだ送れたと確認できていない変更 */
 export interface Pending {

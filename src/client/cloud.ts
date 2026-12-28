@@ -1,7 +1,7 @@
 import {
   type CodeResponse, type DeviceInfo, type FileRef, type GroupRow, type HistoryResponse, type ItemRow, LIMITS,
   type MeResponse,
-  type Op, type Person, type PutOp, type RecoverGroup, type RecoverItem, type RecoverRequest, type RecoverResponse, type RegisterResponse, type Scope, type SyncResponse,
+  type Op, type Person, type PutOp, type RecoverGroup, type RecoverItem, type RecoverRequest, type RecoverResponse, type RegisterRequest, type RegisterResponse, type Scope, type SyncResponse,
   type TrashResponse, type UsageResponse, type VersionRow, byteLength, encodeData, isFileId, isGroupId, isItemId, isScope, isService, ownerOf,
 } from '../shared/protocol.ts';
 import { CloudError, type CloudErrorCode, NotSavedError } from './errors.ts';
@@ -56,6 +56,12 @@ interface Me {
   key: string;
   device: string;
   person: string;
+  /** 作り直したサーバーに、本人だと示すのに使う */
+  secret: string;
+  /** 登録したサーバーの目印 */
+  server: string;
+  /** 前に登録していたサーバー。作り直したサーバーと1回も同期しないまま登録し直しても、残っているデータの元が分かるように */
+  past?: string[];
 }
 export interface KeyStore {
   load(): Me | null;
@@ -157,6 +163,7 @@ export class Cloud {
   /** 端末にデータを残さない動きでは、画面の中身はタブごとに違う */
   readonly #tab: string | null;
   #me: Me | null = null;
+  #rebuilt = false;
   #listeners = new Set<() => void>();
   #running: Promise<SyncOutcome> | null = null;
   #again = false;
@@ -226,32 +233,57 @@ export class Cloud {
   get person(): string | null {
     return this.#me?.person ?? null;
   }
+  /**
+   * サーバーが作り直されていて、この端末の登録がなくなっている。端末のデータは残っていて、登録し直すと、サーバーに戻る。
+   * 同期の結果が unregistered のときに見る。false なら、この端末が外されたか、サーバーを登録より前の控えに戻した
+   */
+  get rebuilt(): boolean {
+    return this.#rebuilt;
+  }
 
   /**
-   * 番号でこの端末を登録する。外されたあとなどに登録し直しても、端末に残っているデータはそのまま使う。
+   * 番号でこの端末を登録する。外されたあとや、サーバーが作り直されたあとに登録し直しても、端末に残っているデータはそのまま使う。
    */
   async register(code: string, deviceName: string): Promise<void> {
-    const reply = await this.#call('/v1/register', { code, name: deviceName }, null);
+    const last = await this.#store.tx('readonly', (tx) => this.#registered(tx));
+    const servers = last ? [last.server, ...(last.past ?? [])] : [];
+    const body: RegisterRequest = { code, name: deviceName, person: last?.person ?? null, secret: last?.secret ?? null, servers };
+    const reply = await this.#call('/v1/register', body, null);
     if (reply.status === 401) throw new CloudError('bad_code');
     if (reply.status === 429) throw new CloudError('try_later');
+    if (reply.status === 409) throw new CloudError((reply.body as { error: 'no_person' | 'person_exists' | 'person_taken' | 'wrong_person' }).error);
     if (reply.status !== 200) throw new CloudError('server');
-    const me = reply.body as RegisterResponse;
-    const ok = await this.#store.tx('readwrite', async (tx) => {
+    const got = reply.body as RegisterResponse;
+    const me: Me = { ...got, past: servers.filter((s) => s !== got.server).slice(0, LIMITS.servers - 1) };
+    const bad = await this.#store.tx('readwrite', async (tx) => {
       const before = await this.#registered(tx);
-      if (before && before.person !== me.person) return false;
+      if (before && before.person !== me.person) return 'wrong_person';
+      // 同じ ID でも、秘密が違えば、別の人が引き継いだもの。つなぐと、この端末の「自分だけ」が渡ってしまう
+      if (before && before.secret !== me.secret) return 'person_taken';
       // 端末に残さない動きでは、別のタブが消したあとも、このタブの中に前の人のデータが残っている
       if (this.#keys && this.#me?.person !== me.person) await this.#wipe(tx);
       tx.put('meta', { k: 'me', v: me });
       this.#keys?.save(me);
-      return true;
+      if (before && before.server !== me.server) await this.#moved(tx);
+      return null;
     });
-    if (!ok) {
+    if (bad) {
       await this.#call('/v1/devices/remove', { device: me.device }, me.key).catch(() => undefined);
-      throw new CloudError('wrong_person');
+      throw new CloudError(bad);
     }
     this.#me = me;
+    this.#rebuilt = false;
     await this.#cleanUp();
     this.#emit();
+  }
+
+  /**
+   * 別のサーバーに登録した。前のサーバーの番号を「ここまで見た」として送ると、作り直したあとに前のサーバーの控えが見つかって戻したとき、
+   * 見ていない版まで見たことになり、消した件と一緒に消える。何を見たかは、版の名前だけで伝える
+   */
+  async #moved(tx: Tx): Promise<void> {
+    for (const i of await tx.all('items')) tx.put('items', { ...i, foreign: true });
+    for (const p of await tx.all('outbox')) if ('baseVer' in p.op) tx.put('outbox', { ...p, op: { ...p.op, base: 0 } });
   }
 
   /** この端末に残っているものを全部消す。送れていない変更と、送れなかった分も消える */
@@ -475,7 +507,7 @@ export class Cloud {
       const last = outbox.findLast((p) => 'id' in p.op && p.op.group === c.group && p.op.id === c.id);
       const stored = await tx.get('items', itemKey(c.group, c.id));
       // 送れていない変更の上に書くときは、その変更を書いたときに見ていた版を引き継ぐ
-      const from = last && 'baseVer' in last.op ? last.op : { base: stored?.rev ?? 0, baseVer: stored?.ver ?? null };
+      const from = last && 'baseVer' in last.op ? last.op : { base: stored && !stored.foreign ? stored.rev : 0, baseVer: stored?.ver ?? null };
       const seen = { base: from.base, baseVer: from.baseVer };
       let op: Pending['op'];
       let since = at;
@@ -486,6 +518,11 @@ export class Cloud {
         if ('bad' in encoded) throw new CloudError(encoded.bad);
         const files = [...(c.files ?? [])];
         if (files.length > LIMITS.files || !files.every(isFileId) || new Set(files).size < files.length) throw new CloudError('invalid');
+        // 一度見えなくなったまとまりが、また見えている。送り終えても端末に残す。また見えなくなれば、そのときに決め直す
+        for (const id of files) {
+          const f = await tx.get('files', fileKey(c.group, id));
+          if (f?.gone) tx.put('files', { ...f, gone: false });
+        }
         op = {
           ...common, kind: 'put', id: c.id, data: JSON.parse(encoded.json), scope: c.approved ?? g.scope, ...seen,
           ...(files.length > 0 && { files }),
@@ -809,6 +846,13 @@ export class Cloud {
       throw new CloudError('offline');
     }
     if (typeof reply.body !== 'object' || reply.body === null) throw new CloudError('server');
+    if (key !== null && key === this.#me?.key) {
+      const rebuilt = reply.status === 401 && !!reply.server && reply.server !== this.#me.server;
+      if (rebuilt !== this.#rebuilt) {
+        this.#rebuilt = rebuilt;
+        this.#emit(false);
+      }
+    }
     return reply;
   }
   async #ask<T>(path: string, body: unknown, key = this.#me?.key): Promise<T> {

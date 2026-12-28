@@ -4,6 +4,7 @@
 
 pub mod accounts;
 pub mod app;
+pub mod backup;
 mod crypto;
 pub mod db;
 pub mod disk;
@@ -14,4 +15,5 @@ mod log;
 mod net;
 pub mod protocol;
 pub mod room;
+pub mod shelf;
 mod worker;

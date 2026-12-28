@@ -22,6 +22,8 @@ pub const KEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 pub const PART_BYTES: i64 = 4 * 1024 * 1024;
 /// 1つの版が使えるファイルの数
 pub const FILES: usize = 100;
+/// 登録のときに言える、前のサーバーの数
+pub const SERVERS: usize = 8;
 /// 送りかけのファイルを残す長さ
 pub const UPLOAD_KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// JavaScript の `Number.MAX_SAFE_INTEGER`
@@ -32,6 +34,10 @@ fn is_id(s: &str, min: usize, max: usize) -> bool {
 }
 pub fn is_person_id(s: &str) -> bool {
     is_id(s, 8, 40)
+}
+/// 人の秘密。32 バイトの乱数を base64url で書いたもの
+pub fn is_secret(s: &str) -> bool {
+    is_id(s, 43, 43)
 }
 pub fn is_item_id(s: &str) -> bool {
     is_id(s, 1, 64)

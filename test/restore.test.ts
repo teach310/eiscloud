@@ -1052,10 +1052,12 @@ test('家族の端末がオフラインの間に消し、「自分だけ」に�
       await phone.put(g, 'later', 1);
       await settle(phone, other);
       const token = (await other.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v;
+      // 控えのあとに配られた番号。それより大きい、ありえない番号は断られる
+      const high = Number(String(token).split(':')[2]);
       w.restore(saved);
       const { status, body } = w.call('/v1/recover', other.key, {
         token, tab: null, groups: [],
-        items: [{ group: g, id: 'x', deleted: false, data: old.data, ver: old.ver, was: null, stamp: w.now, rev: 9e15, born: 9e15, scope: 'family' }],
+        items: [{ group: g, id: 'x', deleted: false, data: old.data, ver: old.ver, was: null, stamp: w.now, rev: high, born: high, scope: 'family' }],
       });
       assert.deepEqual([status, (body as { items: string[] }).items], [200, ['ok']]);
       await settle(phone, mac, other);
@@ -1102,10 +1104,11 @@ test('隠した消した印がある件に、家族が、履歴に残る古い�
   await phone.put(g, 'later', 1);
   await settle(phone, other);
   const token = (await other.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v;
+  const high = Number(String(token).split(':')[2]);
   w.restore(saved);
   w.call('/v1/recover', other.key, {
     token, tab: null, groups: [],
-    items: [{ group: g, id: 'x', deleted: false, data: old.data, ver: old.ver, was: null, stamp: w.now, rev: 9e15, born: 9e15, scope: 'family' }],
+    items: [{ group: g, id: 'x', deleted: false, data: old.data, ver: old.ver, was: null, stamp: w.now, rev: high, born: high, scope: 'family' }],
   });
   await settle(phone, other);
   for (const d of [phone, other]) assert.ok(!(`${g}/x` in (await d.view())));
@@ -1296,6 +1299,99 @@ test('控えのあとに「家族」にして番号だけが進んだ件を送�
     const name = [loser, edited, days].join();
     assert.equal((await phone.view())[`${g}/x`], edited ? 'after' : now, name);
     assert.deepEqual(await list(), edited ? (days ? [] : [[now, false], ...before]) : before, name);
+    w.end();
+  }
+});
+
+test('忘れられて生き返った「消した件」は、消した記録のある控えに戻すと、控えのとおり消した件に戻り、ゴミ箱から戻せる', async () => {
+  for (const scope of ['private', 'family'] as const) {
+    const w = new World();
+    const one = w.person('one');
+    const [phone, mac] = [await w.device(one), await w.device(one)];
+    const g = await phone.create('notes', scope);
+    await settle(phone, mac);
+    const empty = w.backup();
+    await phone.put(g, 'x', '消した分');
+    await settle(phone, mac);
+    mac.offline = true;
+    await phone.remove(g, 'x');
+    await phone.sync();
+    // 控えに中身がないので、消した記録だけが戻る
+    w.restore(empty);
+    w.now += MIN;
+    await phone.sync();
+    const saved = w.backup();
+    // 同じ件を作り直してまた消すと、記録は新しい版のものに替わる。前の版を消したことは、もう分からない
+    await phone.put(g, 'x', '作り直した分');
+    await phone.sync();
+    await phone.remove(g, 'x');
+    await phone.sync();
+    mac.offline = false;
+    await settle(mac, phone);
+    for (const d of [phone, mac]) assert.deepEqual(await d.view(), { [`${g}/x`]: '消した分' });
+
+    w.restore(saved);
+    w.now += MIN;
+    await settle(phone, mac);
+    for (const d of [phone, mac]) {
+      assert.deepEqual(await d.view(), {});
+      assert.deepEqual(await d.cloud.held(), []);
+    }
+    const { items } = await mac.cloud.trash();
+    assert.deepEqual(items.map((v) => v.data), ['消した分']);
+    await mac.cloud.restore(items[0]!, scope);
+    await settle(mac, phone);
+    assert.deepEqual(await phone.view(), { [`${g}/x`]: '消した分' });
+    w.end();
+  }
+});
+
+// 残る弱点（docs/design.md の「守れないこと」）。なくなりはしないので、履歴から戻せるところまで見る
+test('続けて2回戻すと、書き直す前の版がいまの版になることがある。書き直した版は、どれも履歴にあって戻せる', async () => {
+  for (const twice of [false, true]) {
+    const w = new World();
+    const [one, two] = [w.person('one'), w.person('two')];
+    const [phone, mac, other] = [await w.device(one), await w.device(one), await w.device(two)];
+    const g = await phone.create('notes', 'family');
+    await settle(phone, mac, other);
+    await phone.put(g, 'x', 'はじめ');
+    await settle(phone, mac);
+    // 同じ時点の控え。戻すと、そのファイルに書き足していくので、回数の分だけ取る
+    const saved = [w.backup(), w.backup(), w.backup()];
+    const back = () => {
+      w.restore(saved.pop()!);
+      w.now += MIN;
+    };
+    w.now += MIN;
+    await phone.put(g, 'x', 'phone の書き直し'); // まだ送らない
+    w.now += MIN;
+    if (!twice) {
+      await mac.put(g, 'x', 'mac の書き直し');
+      await mac.sync();
+    }
+    w.now += MIN;
+    await other.put(g, 'x', '見ないで書いた');
+    back();
+    if (twice) {
+      await mac.put(g, 'x', 'mac の書き直し');
+      await mac.sync();
+      back();
+    }
+    // 見ないで書いた版が時刻で勝ち、それを見て消すと、「はじめ」が新しい番号でいまの版に戻る
+    await other.remove(g, 'x');
+    await other.sync();
+    assert.deepEqual(await other.view(), { [`${g}/x`]: 'はじめ' });
+    back();
+    // phone の版に mac の版が時刻で勝ち、mac の版に「はじめ」が番号で勝つ
+    for (let i = 0; i < 2; i++) await settle(phone, mac, other);
+    for (const d of [phone, mac, other]) assert.deepEqual(await d.view(), { [`${g}/x`]: 'はじめ' });
+    const { versions } = await phone.cloud.history(g, 'x');
+    assert.deepEqual(versions.map((v) => [v.data, v.lost]).sort(), [['mac の書き直し', false], ['phone の書き直し', true]]);
+    for (const v of versions) {
+      await phone.cloud.restore(v, 'family');
+      await settle(phone, mac, other);
+      for (const d of [phone, mac, other]) assert.deepEqual(await d.view(), { [`${g}/x`]: v.data });
+    }
     w.end();
   }
 });

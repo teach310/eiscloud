@@ -175,7 +175,7 @@ mod tests {
     use super::*;
 
     fn who(device: &str, person: &str) -> Caller {
-        Caller { person: person.into(), device: device.into(), screen: device.into(), admin: false }
+        Caller { person: person.into(), device: device.into(), screen: device.into(), admin: false, moved: false }
     }
 
     #[test]

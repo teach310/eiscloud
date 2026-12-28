@@ -83,10 +83,17 @@ let worlds = 0;
 export class Server {
   readonly #world = worlds++;
   readonly #outside: Outside;
+  /** サーバーの目印 */
+  readonly id: string;
 
   constructor(path: string, outside: Outside, files: FileOptions) {
     this.#outside = outside;
-    this.#ask('open', { path, limit: 1e9, minFree: 0, part: PART, ...files });
+    this.id = this.#ask('open', { path, limit: 1e9, minFree: 0, part: PART, ...files });
+  }
+  /** 控えの途中で頼むときの形 */
+  header(op: string, more: object = {}): string {
+    const { now, free } = this.#outside;
+    return JSON.stringify({ op, world: this.#world, now, random: null, ...(free === undefined ? {} : { free }), pageRows: LIMITS.pageRows, ...more });
   }
   #send(op: string, more: object, body: Buffer = Buffer.alloc(0)): { status: number; text: string } {
     const { now, random, free } = this.#outside;
@@ -120,8 +127,12 @@ export class Server {
     exec: (sql: string): void => this.#ask('sql', { sql }),
   };
   readonly accounts = {
-    addPerson: (name: string, admin: boolean): { id: string } => this.#ask('addPerson', { name, admin }),
+    addPerson: (name: string, admin: boolean, id: string | null = null): { id: string } => this.#ask('addPerson', { name, admin, id }),
+    cancelPerson: (person: string): boolean => this.#ask('cancelPerson', { person }),
     issueCode: (person: string): { code: string; expiresAt: number } | null => this.#ask('issueCode', { person }),
+    /** まだつないでいない人は、いないものとして扱う */
+    has: (person: string): boolean => this.db.get('SELECT 1 FROM people WHERE id = ? AND waiting = 0', person) !== undefined,
+    issueRebuild: (name: string, admin = false): { code: string; expiresAt: number } => this.#ask('issueRebuild', { name, admin }),
     devices: (person: string): { id: string; name: string }[] =>
       this.db.all('SELECT id, name FROM devices WHERE person = ? ORDER BY created_at, id', person),
     removeDevice: (device: string, person: string | null): boolean => this.#ask('removeDevice', { device, person }),
@@ -131,5 +142,41 @@ export class Server {
     this.#ask('close');
   }
 }
+
+/** 控えの途中で起こすこと。回数は、フォルダの読み書きを頼んだ数 */
+export interface Trouble {
+  /** この回から先は、全部失敗する（強制終了と同じ）。onlyTo なら、控えの置き場所だけ（つなぎが切れた） */
+  die?: number;
+  onlyTo?: boolean;
+  /** 控えの置き場所への、この回目の書き込みで、中身が変わる */
+  flip?: number;
+  /** 控えの置き場所から読むとき、from 回目から to 回目まで、名前が end で終わるものは、読めない（blind）か、中身が1文字違う */
+  lies?: { from?: number; to?: number; end?: string; blind?: boolean }[];
+  /** 控えの置き場所に、あと書ける量 */
+  room?: number;
+  /** この回のときに、動いているサーバーに頼むこと */
+  then?: { at: number; header: string; body?: string }[];
+}
+export interface BackupReport {
+  ok: boolean; saved: boolean; error: string | null; at: string; files: number; bytes: number; added: number; addedBytes: number;
+  checkedBytes: number; repaired: number; broken: number; damaged: number; unread: number; clock: boolean; dropped: number; total: number; lastOk: string | null;
+}
+interface Places { path: string; files: string; to: string; now: number }
+function keep<T>(op: string, places: Places, more: object): T & { steps: number } {
+  const { status, text } = (pipe ??= new Pipe()).ask({ op, world: -1, part: PART, ...places, ...more }, Buffer.alloc(0));
+  if (status !== 200) throw new Error(`${op}: ${text}`);
+  const { steps, result } = JSON.parse(text) as { steps: number; result: T };
+  return { ...result, steps };
+}
+/** 控えの下位コマンドの中身を、直接呼ぶ */
+export const tool = {
+  backup: (p: Places, more: Trouble & { new?: boolean; limit?: number; days?: number; weeks?: number } = {}) => keep<BackupReport>('backup', p, more),
+  restore: (p: Places, more: Trouble & { name?: string; lacking?: boolean } = {}) =>
+    keep<{ error: string | null; name: string; newer: number; files: number; lacking: number }>('restore', p, more),
+  finish: (p: Places, more: Trouble = {}) => keep<{ error: string | null }>('finish', p, more),
+  check: (p: Places, more: Trouble & { name?: string } = {}) =>
+    keep<{ error: string | null; name: string; newer: number; files: number; lacking: number; badDb: boolean; bad: number; unread: number }>('check', p, more),
+  list: (p: Places) => keep<{ error: string | null; names: string[]; damaged: number; unread: number }>('backups', p, {}),
+};
 
 export const secureRandom = (size: number): Buffer => randomBytes(size);

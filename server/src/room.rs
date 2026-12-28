@@ -6,9 +6,9 @@ use std::fmt::Write;
 
 use rusqlite::{Row, ToSql, params};
 
-use crate::accounts::Caller;
-use crate::crypto::{base64url, same, sign};
-use crate::db::{Db, Error, Result};
+use crate::accounts::{Caller, expect_person, take_over};
+use crate::crypto::{base64url, same, server_id, sign};
+use crate::db::{Db, Error, Outside, Result};
 use crate::files::{Desk, Key, Use, save_uses, write_uses};
 use crate::json::{Object, Raw, length};
 use crate::protocol::{
@@ -191,6 +191,8 @@ struct Token {
     /// 端末が何も持たずに受け取り始めたときの番号。これより前に消えた件は、知らせなくてよい
     floor: i64,
     device: String,
+    /// 別のサーバーが渡したもの。署名は確かめられない
+    foreign: bool,
 }
 
 // ---- 端末から来た値を読む ----
@@ -372,8 +374,8 @@ impl Weights {
 type Weight = Option<((String, String), (i64, i64), i64)>;
 
 pub struct Room {
-    boot: String,
     secret: String,
+    id: String,
     /// 1回の返事に入れる行数。ふだんは PAGE_ROWS で、試験のときだけ小さくする
     pub page_rows: usize,
 }
@@ -398,9 +400,6 @@ pub struct Done {
 impl Room {
     pub fn open(files: &Desk<'_>) -> Result<Room> {
         let Desk { db, outside, .. } = *files;
-        let mut boot = [0; 9];
-        outside.random(&mut boot);
-        let boot = base64url(&boot);
         let secret = db.tx(|| {
             if let Some(kept) = db.get("SELECT value FROM secret", [], |r| r.get(0))? {
                 return Ok(kept);
@@ -412,15 +411,12 @@ impl Room {
             Ok(made)
         })?;
         // 起動のたびに新しい世代にする。番号は時刻から始めるので、控えから戻す前に配った番号とは重ならない
-        db.tx(|| {
-            let last = seq(db)?;
-            let from = (last + 1).max(outside.now() * 1000);
-            db.run("UPDATE boots SET to_seq = ? WHERE to_seq IS NULL", [last])?;
-            db.run("INSERT INTO boots VALUES (?, ?, NULL)", params![boot, from])?;
-            db.run("UPDATE meta SET value = ? WHERE key = 'seq'", [from])?;
-            Ok(())
-        })?;
-        Ok(Room { boot, secret, page_rows: PAGE_ROWS })
+        db.tx(|| new_boot(db, outside, outside.now() * 1000))?;
+        Ok(Room { id: server_id(&secret), secret, page_rows: PAGE_ROWS })
+    }
+    /// このサーバーの目印。作り直すと変わり、控えから戻しても変わらない
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     pub fn sync(&self, files: Desk<'_>, me: &Caller, token: Option<&str>, device_now: f64, ops: &[Op<'_>]) -> Result<Done> {
@@ -459,6 +455,29 @@ fn seq(db: &Db) -> Result<i64> {
     db.get("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0))?.ok_or(Error::Version)
 }
 
+/// 1年分の番号
+const YEAR: i64 = 365 * 24 * 60 * 60 * 1_000_000;
+
+/// 署名のない印の番号に、ここまでなら合わせる。番号は時刻（マイクロ秒）から始まるので、2112 年にあたる
+const FAR: i64 = 1 << 52;
+
+/// 時計が遅れているときに、配ったかもしれない番号 n より、十分に先の番号。同じ控えに何度戻しても重ならないように、時刻でずらす
+fn ahead(n: i64, now: i64) -> i64 {
+    n + YEAR + (now * 1000).rem_euclid(YEAR)
+}
+
+/// いまの世代を閉じ、from か、最後の番号の次から始まる世代を作る
+fn new_boot(db: &Db, outside: &dyn Outside, from: i64) -> Result<()> {
+    let mut id = [0; 9];
+    outside.random(&mut id);
+    let last = seq(db)?;
+    let from = (last + 1).max(from);
+    db.run("UPDATE boots SET to_seq = ? WHERE to_seq IS NULL", [last])?;
+    db.run("INSERT INTO boots VALUES (?, ?, NULL)", params![base64url(&id), from])?;
+    db.run("UPDATE meta SET value = ? WHERE key = 'seq'", [from])?;
+    Ok(())
+}
+
 pub fn next(db: &Db) -> Result<i64> {
     db.get("UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0))?.ok_or(Error::Version)
 }
@@ -471,29 +490,30 @@ impl Work<'_> {
         next(self.db)
     }
     fn token(&self, seq: i64, floor: i64) -> Result<String> {
-        let body = format!("{}:{seq}:{}:{floor}:{}:{}", self.room.boot, self.seq()?, self.me.device, self.me.person);
+        let boot: String = self.db.get("SELECT id FROM boots WHERE to_seq IS NULL", [], |r| r.get(0))?.ok_or(Error::Version)?;
+        let body = format!("{boot}:{seq}:{}:{floor}:{}:{}", self.seq()?, self.me.device, self.me.person);
         let signature = sign(&self.room.secret, &body);
         Ok(format!("{body}:{signature}"))
     }
-    /// このサーバー（控えから戻す前も含む）が、この人に渡した印だけを読む
+    /// このサーバー（控えから戻す前も含む）が、この人に渡した印だけを読む。
+    /// 別のサーバーのデータを持って登録した端末なら、署名の違う印も、失われた時点のものとして読む
     fn parse_token(&self, raw: &str) -> Option<Token> {
         let (body, signature) = raw.rsplit_once(':')?;
         // 署名が合えば、形もこのサーバーが作ったとおり
-        if !same(signature, &sign(&self.room.secret, body)) {
+        let foreign = !same(signature, &sign(&self.room.secret, body));
+        if foreign && !self.me.moved {
             return None;
         }
         let [boot, seq, high, floor, device, person] = body.split(':').collect::<Vec<_>>().try_into().ok()?;
         (person == self.me.person).then_some(())?;
-        Some(Token {
-            boot: boot.into(),
-            seq: seq.parse().ok()?,
-            high: high.parse().ok()?,
-            floor: floor.parse().ok()?,
-            device: device.into(),
-        })
+        let number = |s: &str| s.parse().ok().filter(|n| (0..=MAX_SAFE).contains(n));
+        Some(Token { boot: boot.into(), seq: number(seq)?, high: number(high)?, floor: number(floor)?, device: device.into(), foreign })
     }
     /// 印を渡したあとの変更が、このサーバーから失われていないか
     fn is_intact(&self, t: &Token) -> Result<bool> {
+        if t.foreign {
+            return Ok(false);
+        }
         let to: Option<Option<i64>> = self.db.get("SELECT to_seq FROM boots WHERE id = ?", [&t.boot], |r| r.get(0))?;
         let Some(to) = to else { return Ok(false) };
         let to = if let Some(to) = to { to } else { self.seq()? };
@@ -978,6 +998,14 @@ impl Work<'_> {
         if self.is_intact(&from)? {
             return Ok(None);
         }
+        // 時計が遅れていると、いまの番号が、前に配った番号より小さいことがある。失われた番号を「知っている番号」と
+        // 取り違えないように、進める。ほかの端末は、この端末より先の番号を持っているかもしれないので、すぐ次からにはしない
+        // 署名のない印の、ありえないほど先の番号には合わせない。合わせると、このサーバーの番号を使い切らされる。
+        // いまの時刻とは比べない。時計がひどく遅れていると、正しい端末の番号にも合わせられず、これから書く版が古い版に負ける
+        let far = from.foreign && from.high > FAR;
+        if from.high > self.seq()? && !far {
+            new_boot(self.db, self.files.outside, ahead(from.high, self.now))?;
+        }
         let mut out = String::from(r#"{"groups":["#);
         let push = |out: &mut String, n: usize, status: Status| {
             let _ = write!(out, "{}\"{}\"", if n > 0 { "," } else { "" }, status.as_str());
@@ -987,7 +1015,7 @@ impl Work<'_> {
         }
         out.push_str(r#"],"items":["#);
         for (n, r) in items.iter().enumerate() {
-            push(&mut out, n, self.recover_item(r)?);
+            push(&mut out, n, self.recover_item(r, far)?);
         }
         let _ = write!(out, r#"],"token":"{}"}}"#, self.token(0, self.seq()?)?);
         Ok(Some(out))
@@ -1004,7 +1032,10 @@ impl Work<'_> {
         let g = self.group(&group)?;
         if owner != self.me.person {
             // 家族の端末は、失われたまとまりを持ち主の「自分だけ」として作り直せるだけ。もうあっても、同じ返事をする
-            if !self.db.has("SELECT 1 FROM people WHERE id = ?", [owner])? {
+            // 作り直したサーバーでは、持ち主がまだつないでいないことがある
+            if self.me.moved {
+                expect_person(self.db, self.now, owner)?;
+            } else if !self.db.has("SELECT 1 FROM people WHERE id = ?", [owner])? {
                 return Ok(Status::NotFound);
             }
             if g.is_none() {
@@ -1012,7 +1043,7 @@ impl Work<'_> {
             }
             return Ok(Status::Ok);
         }
-        let stamp = stamp.min(self.now);
+        let stamp = stamp.min(self.latest()?);
         let Some(g) = g else {
             let private = scope == Scope::Private;
             self.create_group(&group, &service, if private { stamp } else { 0 })?;
@@ -1028,8 +1059,14 @@ impl Work<'_> {
         Ok(Status::Ok)
     }
 
-    /// 決まりは docs/design.md の「巻き戻り」の表のとおり
-    fn recover_item(&self, r: &Object<'_>) -> Result<Status> {
+    /// 送り直されたものの時刻として、認める一番遅いもの。時計が遅れた機械に戻すと、いまの時刻は、控えの中の時刻より前のことがある。
+    /// いまの時刻で切り詰めると、控えのあとに「自分だけ」に戻したことが、古い切り替えに負けてしまう。番号は、配ったどの時刻よりも先に進んでいる
+    fn latest(&self) -> Result<i64> {
+        Ok(self.now.max(self.seq()? / 1000))
+    }
+
+    /// 決まりは docs/design.md の「巻き戻り」の表のとおり。far なら、印の番号が、いまの時刻からは信じられない
+    fn recover_item(&self, r: &Object<'_>, far: bool) -> Result<Status> {
         let read = || {
             let group = id_like(r.get("group"), is_group_id)?;
             let id = id_like(r.get("id"), is_item_id)?;
@@ -1045,7 +1082,7 @@ impl Work<'_> {
                     data,
                     deleted,
                     ver,
-                    stamp: stamp(r.get("stamp"))?.min(self.now),
+                    stamp: stamp(r.get("stamp"))?,
                     rev: 0,
                     seq: 0,
                     // 送り直したのは、受け取っただけの端末かもしれない。書いた端末とみなすと、
@@ -1065,6 +1102,12 @@ impl Work<'_> {
             ))
         };
         let Some((mut next, rev, scope, mut files)) = read() else { return Ok(Status::Invalid) };
+        next.stamp = next.stamp.min(self.latest()?);
+        // まだ配っていない番号を名乗る版は、ずっと勝ち続けてしまう。正しい端末の番号は、印の high より大きくない。
+        // high に合わせていないときは、正しい端末の版まで断ってしまうので、そのまま受け取る
+        if next.born > self.seq()? && !far {
+            return Ok(Status::Invalid);
+        }
         let Some(g) = self.group(&next.group)? else { return Ok(Status::NotFound) };
         let visible = g.visible_to(&self.me.person);
         let mine = g.owner == self.me.person;
@@ -1237,6 +1280,31 @@ fn close_page(out: &mut String, next: Option<i64>) {
         Some(n) => write!(out, r#"],"next":{n}}}"#),
         None => write!(out, r#"],"next":null}}"#),
     };
+}
+
+// ---- 控えから戻すとき ----
+
+/// 控えの写しを、置き換える前に直す。日付を戻した時刻にそろえ、古い控えでも、起動したとたんに期限が切れないようにする
+pub fn restored(db: &Db, now: i64) -> Result<()> {
+    db.tx(|| {
+        db.run("UPDATE versions SET kept_at = ?", [now])?;
+        db.run("UPDATE files SET at = ?", [now])?;
+        db.run("UPDATE strays SET at = ?", [now])?;
+        db.run("UPDATE ops SET at = ?", [now])?;
+        // 送りかけは、控えに入れていない。ディスクに同じ名前のものがあっても、どの部分が書けているかは分からないので、はじめから送ってもらう
+        db.run("DELETE FROM parts", [])?;
+        // 作り直したあとで控えが見つかったのなら、端末は、作り直したサーバーの印を持っている
+        take_over(db)?;
+        // 控えのあとに使った番号が、また使えるようにならないように
+        db.run("DELETE FROM codes", [])?;
+        // 時計が遅れていると、控えのあとに配った番号を、もう一度配ってしまう
+        let last = seq(db)?;
+        if now * 1000 <= last {
+            db.run("UPDATE boots SET to_seq = ? WHERE to_seq IS NULL", [last])?;
+            db.run("UPDATE meta SET value = ? WHERE key = 'seq'", [ahead(last, now)])?;
+        }
+        Ok(())
+    })
 }
 
 // ---- 掃除 ----

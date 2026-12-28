@@ -7,7 +7,7 @@ import { Server } from './testkit.ts';
 
 /**
  * 小さな場面を、手順の短いものから全部調べる。1つのまとまりの1つの件に、2〜3台の端末が、書く、消す、同期する、
- * 共有を切り替える、控えを取る、控えに戻す、を好きな順でする。どの手順のあとからでも、全部の端末をつなげば、あるべき姿になる。
+ * 共有を切り替える、控えを取る、控えに戻す、控えなしで作り直す、を好きな順でする。どの手順のあとからでも、全部の端末をつなげば、あるべき姿になる。
  *
  * 端末もサーバーも本物を動かす。番号、時刻、ID の値だけが違い、順番と等しさが同じ状態は、同じ状態として1回だけ調べる。
  */
@@ -17,12 +17,14 @@ export interface SmallOptions {
   start: 'なし' | 'あり' | '印' | '遅れ';
   scope: 'private' | 'family';
   steps: number;
+  /** 控えなしの作り直しも、手順に入れる */
+  rebuild?: boolean;
   /** 終わる時刻。過ぎたら、そこまでの数を返す */
   until?: number;
 }
 export type Name = 'phone' | 'mac' | 'other';
 /** 「！」は、すぐに送る。付いていなければ、つながらないまま手元に残す */
-export type Step = `${Name}:${'書く' | '消す' | '書く！' | '消す！' | '同期' | '自分だけ' | '家族'}` | '控え' | '戻す';
+export type Step = `${Name}:${'書く' | '消す' | '書く！' | '消す！' | '同期' | '自分だけ' | '家族'}` | '控え' | '戻す' | '作り直す';
 
 type Value = string | number | null;
 type Rows = Record<string, Value[][]>;
@@ -75,19 +77,27 @@ interface Truth {
    * サーバーは、2つのつながりを知らず、消したほうが後なので、前の版が残ってよい。書き直した版を、さらに書き直した版も同じ
    */
   back: Set<string>;
+  /**
+   * 「負けた版 勝った版」の組。サーバーで、勝った版がいまの版になり、負けた版が履歴に入っていたことがある。
+   * そのあと控えに戻って、負けた版だけがいまの版として残っていても、勝った版を見て消せば、戻さなかったときと同じく、件は消える
+   */
+  beaten: Set<string>;
   /** 送っていない削除の uid → 押した画面にあった中身 */
   pressed: Map<string, string>;
 }
 interface State {
-  /** いま動いているサーバーの番号。控えに戻すたびに、次のものになる */
-  app: number;
+  /** いま動いているサーバー（#apps の名前）と、そこまでに戻したり作り直したりした回数 */
+  app: string;
+  turn: number;
+  /** 控えに戻した回数 */
+  restored: number;
   rows: Rows;
   /** 控えたときの表の中身 */
   backup: Rows | null;
   stores: Tables[];
   truth: Truth;
 }
-const copy = (t: Truth): Truth => ({ before: new Map(t.before), removed: new Set(t.removed), byFamily: new Set(t.byFamily), allowed: new Set(t.allowed), back: new Set(t.back), pressed: new Map(t.pressed) });
+const copy = (t: Truth): Truth => ({ before: new Map(t.before), removed: new Set(t.removed), byFamily: new Set(t.byFamily), allowed: new Set(t.allowed), back: new Set(t.back), beaten: new Set(t.beaten), pressed: new Map(t.pressed) });
 
 interface Item { data: unknown; deleted: boolean | number; ver: string; was: string | null }
 interface Pending { op: { kind: string; uid: string; data?: unknown } }
@@ -101,15 +111,21 @@ export class Small {
   #columns: Record<string, string[]> = {};
   #state!: State;
   /** 控えから起動し直したサーバー。毎回起動すると遅いので、世代と中身を入れ直して、何度も使う */
-  readonly #apps: { app: Server; boot: string; rows: Rows }[] = [];
-  /** 使い回すサーバーの元にする控えと、その中身 */
-  #base = '';
-  #read0: Rows = {};
+  readonly #apps = new Map<string, { app: Server; boot: string; rows: Rows }>();
+  /** 使い回すサーバーの元にする控えと、その中身。サーバーの目印ごと */
+  readonly #bases = new Map<string, { file: string; rows: Rows }>();
+  /** 世代の名前 → それを始めたサーバーの目印 */
+  readonly #boots = new Map<string, string>();
   #texts = 0;
   /** 調べ終えた状態 */
   readonly #checked = new Set<string>();
   readonly #level = new Set<string>();
-  readonly #reached = new Map<string, number>();
+  /** 状態 → 着いたときの、残りの手数と、控えに戻した回数（2回以上は2） */
+  readonly #reached = new Map<string, [left: number, restored: number][]>();
+  /** 2回以上戻したあとなので認めた場面のある状態。戻した回数が少ない手順で着いたら、もう一度調べる */
+  readonly #leaned = new Set<string>();
+  /** 「前の版が残ってよい」を、間に同時の書き込みが入った場面にも広げて認めた回数 */
+  eased = 0;
   transitions = 0;
 
   private constructor(o: SmallOptions) {
@@ -138,10 +154,11 @@ export class Small {
       this.#columns[name] = w.app.db.all<{ name: string }>(`SELECT name FROM pragma_table_info('${name}')`).map((c) => c.name);
     }
     w.app.db.exec('PRAGMA foreign_keys = OFF');
-    this.#apps.push({ app: w.app, boot: '', rows: {} });
-    this.#state = { app: 0, rows: {}, backup: null, stores: this.#stores.map((s) => s.tables), truth: { before: new Map(), removed: new Set(), byFamily: new Set(), allowed: new Set(), back: new Set(), pressed: new Map() } };
-    this.#base = w.backup();
-    this.#read0 = this.#dump();
+    // 控えから戻したサーバーは、ほかのサーバーのデータを持つ端末も受け入れる。起動の写しを簡単にするため、はじめから入れておく
+    w.app.db.exec("INSERT INTO meta VALUES ('moved', 1)");
+    this.#apps.set('', { app: w.app, boot: '', rows: {} });
+    this.#state = { app: '', turn: 0, restored: 0, rows: {}, backup: null, stores: this.#stores.map((s) => s.tables), truth: { before: new Map(), removed: new Set(), byFamily: new Set(), allowed: new Set(), back: new Set(), beaten: new Set(), pressed: new Map() } };
+    this.#keepBase();
     // はじめは、全部の端末がそろっていて、控えがある
     await this.#settle([...this.#devices.keys()]);
     if (this.#o.start === '遅れ') await this.#do(`${this.#o.devices.at(-1)!}:書く`);
@@ -151,7 +168,7 @@ export class Small {
     await this.#do('控え');
   }
   end(): void {
-    for (const { app } of this.#apps) if (app !== this.#w.app) app.close();
+    for (const { app } of this.#apps.values()) if (app !== this.#w.app) app.close();
     this.#w.end();
   }
 
@@ -166,7 +183,7 @@ export class Small {
   #load(s: State): void {
     this.#state = { ...s, truth: copy(s.truth) };
     this.#stores.forEach((store, i) => (store.tables = s.stores[i]!));
-    const at = this.#apps[s.app]!;
+    const at = this.#apps.get(s.app)!;
     this.#w.app = at.app;
     if (at.rows === s.rows) return;
     const quote = (v: Value) => (v === null ? 'NULL' : typeof v === 'number' ? String(v) : `'${v.replaceAll("'", "''")}'`);
@@ -177,7 +194,7 @@ export class Small {
   }
   #save(server: boolean): State {
     if (server) this.#state.rows = this.#dump();
-    this.#apps[this.#state.app]!.rows = this.#state.rows;
+    this.#apps.get(this.#state.app)!.rows = this.#state.rows;
     this.#state = { ...this.#state, stores: this.#stores.map((s) => s.tables) };
     return this.#state;
   }
@@ -195,7 +212,7 @@ export class Small {
     const t = (v: number): string => (times.add(v), `@${v}@`);
     const token = (v: string): string => {
       const [boot, seq, high, floor, device] = v.split(':');
-      return `$${boot}$${n(Number(seq))}${n(Number(high))}${n(Number(floor))}$${device}$`;
+      return `$${this.#boots.get(boot!)}$$${boot}$${n(Number(seq))}${n(Number(high))}${n(Number(floor))}$${device}$`;
     };
     const plain = (v: unknown): v is boolean | null | undefined => v === null || v === undefined || typeof v === 'boolean';
     const value = (name: string, v: unknown): unknown => {
@@ -208,13 +225,30 @@ export class Small {
     };
     const waiting = new Set(s.stores.flatMap((x) => [...x.outbox.values()].map((p) => (p as Pending).op.uid)));
     const server = (rows: Rows) => {
-      const read = (table: string) => rows[table]!.map((r) => Object.fromEntries(this.#columns[table]!.map((c, i) => [c, r[i]!])));
+      const read = (table: string) => this.#read(table, rows);
       return [
         ...['meta', 'groups', 'items', 'seen'].map((x) => read(x).map((r) => value('', r))),
         read('versions').map(({ kept_at: _k, n: _n, ...r }) => value('', r)),
         read('ops').filter((r) => waiting.has(r['uid'] as string)).map((r) => value('', { device: r['device'], uid: r['uid'], status: r['status'] })).sort(),
       ];
     };
+    // 作り直すと、登録、人、サーバーの目印が変わる
+    const signed = (x: Tables) => new Set([(x.meta.get('token') as { v: string | null } | undefined)?.v, ...[...x.outbox.values()].map((p) => (p as { op: { seen?: string } }).op.seen)].map((t) => this.#boots.get(String(t).split(':')[0]!)));
+    const people = (rows: Rows) => {
+      const read = (table: string) => this.#read(table, rows);
+      return [
+        `$${this.#boots.get(String(rows['boots']![0]![0]))}$`,
+        read('people').map((r) => [r['id'] === this.#devices[0]!.person, r['waiting']]).sort(),
+        s.stores.map((x) => {
+          const me = (x.meta.get('me') as { v: { device: string } }).v;
+          return [`$${me.device}$`, read('devices').find((d) => d['id'] === me.device)?.['moved'] ?? null];
+        }),
+      ];
+    };
+    const past = s.stores.map((x) => {
+      const me = (x.meta.get('me') as { v: { server: string; past?: string[] } }).v;
+      return [me.server, ...(me.past ?? [])].filter((id) => signed(x).has(id)).map((id) => `$${id}$`);
+    });
     const boots = (rows: Rows) => rows['boots']!.map(([id, from, to]) => ({ id: id as string, from: from as number, to: to as number | null })).sort((a, b) => a.from - b.from);
     const body = [
       s.stores.map((x) => (['groups', 'items', 'outbox', 'held', 'meta'] as const).map((table) =>
@@ -224,6 +258,7 @@ export class Small {
       s.stores.map((x) => [...x.groups.values(), ...x.items.values()].map((v) => (v as { mark: number }).mark === (x.meta.get('mark') as { v: number } | undefined)?.v)),
       server(s.rows),
       s.backup && server(s.backup),
+      people(s.rows), s.backup && people(s.backup), past,
     ];
     let text = JSON.stringify(body);
     // 世代は、出てきた番号か印が指すものだけ
@@ -231,7 +266,7 @@ export class Small {
     const known = [s.rows, ...(s.backup ? [s.backup] : [])].map((rows) => ranges(rows).map((b) => [`$${b.id}$`, b.from, b.to]));
     text += JSON.stringify(known.map((list) => list.map(([id, from, to]) => [id, n(from as number), to === null ? null : n(to as number)])));
     const alive = [...s.truth.before.keys()].filter((x) => text.includes(`$${x}$`));
-    const facts = alive.map((x) => [`$${x}$`, s.truth.before.get(x)!.filter((y) => alive.includes(y)).map((y) => `$${y}$`), s.truth.removed.has(x), s.truth.byFamily.has(x), s.truth.allowed.has(x), alive.filter((y) => s.truth.back.has(`${x} ${y}`)).map((y) => `$${y}$`)]);
+    const facts = alive.map((x) => [`$${x}$`, s.truth.before.get(x)!.filter((y) => alive.includes(y)).map((y) => `$${y}$`), s.truth.removed.has(x), s.truth.byFamily.has(x), s.truth.allowed.has(x), alive.filter((y) => s.truth.back.has(`${x} ${y}`)).map((y) => `$${y}$`), alive.filter((y) => s.truth.beaten.has(`${x} ${y}`)).map((y) => `$${y}$`)]);
     const pressed = [...s.truth.pressed].filter(([uid]) => waiting.has(uid)).map(([uid, x]) => [`$${uid}$`, `$${x}$`]);
     const ids = new Map<string, number>();
     const place = (all: Set<number>) => new Map([...all].sort((a, b) => a - b).map((v, i) => [String(v), i]));
@@ -249,23 +284,45 @@ export class Small {
    * 1回目だけ本当に起動し、あとは同じ世代の名前で、表の中身だけを入れ直す
    */
   #restart(): State {
+    return this.#start(this.#boots.get(String(this.#state.backup!['boots']![0]![0]))!, this.#state.backup!);
+  }
+  /** 控えなしで、空のサーバーを作り直す。端末の登録はなくなり、次の同期で登録し直す */
+  #rebuild(): State {
+    return this.#start(null, null);
+  }
+  /** id は、控えのサーバーの目印。null なら、新しいサーバー */
+  #start(id: string | null, backup: Rows | null): State {
     const w = this.#w;
-    const n = this.#state.app + 1;
+    const turn = this.#state.turn + 1;
+    const key = `${turn}/${id}`;
     w.now += 1000;
-    if (n === this.#apps.length) {
+    if (!this.#apps.has(key)) {
       const file = w.file();
-      copyFileSync(this.#base, file);
+      const base = id === null ? null : this.#bases.get(id)!;
+      if (base) copyFileSync(base.file, file);
       const app = new Server(file, w, { files: `${w.dir}/files` });
+      if (!base) app.db.exec("INSERT INTO meta VALUES ('moved', 1)");
       app.db.exec('PRAGMA synchronous = OFF; PRAGMA foreign_keys = OFF');
       w.app = app;
       const rows = this.#dump();
       const boot = String(rows['boots']!.find(([, , to]) => to === null)![0]);
-      this.#apps.push({ app, boot, rows });
-      assert.deepEqual({ ...rows, boots: [...rows['boots']!].sort() }, this.#reborn(this.#read0, boot, w.now * 1000), '起動のしかたが、試験の写しと違う');
+      this.#apps.set(key, { app, boot, rows });
+      this.#boots.set(boot, app.id);
+      if (base) assert.deepEqual({ ...rows, boots: [...rows['boots']!].sort() }, this.#reborn(base.rows, boot, w.now * 1000), '起動のしかたが、試験の写しと違う');
+      else this.#keepBase();
     }
-    const rows = this.#reborn(this.#state.backup!, this.#apps[n]!.boot, w.now * 1000);
-    this.#load({ ...this.#state, app: n, rows, stores: this.#stores.map((s) => s.tables) });
+    const { app, boot } = this.#apps.get(key)!;
+    const from = w.now * 1000;
+    const rows = backup ? this.#reborn(backup, boot, from) : { ...this.#bases.get(app.id)!.rows, meta: [['moved', 1], ['seq', from]], boots: [[boot, from, null]] };
+    this.#load({ ...this.#state, app: key, turn, restored: this.#state.restored + (backup ? 1 : 0), rows, stores: this.#stores.map((s) => s.tables) });
     return this.#state;
+  }
+  /** いまのサーバーを、同じ目印のサーバーを起動するときの元にする */
+  #keepBase(): void {
+    const w = this.#w;
+    const rows = this.#dump();
+    this.#bases.set(w.app.id, { file: w.backup(), rows });
+    for (const [boot] of rows['boots']!) this.#boots.set(String(boot), w.app.id);
   }
   #reborn(rows: Rows, boot: string, from: number): Rows {
     const last = rows['meta']!.find(([key]) => key === 'seq')![1]!;
@@ -292,6 +349,7 @@ export class Small {
     });
     if (s.rows !== s.backup) out.push('控え');
     if (s.backup) out.push('戻す');
+    if (this.#o.rebuild) out.push('作り直す');
     return out;
   }
   /** 画面にある中身。送っていない変更も重ねる */
@@ -312,6 +370,7 @@ export class Small {
       return (this.#state = { ...s, backup: s.rows });
     }
     if (step === '戻す') return this.#restart();
+    if (step === '作り直す') return this.#rebuild();
     const [name, act] = step.split(':') as [Name, string];
     const i = this.#o.devices.indexOf(name);
     const d = this.#devices[i]!;
@@ -350,7 +409,10 @@ export class Small {
     if (!d.cloud) await d.reopen();
     // 送り直しだけで消えることがあるのは、画面で見て消した版だけ
     const before = waiting.size === 0 && this.#rewound(i) ? this.#w.app.db.get<{ data: string }>('SELECT data FROM items WHERE deleted = 0') : undefined;
+    // 作り直されていたら、登録し直す
+    if ((await d.cloud.sync()) === 'unregistered') await d.register();
     await d.sync();
+    this.#beat();
     if (before && !this.#w.app.db.get('SELECT 1 FROM items WHERE deleted = 0')) {
       const text = JSON.parse(before.data) as string;
       assert.ok(truth.removed.has(text), `${text} は、だれも消していないのに、送り直しで消えた`);
@@ -372,12 +434,17 @@ export class Small {
     if (seen === undefined) return;
     const old = this.#w.app.db.get<{ data: string }>('SELECT data FROM versions WHERE ver = ?', cur!.was);
     const text = old && (JSON.parse(old.data) as string);
-    if (text && truth.before.get(seen)!.includes(text)) truth.removed.add(text);
+    if (text && [seen, ...truth.before.get(seen)!].some((x) => x === text || truth.beaten.has(`${text} ${x}`))) truth.removed.add(text);
+  }
+  /** いまの版が、履歴の版に勝ったことを覚える */
+  #beat(): void {
+    const { beaten } = this.#state.truth;
+    for (const { a, b } of this.#w.app.db.all<{ a: string; b: string }>('SELECT v.data AS a, i.data AS b FROM versions v, items i WHERE i.deleted = 0')) beaten.add(`${JSON.parse(a)} ${JSON.parse(b)}`);
   }
   /** 端末の印が、いまのサーバーの世代のものでないか */
   #rewound(i: number): boolean {
     const token = String((this.#stores[i]!.tables.meta.get('token') as { v: unknown } | undefined)?.v);
-    return this.#state.app > 0 && !token.startsWith(`${this.#apps[this.#state.app]!.boot}:`);
+    return this.#state.turn > 0 && !token.startsWith(`${this.#apps.get(this.#state.app)!.boot}:`);
   }
   /** その順で、変わらなくなるまでつなぐ */
   async #settle(order: number[]): Promise<State> {
@@ -405,12 +472,16 @@ export class Small {
     }
     return out;
   }
-  #read(table: string): Record<string, Value>[] {
-    return this.#state.rows[table]!.map((r) => Object.fromEntries(this.#columns[table]!.map((c, i) => [c, r[i]!])));
+  #read(table: string, rows = this.#state.rows): Record<string, Value>[] {
+    return rows[table]!.map((r) => Object.fromEntries(this.#columns[table]!.map((c, i) => [c, r[i]!])));
   }
   #live(): { data: string | null; was: Value; ver: Value; deleted: boolean } | undefined {
     const [cur] = this.#read('items');
     return cur && { data: cur['data'] === null ? null : (JSON.parse(cur['data'] as string) as string), was: cur['was']!, ver: cur['ver']!, deleted: cur['deleted'] === 1 };
+  }
+  /** 端末の「送れなかった分」にある中身 */
+  #stuck(): Set<string> {
+    return new Set(this.#stores.flatMap((s) => [...s.tables.held.values()].map((h) => String((h as { data: unknown }).data))));
   }
   /** 全部つないだあと。had は、つなぐ前に、どこかの端末にあった中身 */
   async #right(had: Set<string>): Promise<void> {
@@ -418,8 +489,8 @@ export class Small {
     const w = this.#w;
     const cur = this.#live();
     const [group] = this.#read('groups');
-    const kept = this.#read('versions').map((v) => ({ ver: v['ver']!, data: JSON.parse(v['data'] as string) as string }));
-    const stuck = new Set(this.#stores.flatMap((s) => [...s.tables.held.values()].map((h) => String((h as { data: unknown }).data))));
+    const kept = this.#read('versions').map((v) => ({ ver: v['ver']!, data: JSON.parse(v['data'] as string) as string, lost: v['lost'] === 1 }));
+    const stuck = this.#stuck();
     this.#o.devices.forEach((name, i) => {
       const { tables } = this.#stores[i]!;
       assert.equal(tables.outbox.size, 0, `${name} に送っていない変更が残っている`);
@@ -440,7 +511,12 @@ export class Small {
     for (const x of had) {
       if (group!['scope'] === 'private' && truth.byFamily.has(x)) continue;
       if (cur?.data && truth.back.has(`${cur.data} ${x}`)) continue;
-      if (cur?.data && x !== cur.data && !gone.has(x) && !stuck.has(x)) assert.ok(!truth.before.get(x)!.includes(cur.data), `${cur.data} が、それを見て書いた ${x} に勝った`);
+      if (!cur?.data || x === cur.data || gone.has(x) || stuck.has(x) || !truth.before.get(x)!.includes(cur.data)) continue;
+      // x は、同時に書いた z に時刻で負けて履歴にあり、その z に、上の理由で前の版が番号で勝った（docs/design.md の弱点）。
+      // 続けて2回戻さなければ起きない
+      const between = kept.some((v) => v.data === x && v.lost) && kept.some((z) => truth.beaten.has(`${x} ${z.data}`) && truth.back.has(`${cur.data} ${z.data}`));
+      assert.ok(between && this.#state.restored >= 2, `${cur.data} が、それを見て書いた ${x} に勝った`);
+      this.eased++;
     }
     for (const { text } of w.replies.filter((r) => r.person === this.#devices[this.#o.devices.indexOf('other')]?.person)) {
       for (const x of text.match(/"t\d+"/g) ?? []) assert.ok(truth.allowed.has(x.slice(1, -1)), `${x} が家族に漏れた`);
@@ -452,19 +528,19 @@ export class Small {
     const all = [...this.#o.devices.keys()];
     const orders = [all, [...all].reverse()];
     const had = this.#held(s);
-    const run = async (from: State, ...acts: (number[] | '戻す')[]): Promise<State> => {
+    const run = async (from: State, ...acts: (number[] | '戻す' | '作り直す')[]): Promise<State> => {
       this.#load(from);
       w.replies.length = 0;
       try {
         for (const a of acts) {
-          if (a === '戻す') await this.#do('戻す');
+          if (typeof a === 'string') await this.#do(a);
           else if (a.length < all.length) {
             for (const i of a) await this.#do(`${this.#o.devices[i]!}:同期`);
           } else await this.#settle(a);
         }
         await this.#right(had);
       } catch (e) {
-        throw new Error(`そのあと ${acts.map((a) => (a === '戻す' ? a : `つなぐ（${a.map((i) => this.#o.devices[i]).join('→')}）`)).join('、')}`, { cause: e });
+        throw new Error(`そのあと ${acts.map((a) => (typeof a === 'string' ? a : `つなぐ（${a.map((i) => this.#o.devices[i]).join('→')}）`)).join('、')}`, { cause: e });
       }
       return this.#state;
     };
@@ -478,9 +554,24 @@ export class Small {
       this.#level.add(shape);
       had.clear();
       had.add(live.data);
+      // 作り直して「自分だけ」になったまま、だれも切り替えていないのに、控えでは「家族」のとき。
+      // 「自分だけ」の間の中身かもしれないので、家族には渡らず、持ち主の「送れなかった分」に入る
+      const [now, then] = [settled.rows, s.backup].map((rows) => this.#read('groups', rows)[0]);
+      const narrowed = now?.['scope'] === 'private' && then?.['scope'] === 'family' && now['stamp'] === 0;
       for (const acts of [[order], ...all.map((i) => [[i], '戻す' as const, order])]) {
         await run(settled, '戻す', ...acts);
+        if (narrowed && this.#live()?.data !== live.data) {
+          // 控えで、もう見て書き直されていたものは、履歴にある
+          const kept = this.#read('versions').some((v) => v['data'] === JSON.stringify(live.data));
+          assert.ok(kept || this.#stuck().has(live.data), `${live.data} が、履歴にも「送れなかった分」にもない`);
+          continue;
+        }
         assert.equal(this.#live()?.data, live.data, `だれも書いていないのに、${live.data} がいまの版でなくなった（戻す、${JSON.stringify(acts)}）`);
+      }
+      // 控えがなくても、作り直してつなげば、同じ
+      if (this.#o.rebuild) for (const acts of [[order], ...all.map((i) => [[i], '作り直す' as const, order])]) {
+        await run(settled, '作り直す', ...acts);
+        assert.equal(this.#live()?.data, live.data, `だれも書いていないのに、${live.data} がいまの版でなくなった（作り直す、${JSON.stringify(acts)}）`);
       }
       for (const x of this.#held(s)) had.add(x);
     }
@@ -505,12 +596,16 @@ export class Small {
       if (Date.now() > until) late = true;
       if (late) return;
       const shape = this.#shape(s);
-      if ((this.#reached.get(shape) ?? -1) >= left) return;
-      this.#reached.set(shape, left);
-      if (!this.#checked.has(shape)) {
+      const restored = Math.min(s.restored, 2);
+      const reached = this.#reached.get(shape) ?? [];
+      if (reached.some(([l, n]) => l >= left && n <= restored)) return;
+      this.#reached.set(shape, [...reached, [left, restored]]);
+      if (!this.#checked.has(shape) || (restored < 2 && this.#leaned.delete(shape))) {
         this.#checked.add(shape);
+        const { eased } = this;
         try {
           await this.#check(s);
+          if (this.eased > eased) this.#leaned.add(shape);
         } catch (e) {
           found(path, e);
           return; // この先は、同じ失敗ばかりになる

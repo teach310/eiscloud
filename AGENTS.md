@@ -10,8 +10,9 @@
 - 依存パッケージ（npm もクレートも）は増やさない。要るときは PR に理由を書き、版を `=` で固定する
 - サーバーの JSON の読み書きは JavaScript と同じにする（`server/src/json.rs`、`test/json.test.ts`）。上限や ID の形を変えたら、`src/shared/protocol.ts` と `server/src/protocol.rs` の両方を直す
 - ファイルは、ディスクへ書き切ってから「預かった」と記録する。本文をメモリに丸ごと載せない。ディスクの読み書きを、データベースと HTTP のスレッドでしない
+- できている控えには、上書きしない。`server/src/backup.rs` を変えたら、`npm run test:long -- --backup` も回す
 - リクエストの処理で panic しない。`unsafe` は使わない
 - 試験のための入口は `testkit/` にだけ足す。`server/` に、試験のときだけ動く道を作らない
 - `src/client/` は、http のページでも動くようにする（`crypto.randomUUID`、`navigator.locks` は使えない）
 - IndexedDB のトランザクションの中で、ほかのもの（fetch など）を await しない
-- 出す前に `npm run typecheck`、`npm run check`、`npm test`。同期や共有を変えたら `npm run test:long` も回す。控えから戻したあとの決まり（`docs/design.md` の表）を変えたら、`npm run test:long -- --small 4` も回す。ビルドとテストの並列は2まで
+- 出す前に `npm run typecheck`、`npm run check`、`npm test`。同期や共有を変えたら `npm run test:long` も回す。控えから戻したあとの決まり（`docs/design.md` の表）を変えたら、`npm run test:long -- --small 4` と `--small 3 --rebuild` も回す。ビルドとテストの並列は2まで
