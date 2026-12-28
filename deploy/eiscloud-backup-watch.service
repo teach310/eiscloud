@@ -1,0 +1,53 @@
+# 控えが取れているかを見て、取れていなければ、差し込んだ通知のコマンドを呼んで終わる。
+# eiscloud-backup.timer が止まっていても気づけるように、別の timer で動かす
+[Unit]
+Description=eiscloud の控えが取れているかを見る
+# 控えを取っている途中なら、終わるのを待つ
+After=eiscloud-backup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/eiscloud/eiscloud-backup watch
+Environment=EISCLOUD_BACKUP_STATE=/var/lib/eiscloud-backup
+# 通知のコマンド。1つ目の引数に failed か recovered、2つ目に文が入る。届いたら 0、届かなければ 0 でない終了コードで終わる
+Environment=EISCLOUD_NOTIFY=/etc/eiscloud/notify
+# 最後に取れてから、この日数を過ぎたら通知する
+Environment=EISCLOUD_BACKUP_LATE_DAYS=3
+TimeoutStartSec=2min
+MemoryMax=200M
+
+# 通知のコマンドも、この利用者と権限で動く。データ、控え、鍵は見えない
+User=eiscloud
+Group=eiscloud
+StateDirectory=eiscloud-backup
+StateDirectoryMode=0700
+InaccessiblePaths=/var/lib/eiscloud /etc/eiscloud/key /mnt/eiscloud-backup
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RemoveIPC=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
