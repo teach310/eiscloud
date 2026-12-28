@@ -89,6 +89,8 @@ interface State {
   /** いま動いているサーバー（#apps の名前）と、そこまでに戻したり作り直したりした回数 */
   app: string;
   turn: number;
+  /** 控えに戻した回数 */
+  restored: number;
   rows: Rows;
   /** 控えたときの表の中身 */
   backup: Rows | null;
@@ -118,7 +120,12 @@ export class Small {
   /** 調べ終えた状態 */
   readonly #checked = new Set<string>();
   readonly #level = new Set<string>();
-  readonly #reached = new Map<string, number>();
+  /** 状態 → 着いたときの、残りの手数と、控えに戻した回数（2回以上は2） */
+  readonly #reached = new Map<string, [left: number, restored: number][]>();
+  /** 2回以上戻したあとなので認めた場面のある状態。戻した回数が少ない手順で着いたら、もう一度調べる */
+  readonly #leaned = new Set<string>();
+  /** 「前の版が残ってよい」を、間に同時の書き込みが入った場面にも広げて認めた回数 */
+  eased = 0;
   transitions = 0;
 
   private constructor(o: SmallOptions) {
@@ -150,7 +157,7 @@ export class Small {
     // 控えから戻したサーバーは、ほかのサーバーのデータを持つ端末も受け入れる。起動の写しを簡単にするため、はじめから入れておく
     w.app.db.exec("INSERT INTO meta VALUES ('moved', 1)");
     this.#apps.set('', { app: w.app, boot: '', rows: {} });
-    this.#state = { app: '', turn: 0, rows: {}, backup: null, stores: this.#stores.map((s) => s.tables), truth: { before: new Map(), removed: new Set(), byFamily: new Set(), allowed: new Set(), back: new Set(), beaten: new Set(), pressed: new Map() } };
+    this.#state = { app: '', turn: 0, restored: 0, rows: {}, backup: null, stores: this.#stores.map((s) => s.tables), truth: { before: new Map(), removed: new Set(), byFamily: new Set(), allowed: new Set(), back: new Set(), beaten: new Set(), pressed: new Map() } };
     this.#keepBase();
     // はじめは、全部の端末がそろっていて、控えがある
     await this.#settle([...this.#devices.keys()]);
@@ -307,7 +314,7 @@ export class Small {
     const { app, boot } = this.#apps.get(key)!;
     const from = w.now * 1000;
     const rows = backup ? this.#reborn(backup, boot, from) : { ...this.#bases.get(app.id)!.rows, meta: [['moved', 1], ['seq', from]], boots: [[boot, from, null]] };
-    this.#load({ ...this.#state, app: key, turn, rows, stores: this.#stores.map((s) => s.tables) });
+    this.#load({ ...this.#state, app: key, turn, restored: this.#state.restored + (backup ? 1 : 0), rows, stores: this.#stores.map((s) => s.tables) });
     return this.#state;
   }
   /** いまのサーバーを、同じ目印のサーバーを起動するときの元にする */
@@ -482,7 +489,7 @@ export class Small {
     const w = this.#w;
     const cur = this.#live();
     const [group] = this.#read('groups');
-    const kept = this.#read('versions').map((v) => ({ ver: v['ver']!, data: JSON.parse(v['data'] as string) as string }));
+    const kept = this.#read('versions').map((v) => ({ ver: v['ver']!, data: JSON.parse(v['data'] as string) as string, lost: v['lost'] === 1 }));
     const stuck = this.#stuck();
     this.#o.devices.forEach((name, i) => {
       const { tables } = this.#stores[i]!;
@@ -504,7 +511,12 @@ export class Small {
     for (const x of had) {
       if (group!['scope'] === 'private' && truth.byFamily.has(x)) continue;
       if (cur?.data && truth.back.has(`${cur.data} ${x}`)) continue;
-      if (cur?.data && x !== cur.data && !gone.has(x) && !stuck.has(x)) assert.ok(!truth.before.get(x)!.includes(cur.data), `${cur.data} が、それを見て書いた ${x} に勝った`);
+      if (!cur?.data || x === cur.data || gone.has(x) || stuck.has(x) || !truth.before.get(x)!.includes(cur.data)) continue;
+      // x は、同時に書いた z に時刻で負けて履歴にあり、その z に、上の理由で前の版が番号で勝った（docs/design.md の弱点）。
+      // 続けて2回戻さなければ起きない
+      const between = kept.some((v) => v.data === x && v.lost) && kept.some((z) => truth.beaten.has(`${x} ${z.data}`) && truth.back.has(`${cur.data} ${z.data}`));
+      assert.ok(between && this.#state.restored >= 2, `${cur.data} が、それを見て書いた ${x} に勝った`);
+      this.eased++;
     }
     for (const { text } of w.replies.filter((r) => r.person === this.#devices[this.#o.devices.indexOf('other')]?.person)) {
       for (const x of text.match(/"t\d+"/g) ?? []) assert.ok(truth.allowed.has(x.slice(1, -1)), `${x} が家族に漏れた`);
@@ -584,12 +596,16 @@ export class Small {
       if (Date.now() > until) late = true;
       if (late) return;
       const shape = this.#shape(s);
-      if ((this.#reached.get(shape) ?? -1) >= left) return;
-      this.#reached.set(shape, left);
-      if (!this.#checked.has(shape)) {
+      const restored = Math.min(s.restored, 2);
+      const reached = this.#reached.get(shape) ?? [];
+      if (reached.some(([l, n]) => l >= left && n <= restored)) return;
+      this.#reached.set(shape, [...reached, [left, restored]]);
+      if (!this.#checked.has(shape) || (restored < 2 && this.#leaned.delete(shape))) {
         this.#checked.add(shape);
+        const { eased } = this;
         try {
           await this.#check(s);
+          if (this.eased > eased) this.#leaned.add(shape);
         } catch (e) {
           found(path, e);
           return; // この先は、同じ失敗ばかりになる

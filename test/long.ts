@@ -31,7 +31,7 @@ if (values.small !== undefined) {
       const { states } = await s.explore((path, e) => {
         if (failed++ < 10) console.log(`手順「${path.join(' ')}」で失敗`, e);
       });
-      console.log(`${devices.join('、')}、控えに${start}、${scope}${values.rebuild ? '、作り直しも' : ''}：${values.small} 手まで ${states} 通り、${s.transitions} 手、${Math.round((Date.now() - from) / 1000)} 秒`);
+      console.log(`${devices.join('、')}、控えに${start}、${scope}${values.rebuild ? '、作り直しも' : ''}：${values.small} 手まで ${states} 通り、${s.transitions} 手、緩めた分岐 ${s.eased} 回、${Math.round((Date.now() - from) / 1000)} 秒`);
       s.end();
     }
   console.log(failed ? `${failed} 通りで失敗` : 'すべて通った');

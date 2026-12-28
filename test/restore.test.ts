@@ -1345,3 +1345,53 @@ test('忘れられて生き返った「消した件」は、消した記録の�
     w.end();
   }
 });
+
+// 残る弱点（docs/design.md の「守れないこと」）。なくなりはしないので、履歴から戻せるところまで見る
+test('続けて2回戻すと、書き直す前の版がいまの版になることがある。書き直した版は、どれも履歴にあって戻せる', async () => {
+  for (const twice of [false, true]) {
+    const w = new World();
+    const [one, two] = [w.person('one'), w.person('two')];
+    const [phone, mac, other] = [await w.device(one), await w.device(one), await w.device(two)];
+    const g = await phone.create('notes', 'family');
+    await settle(phone, mac, other);
+    await phone.put(g, 'x', 'はじめ');
+    await settle(phone, mac);
+    // 同じ時点の控え。戻すと、そのファイルに書き足していくので、回数の分だけ取る
+    const saved = [w.backup(), w.backup(), w.backup()];
+    const back = () => {
+      w.restore(saved.pop()!);
+      w.now += MIN;
+    };
+    w.now += MIN;
+    await phone.put(g, 'x', 'phone の書き直し'); // まだ送らない
+    w.now += MIN;
+    if (!twice) {
+      await mac.put(g, 'x', 'mac の書き直し');
+      await mac.sync();
+    }
+    w.now += MIN;
+    await other.put(g, 'x', '見ないで書いた');
+    back();
+    if (twice) {
+      await mac.put(g, 'x', 'mac の書き直し');
+      await mac.sync();
+      back();
+    }
+    // 見ないで書いた版が時刻で勝ち、それを見て消すと、「はじめ」が新しい番号でいまの版に戻る
+    await other.remove(g, 'x');
+    await other.sync();
+    assert.deepEqual(await other.view(), { [`${g}/x`]: 'はじめ' });
+    back();
+    // phone の版に mac の版が時刻で勝ち、mac の版に「はじめ」が番号で勝つ
+    for (let i = 0; i < 2; i++) await settle(phone, mac, other);
+    for (const d of [phone, mac, other]) assert.deepEqual(await d.view(), { [`${g}/x`]: 'はじめ' });
+    const { versions } = await phone.cloud.history(g, 'x');
+    assert.deepEqual(versions.map((v) => [v.data, v.lost]).sort(), [['mac の書き直し', false], ['phone の書き直し', true]]);
+    for (const v of versions) {
+      await phone.cloud.restore(v, 'family');
+      await settle(phone, mac, other);
+      for (const d of [phone, mac, other]) assert.deepEqual(await d.view(), { [`${g}/x`]: v.data });
+    }
+    w.end();
+  }
+});

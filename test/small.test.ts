@@ -17,6 +17,9 @@ const cases: [string, SmallOptions['devices'], SmallOptions['start'], string][] 
   ['作り直して「自分だけ」になったまま、作り直す前の控えに戻しても、控えのあとの版は「送れなかった分」に残る', ['phone', 'other'], 'あり', 'phone:書く 戻す 作り直す 戻す'],
   ['作り直しが続いても、前の控えに戻しても、送っていない変更も消した件も、そのとおりになる', ['phone', 'mac', 'other'], 'あり', 'other:書く mac:書く！ 作り直す other:同期 作り直す phone:消す mac:同期 戻す phone:同期 作り直す'],
   ['戻したあとの版が時刻だけで負けても、勝った版が消されたら、いまの版に戻る', ['phone', 'other'], '遅れ', 'other:書く 戻す phone:書く！ phone:消す 戻す'],
+  // 次の2つは、続けて2回戻したときの弱点。前の版がいまの版になるが、書き直した版は履歴に残る（test/restore.test.ts で、戻せることまで見る）
+  ['同時に書いて負けた版の前の版が、戻って勝っても、どれも残る', ['phone', 'mac', 'other'], '遅れ', 'phone:書く mac:書く！ other:書く 戻す other:消す！ 戻す'],
+  ['間の版を、戻したあとに書いても同じ', ['phone', 'mac', 'other'], '遅れ', 'phone:書く other:書く 戻す mac:書く！ 戻す other:消す！ 戻す'],
 ];
 for (const [name, devices, start, steps] of cases) {
   test(`小さな場面：${name}`, async () => {
