@@ -280,7 +280,12 @@ impl Play {
             let (body, size, state) = row.expect("行");
             let n = (0..FILES.len()).find(|n| FILES[*n].1 == size).expect("大きさ");
             let there = std::fs::read(self.dir.join("bodies").join(&body));
-            assert!(there.as_ref().is_ok_and(|b| *b == bytes(n)), "種 {}：{state} なのに、中身が{}", self.seed, if there.is_ok() { "違う" } else { "ない" });
+            assert!(
+                there.as_ref().is_ok_and(|b| *b == bytes(n)),
+                "種 {}：{state} なのに、中身が{}",
+                self.seed,
+                if there.is_ok() { "違う" } else { "ない" }
+            );
         }
     }
 }
