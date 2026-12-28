@@ -149,6 +149,8 @@ export interface Trouble {
   onlyTo?: boolean;
   /** 控えの置き場所への、この回目の書き込みで、中身が変わる */
   flip?: number;
+  /** 控えの置き場所から読むとき、from 回目から to 回目まで、名前が end で終わるものは、読めない（blind）か、中身が1文字違う */
+  lies?: { from?: number; to?: number; end?: string; blind?: boolean }[];
   /** 控えの置き場所に、あと書ける量 */
   room?: number;
   /** この回のときに、動いているサーバーに頼むこと */
@@ -156,7 +158,7 @@ export interface Trouble {
 }
 export interface BackupReport {
   ok: boolean; saved: boolean; error: string | null; at: string; files: number; bytes: number; added: number; addedBytes: number;
-  checkedBytes: number; repaired: number; broken: number; damaged: number; dropped: number; total: number; lastOk: string | null;
+  checkedBytes: number; repaired: number; broken: number; damaged: number; unread: number; clock: boolean; dropped: number; total: number; lastOk: string | null;
 }
 interface Places { path: string; files: string; to: string; now: number }
 function keep<T>(op: string, places: Places, more: object): T & { steps: number } {
@@ -169,10 +171,11 @@ function keep<T>(op: string, places: Places, more: object): T & { steps: number 
 export const tool = {
   backup: (p: Places, more: Trouble & { new?: boolean; limit?: number; days?: number; weeks?: number } = {}) => keep<BackupReport>('backup', p, more),
   restore: (p: Places, more: Trouble & { name?: string; lacking?: boolean } = {}) =>
-    keep<{ error: string | null; name: string; files: number; lacking: number }>('restore', p, more),
+    keep<{ error: string | null; name: string; newer: number; files: number; lacking: number }>('restore', p, more),
   finish: (p: Places, more: Trouble = {}) => keep<{ error: string | null }>('finish', p, more),
-  check: (p: Places, more: { name?: string } = {}) => keep<{ error: string | null; name: string; files: number; badDb: boolean; bad: number }>('check', p, more),
-  list: (p: Places) => keep<{ error: string | null; names: string[]; damaged: number }>('backups', p, {}),
+  check: (p: Places, more: Trouble & { name?: string } = {}) =>
+    keep<{ error: string | null; name: string; newer: number; files: number; lacking: number; badDb: boolean; bad: number; unread: number }>('check', p, more),
+  list: (p: Places) => keep<{ error: string | null; names: string[]; damaged: number; unread: number }>('backups', p, {}),
 };
 
 export const secureRandom = (size: number): Buffer => randomBytes(size);

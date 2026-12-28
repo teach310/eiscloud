@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -224,4 +224,16 @@ test('控えのコマンドの使い方', async () => {
   fails(['rebuild', 'x'.repeat(65)], /長すぎ/);
   const [name] = cli(db, 'backups', to).split('\t');
   assert.match(cli(db, 'restore', to, name!), new RegExp(`${name} に戻しました[^]*要らなくなったら消して`));
+
+  // 一番新しいものが壊れていたら、前のものを使ったと伝える
+  assert.match(cli(db, 'check', to), /全部読めて/);
+  await begin(db);
+  await wait(1100);
+  cli(db, 'backup', to);
+  const [newest] = cli(db, 'backups', to).split('\t');
+  assert.notEqual(newest, name);
+  writeFileSync(join(to, `${newest}.list`), 'x');
+  fails(['backups', to], /壊れているものが 1 個/);
+  fails(['check', to], /一番新しい控えではありません/);
+  assert.match(cli(db, 'restore', to), new RegExp(`${name} に戻しました[^]*一番新しい控えではありません`));
 });

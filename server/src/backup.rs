@@ -129,17 +129,19 @@ fn hash_of(shelf: &dyn Shelf, path: &str, size: u64, part: u64) -> io::Result<Ha
     }
     Ok(root.done())
 }
-/// 書いてあるはずのものと同じか。読めないものも、同じでないとみなす
-fn is_good(shelf: &dyn Shelf, path: &str, body: &Body, part: u64) -> bool {
-    matches!(shelf.size(path), Ok(Some(size)) if size == body.size) && hash_of(shelf, path, body.size, part).is_ok_and(|h| h == body.hash)
+/// 書いてあるはずのものと同じか。読めなければ Err。読めないだけのものを、壊れているとはみなさない
+fn is_same(shelf: &dyn Shelf, path: &str, body: &Body, part: u64) -> io::Result<bool> {
+    Ok(shelf.size(path)? == Some(body.size) && hash_of(shelf, path, body.size, part)? == body.hash)
 }
 
 enum Copied {
     Done,
     /// 元にない
     Gone,
-    /// 元の中身が、言われたものと違う。または、読めない
+    /// 元の中身が、言われたものと違う
     Broken,
+    /// 元を読めない
+    Unread,
 }
 /// 書きかけの名前に写し、読み直して確認してから、名前を変える。前の書きかけがあれば、続きから。
 /// 良いものがもうある所へ、壊れたものを上書きすることはない。返す失敗は、書く側のもの
@@ -164,7 +166,7 @@ fn copy(from: &dyn Shelf, source: &str, to: &dyn Shelf, target: &str, body: &Bod
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Copied::Gone),
                 Err(_) => {
                     to.remove(&half)?;
-                    return Ok(Copied::Broken);
+                    return Ok(Copied::Unread);
                 }
             }
         }
@@ -183,7 +185,7 @@ fn copy(from: &dyn Shelf, source: &str, to: &dyn Shelf, target: &str, body: &Bod
         }
         have = 0; // 書きかけのほうが壊れていた。はじめから
     }
-    if !is_good(to, &half, body, part) {
+    if !is_same(to, &half, body, part)? {
         to.remove(&half)?;
         return Err(ErrorKind::InvalidData.into());
     }
@@ -196,12 +198,15 @@ fn copy(from: &dyn Shelf, source: &str, to: &dyn Shelf, target: &str, body: &Bod
 /// 1回分の控え
 struct Generation {
     name: String,
+    /// 取った順。時計がおかしくなっても、あとから取ったものほど大きい
+    n: i64,
+    /// 取った日時
     at: i64,
-    /// 取ったときに、サーバーの側に壊れたものがなかった
-    ok: bool,
+    /// 取ったときに、サーバーの側で中身がないか壊れていて、入れられなかったファイルの数
+    lacking: usize,
     /// 前からあるファイルを、ここまで読み直した
     checked: Id,
-    /// 前の世代の写しを、ここまで読み直した（その世代の at）
+    /// 前の世代の写しを、ここまで読み直した（その世代の n）
     checked_db: i64,
     db: Body,
     files: Vec<Id>,
@@ -214,9 +219,10 @@ fn name_of(at: i64) -> String {
 }
 fn write_list(g: &Generation, bodies: &HashMap<Id, Body>) -> String {
     let mut out = format!(
-        "eiscloud-backup 1\nat {}\nok {}\nchecked {} {}\ndb {} {}\n",
+        "eiscloud-backup 1\nn {}\nat {}\nlacking {}\nchecked {} {}\ndb {} {}\n",
+        g.n,
         g.at,
-        u8::from(g.ok),
+        g.lacking,
         hex(&g.checked),
         g.checked_db,
         g.db.size,
@@ -243,7 +249,7 @@ fn read_list(name: &str, text: &str, bodies: &mut HashMap<Id, Body>) -> Option<G
         return None;
     }
     let mut field = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix(' ');
-    let (at, ok) = (field("at")?.parse().ok()?, field("ok")? == "1");
+    let (n, at, lacking) = (field("n")?.parse().ok()?, field("at")?.parse().ok()?, field("lacking")?.parse().ok()?);
     let (checked, checked_db) = field("checked")?.split_once(' ')?;
     let (checked, checked_db) = (unhex(checked)?, checked_db.parse().ok()?);
     let body_of = |s: &str| {
@@ -258,34 +264,61 @@ fn read_list(name: &str, text: &str, bodies: &mut HashMap<Id, Body>) -> Option<G
         bodies.insert(id, body_of(rest)?);
         files.push(id);
     }
-    Some(Generation { name: name.into(), at, ok, checked, checked_db, size: db.size + text.len() as u64, db, files })
+    Some(Generation { name: name.into(), n, at, lacking, checked, checked_db, size: db.size + text.len() as u64, db, files })
 }
 
 /// 控えの置き場所に、いまあるもの
 struct Store {
     /// 古い順
     generations: Vec<Generation>,
-    /// 一覧が壊れている世代
+    /// 一覧が壊れているか、写しがない世代
     damaged: Vec<String>,
+    /// 一覧を読めなかった世代。壊れているとは限らない
+    unread: Vec<String>,
     /// どれかの世代が使うファイル
     bodies: HashMap<Id, Body>,
     /// いちばん上にある、名前と大きさ
     top: Vec<(String, u64)>,
 }
+impl Store {
+    /// 上にあるもののうち、どの世代のものでもないもの。書きかけと、外した世代の残り
+    fn leftovers(&self) -> Vec<(String, u64)> {
+        let known: HashSet<String> = self.generations.iter().flat_map(|g| [format!("{}.list", g.name), format!("{}.db", g.name)]).collect();
+        let ours = |file: &str| [".list", ".db", ".bad", ".part"].iter().any(|end| file.ends_with(end));
+        self.top.iter().filter(|(file, _)| ours(file) && !known.contains(file)).cloned().collect()
+    }
+}
+/// 一覧を読む。中身が違うか、写しがなければ None。読めなければ Err
+fn read_generation(
+    to: &dyn Shelf,
+    top: &[(String, u64)],
+    name: &str,
+    end: &str,
+    bodies: &mut HashMap<Id, Body>,
+) -> io::Result<Option<Generation>> {
+    let size_of = |file: String| top.iter().find(|(f, _)| *f == file).map(|(_, size)| *size);
+    let Some(size) = size_of(format!("{name}{end}")) else { return Ok(None) };
+    let bytes = if size == 0 { Vec::new() } else { to.read(&format!("{name}{end}"), 0, usize::try_from(size).unwrap_or(0))? };
+    let read = String::from_utf8(bytes).ok().and_then(|text| read_list(name, &text, bodies));
+    Ok(read.filter(|g| size_of(format!("{name}.db")) == Some(g.db.size)))
+}
+/// 一覧も写しも、合っているか
+fn is_whole(to: &dyn Shelf, top: &[(String, u64)], name: &str, end: &str) -> io::Result<bool> {
+    let g = read_generation(to, top, name, end, &mut HashMap::new())?;
+    g.map_or(Ok(false), |g| is_same(to, &format!("{name}.db"), &g.db, DB_PART))
+}
 fn read_store(to: &dyn Shelf) -> Result<Store> {
-    let mut out = Store { generations: Vec::new(), damaged: Vec::new(), bodies: HashMap::new(), top: to.list("").map_err(there)? };
-    out.top.sort();
-    for (file, size) in &out.top {
-        let Some(name) = file.strip_suffix(".list") else { continue };
-        let bytes = if *size == 0 { Vec::new() } else { to.read(file, 0, usize::try_from(*size).unwrap_or(0)).map_err(there)? };
-        let read = String::from_utf8(bytes).ok().and_then(|text| read_list(name, &text, &mut out.bodies));
-        // 写しがないものも、1回分ではない
-        match read.filter(|g| out.top.iter().any(|(f, size)| *size == g.db.size && f.strip_suffix(".db") == Some(name))) {
-            Some(g) => out.generations.push(g),
-            None => out.damaged.push(name.into()),
+    let mut top = to.list("").map_err(there)?;
+    top.sort();
+    let mut out = Store { generations: Vec::new(), damaged: Vec::new(), unread: Vec::new(), bodies: HashMap::new(), top };
+    for name in out.top.iter().filter_map(|(file, _)| file.strip_suffix(".list")) {
+        match read_generation(to, &out.top, name, ".list", &mut out.bodies) {
+            Ok(Some(g)) => out.generations.push(g),
+            Ok(None) => out.damaged.push(name.into()),
+            Err(_) => out.unread.push(name.into()),
         }
     }
-    out.generations.sort_by_key(|g| g.at);
+    out.generations.sort_by_key(|g| (g.n, g.at));
     Ok(out)
 }
 fn read_mark(to: &dyn Shelf) -> Result<Option<String>> {
@@ -305,29 +338,24 @@ fn put(to: &dyn Shelf, path: &str, text: &str) -> io::Result<()> {
     to.sync_dir("")
 }
 
-/// 残す世代。日ごとに days 個と、それより前から、週ごとに weeks 個。どちらも、その日と週の中で一番新しいもの。at は古い順
-fn kept(at: &[i64], days: usize, weeks: usize) -> HashSet<i64> {
-    let mut out = HashSet::new();
+/// 残す世代。日ごとに days 個と、それより前から、週ごとに weeks 個。どちらも、その日と週の中で一番新しいもの。
+/// 一番新しい SAFE 個は、数によらず残す。all は、取った順と日時で、古い順。
+/// 日と週は、取った日時で数え、新しいか古いかは、取った順で決める。時計が1度おかしくなっても、そのあとの控えは日ごとに残る
+fn kept(all: &[(i64, i64)], days: usize, weeks: usize) -> HashSet<i64> {
+    let mut out: HashSet<i64> = all.iter().rev().take(SAFE).map(|(n, _)| *n).collect();
     let mut seen = HashSet::new();
-    let mut rest = Vec::new();
-    for at in at.iter().rev() {
-        let day = at.div_euclid(DAY);
-        if seen.contains(&day) {
-            rest.push(*at);
-        } else if seen.len() < days {
-            seen.insert(day);
-            out.insert(*at);
-        } else {
-            rest.push(*at);
+    let mut oldest = i64::MAX;
+    for (n, at) in all.iter().rev() {
+        if seen.len() < days && seen.insert(at.div_euclid(DAY)) {
+            out.insert(*n);
+            oldest = *n;
         }
     }
-    let oldest = out.iter().min().copied().unwrap_or(i64::MAX);
     seen.clear();
-    for at in rest.into_iter().filter(|at| *at < oldest) {
+    for (n, at) in all.iter().rev().filter(|(n, _)| *n < oldest) {
         // 1970-01-01 は木曜日。月曜日で区切る
-        let week = (at.div_euclid(DAY) + 3).div_euclid(7);
-        if seen.len() < weeks && seen.insert(week) {
-            out.insert(at);
+        if seen.len() < weeks && seen.insert((at.div_euclid(DAY) + 3).div_euclid(7)) {
+            out.insert(*n);
         }
     }
     out
@@ -357,6 +385,10 @@ pub struct Report {
     pub broken: usize,
     /// 控えの側で壊れていて、直せなかったファイルと世代の数
     pub damaged: usize,
+    /// 控えの側で、読めなくて確認できなかったファイルと世代の数。壊れているとは限らない
+    pub unread: usize,
+    /// いまより1日以上先の日付の控えがある。いまか、その控えを取ったときの、時計がおかしい
+    pub clock: bool,
     /// 消した世代の数
     pub dropped: usize,
     /// 置き場所で使っている量
@@ -368,7 +400,7 @@ impl Report {
     pub fn json(&self) -> String {
         let text = |s: &Option<String>| s.as_ref().map_or("null".into(), |s| format!("\"{s}\""));
         format!(
-            r#"{{"event":"backup","ok":{},"saved":{},"error":{},"at":"{}","files":{},"bytes":{},"added":{},"addedBytes":{},"checkedBytes":{},"repaired":{},"broken":{},"damaged":{},"dropped":{},"total":{},"lastOk":{}}}"#,
+            r#"{{"event":"backup","ok":{},"saved":{},"error":{},"at":"{}","files":{},"bytes":{},"added":{},"addedBytes":{},"checkedBytes":{},"repaired":{},"broken":{},"damaged":{},"unread":{},"clock":{},"dropped":{},"total":{},"lastOk":{}}}"#,
             self.ok,
             self.saved,
             text(&self.error),
@@ -381,6 +413,8 @@ impl Report {
             self.repaired,
             self.broken,
             self.damaged,
+            self.unread,
+            self.clock,
             self.dropped,
             self.total,
             text(&self.last_ok)
@@ -461,7 +495,7 @@ pub fn backup(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, outside: &dyn Outs
         r.error = Some(kind);
     }
     let _ = clean(home, COPY);
-    r.ok = r.saved && r.error.is_none() && r.broken == 0 && r.damaged == 0;
+    r.ok = r.saved && r.error.is_none() && r.broken == 0 && r.damaged == 0 && r.unread == 0;
     let last = home.name(".backup-ok");
     if r.ok {
         let _ = put(home.dir, &last, &format!("{}\n", iso(r.at)));
@@ -490,9 +524,26 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
     }
     to.make_dir("files").map_err(there)?;
     let mut store = read_store(to)?;
-    // 壊れた世代を見つけた回は、何も消さない。読み違えかもしれないので
-    let careful = !store.damaged.is_empty();
+    // 前に外した世代を、消す前にもう一度読む。合っていれば、読み違えだったので戻す
+    let (mut back, mut hidden) = (false, 0);
+    for name in store.top.iter().filter_map(|(file, _)| file.strip_suffix(".bad")) {
+        match is_whole(to, &store.top, name, ".bad") {
+            Ok(true) => {
+                to.rename(&format!("{name}.bad"), &format!("{name}.list")).map_err(there)?;
+                back = true;
+            }
+            Ok(false) => {}
+            Err(_) => hidden += 1,
+        }
+    }
+    if back {
+        store = read_store(to)?;
+    }
+    r.clock = store.generations.iter().any(|g| g.at > r.at + DAY);
     r.damaged += store.damaged.len();
+    r.unread += store.unread.len() + hidden;
+    // 壊れた世代や読めない世代を見つけた回は、何も消さない。読み違えかもしれず、どのファイルを使うかも分からないので
+    let mut careful = r.damaged + r.unread > 0;
     let mut shelf = Files::read(to)?;
 
     // 写しに載っているのに、サーバーにないもの。写しを取り直しても同じなら、壊れている
@@ -519,7 +570,7 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
                 }
                 _ if !needed.contains_key(&id) => lost += 1,
                 Copied::Gone => drop(missing.insert(id)),
-                Copied::Broken => drop(broken.insert(id)),
+                Copied::Broken | Copied::Unread => drop(broken.insert(id)),
             }
         }
         // 写したあとに、期限で消えたのかもしれない。写しを取り直して、まだ載っているかを見る
@@ -554,16 +605,22 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
         checked = id;
         r.checked_bytes += body.size;
         let (source, target) = (in_whole(&id), in_files(&id));
-        if needed.contains_key(&id) && matches!(home.files.size(&source), Ok(Some(_))) && !is_good(home.files, &source, &body, home.part) {
+        if needed.contains_key(&id)
+            && matches!(home.files.size(&source), Ok(Some(_)))
+            && !is_same(home.files, &source, &body, home.part).unwrap_or(false)
+        {
             // 読む間に期限で消えたのなら、壊れてはいない
             if matches!(home.files.size(&source), Ok(Some(_))) {
                 r.broken += 1;
             }
         }
-        if !is_good(to, &target, &body, home.part) {
-            if matches!(copy(home.files, &source, to, &target, &body, home.part).map_err(there)?, Copied::Done) {
-                r.repaired += 1;
-            } else {
+        match is_same(to, &target, &body, home.part) {
+            Ok(true) => {}
+            Err(_) => r.unread += 1,
+            Ok(false) if matches!(copy(home.files, &source, to, &target, &body, home.part).map_err(there)?, Copied::Done) => {
+                r.repaired += 1
+            }
+            Ok(false) => {
                 r.damaged += 1;
                 shelf.whole.remove(&id);
             }
@@ -572,23 +629,28 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
     // 前の世代の写しも、順に読み直す。壊れていれば、1回分と数えない。
     // 1回に2つ見る。世代は1回に1つ増えるので、1つずつでは、新しいほうを追うだけで、古いほうへ戻れない
     let mut checked_db = store.generations.last().map_or(0, |g| g.checked_db);
-    let mut careful = careful;
-    let next = store.generations.iter().position(|g| g.at > checked_db).unwrap_or(0);
+    let next = store.generations.iter().position(|g| g.n > checked_db).unwrap_or(0);
+    let mut bad: Vec<String> = Vec::new();
     for g in store.generations.iter().cycle().skip(next).take(store.generations.len().min(2)) {
-        checked_db = g.at;
+        checked_db = g.n;
         r.checked_bytes += g.db.size;
-        if !is_good(to, &format!("{}.db", g.name), &g.db, DB_PART) {
-            to.rename(&format!("{}.list", g.name), &format!("{}.bad", g.name)).map_err(there)?;
-            r.damaged += 1;
-            careful = true;
+        match is_same(to, &format!("{}.db", g.name), &g.db, DB_PART) {
+            Ok(true) => {}
+            Ok(false) => {
+                bad.push(g.name.clone());
+                r.damaged += 1;
+                careful = true;
+            }
+            Err(_) => {
+                r.unread += 1;
+                careful = true;
+            }
         }
     }
-    for name in &store.damaged {
-        to.rename(&format!("{name}.list"), &format!("{name}.bad")).map_err(there)?;
-    }
 
-    // 時計が戻っていても、新しい控えが一番新しくなるようにする
-    let mut at = r.at.max(store.generations.last().map_or(0, |g| g.at + 1000));
+    // 一覧が分からない世代の番号とも、重ならないようにする
+    let n = store.generations.last().map_or(0, |g| g.n) + 1 + (store.damaged.len() + store.unread.len()) as i64;
+    let mut at = r.at;
     while store.top.iter().any(|(f, _)| f.starts_with(&name_of(at))) {
         at += 1000;
     }
@@ -601,7 +663,8 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
     to.sync_dir("").map_err(there)?;
     let mut files: Vec<Id> = needed.iter().filter(|(id, b)| shelf.whole.get(*id) == Some(&b.size)).map(|(id, _)| *id).collect();
     files.sort_unstable();
-    let mut g = Generation { name, at, ok: r.broken == 0, checked, checked_db, db: snap.db, files, size: 0 };
+    let lacking = snap.files.len() - files.len();
+    let mut g = Generation { name, n, at: r.at, lacking, checked, checked_db, db: snap.db, files, size: 0 };
     let list = write_list(&g, &needed);
     put(to, &format!("{}.list", g.name), &list).map_err(there)?;
     g.size = g.db.size + list.len() as u64;
@@ -611,18 +674,20 @@ fn take(home: &Home<'_>, to: &dyn Shelf, rules: &Rules, r: &mut Report) -> Resul
     store.generations.push(g);
     store.bodies.extend(needed);
 
-    if !careful {
-        let all: Vec<i64> = store.generations.iter().map(|g| g.at).collect();
-        let keep = kept(&all, rules.days, rules.weeks);
-        // 書きかけと、壊れていた世代の残り
-        let known: HashSet<String> =
-            store.generations.iter().flat_map(|g| [format!("{}.list", g.name), format!("{}.db", g.name)]).collect();
-        for (file, _) in &store.top {
-            if [".list", ".db", ".bad", ".part"].iter().any(|end| file.ends_with(end)) && !known.contains(file) {
-                to.remove(file).map_err(there)?;
-            }
+    // 新しい世代ができたので、壊れた世代を外す。1度の読み違えでは外さない。消すのは次の回で、もう一度読んでから
+    for name in store.damaged.iter().chain(&bad) {
+        if is_whole(to, &store.top, name, ".list").unwrap_or(true) {
+            continue;
         }
-        drop_generations(to, &mut store, &mut shelf, |g| !keep.contains(&g.at), &HashMap::new(), r)?;
+        to.rename(&format!("{name}.list"), &format!("{name}.bad")).map_err(there)?;
+    }
+    if !careful {
+        for (file, _) in store.leftovers() {
+            to.remove(&file).map_err(there)?;
+        }
+        let all: Vec<(i64, i64)> = store.generations.iter().map(|g| (g.n, g.at)).collect();
+        let keep = kept(&all, rules.days, rules.weeks);
+        drop_generations(to, &mut store, &mut shelf, |g| !keep.contains(&g.n), &HashMap::new(), r)?;
     }
     r.total = store.generations.iter().map(|g| g.size).sum::<u64>() + shelf.total();
     Ok(())
@@ -692,23 +757,34 @@ fn make_room(
     if careful {
         return failed("full");
     }
+    // 残すほうが本当に戻せると分かってから、古いほうを消す
+    let old = store.generations.len().saturating_sub(SAFE);
+    for g in &store.generations[old..] {
+        match is_same(to, &format!("{}.db", g.name), &g.db, DB_PART) {
+            Ok(true) => continue,
+            Ok(false) => r.damaged += 1,
+            Err(_) => r.unread += 1,
+        }
+        return failed("full");
+    }
+    let leftovers = store.leftovers();
     // いくつかの世代が同じファイルを使うので、使う世代がなくなった分だけが空く
     let mut uses: HashMap<Id, usize> = HashMap::new();
     for id in needed.keys().chain(store.generations.iter().flat_map(|g| &g.files)) {
         *uses.entry(*id).or_default() += 1;
     }
     let mut freed: u64 = shelf.whole.iter().chain(&shelf.half).filter(|(id, _)| !uses.contains_key(*id)).map(|(_, size)| size).sum();
-    let all: Vec<i64> = store.generations.iter().map(|g| g.at).collect();
+    freed += leftovers.iter().map(|(_, size)| size).sum::<u64>();
+    let all: Vec<(i64, i64)> = store.generations.iter().map(|g| (g.n, g.at)).collect();
     let keep = kept(&all, rules.days, rules.weeks);
-    let old = store.generations.len().saturating_sub(SAFE);
     let mut order: Vec<&Generation> = store.generations[..old].iter().collect();
-    order.sort_by_key(|g| (keep.contains(&g.at), g.at));
+    order.sort_by_key(|g| (keep.contains(&g.n), g.n));
     let mut dropping = HashSet::new();
     for g in order {
         if !short(freed) {
             break;
         }
-        dropping.insert(g.at);
+        dropping.insert(g.n);
         freed += g.size;
         for id in &g.files {
             if let Some(n) = uses.get_mut(id) {
@@ -722,7 +798,11 @@ fn make_room(
     if short(freed) {
         return failed("full");
     }
-    drop_generations(to, store, shelf, |g| dropping.contains(&g.at), needed, r)
+    for (file, _) in &leftovers {
+        to.remove(file).map_err(there)?;
+    }
+    store.top.retain(|kept| !leftovers.contains(kept));
+    drop_generations(to, store, shelf, |g| dropping.contains(&g.n), needed, r)
 }
 /// 世代と、残りの世代も needed も使わないファイルを消す。一覧から先に消すので、途中で止まっても、欠けた世代は残らない
 fn drop_generations(
@@ -760,41 +840,71 @@ fn drop_generations(
 /// 1回分の控えの見出し
 pub struct Entry {
     pub name: String,
-    pub ok: bool,
     pub files: usize,
+    /// 取ったときにサーバーの側で中身がなく、入っていないファイルの数
+    pub lacking: usize,
     pub bytes: u64,
 }
-/// 新しい順。2つ目は、一覧が壊れている世代の数
-pub fn list(to: &dyn Shelf) -> Result<(Vec<Entry>, usize)> {
+pub struct List {
+    /// 新しい順
+    pub all: Vec<Entry>,
+    /// 一覧が壊れている世代の数
+    pub damaged: usize,
+    /// 一覧を読めなかった世代の数
+    pub unread: usize,
+}
+pub fn list(to: &dyn Shelf) -> Result<List> {
     let store = read_store(to)?;
     let entry = |g: &Generation| Entry {
         name: g.name.clone(),
-        ok: g.ok,
         files: g.files.len(),
+        lacking: g.lacking,
         bytes: g.db.size + g.files.iter().filter_map(|id| store.bodies.get(id)).map(|b| b.size).sum::<u64>(),
     };
-    Ok((store.generations.iter().rev().map(entry).collect(), store.damaged.len()))
+    Ok(List { all: store.generations.iter().rev().map(entry).collect(), damaged: store.damaged.len(), unread: store.unread.len() })
 }
-/// name を省くと、一番新しいもの
-fn pick(store: Store, name: Option<&str>) -> Result<(Generation, HashMap<Id, Body>)> {
-    let Store { generations, bodies, .. } = store;
+/// name を省くと、一番新しいもの。2つ目は、それより新しいのに、壊れているか読めなくて選べなかった世代の数
+fn pick(store: Store, name: Option<&str>) -> Result<(Generation, usize, HashMap<Id, Body>)> {
+    let Store { generations, damaged, unread, bodies, .. } = store;
+    if name.is_some_and(|n| unread.iter().any(|u| u == n)) || (generations.is_empty() && !unread.is_empty()) {
+        return failed("unread");
+    }
     let found = generations.into_iter().rfind(|g| name.is_none_or(|n| n == g.name));
-    found.map_or_else(|| failed("no_backup"), |g| Ok((g, bodies)))
+    found.map_or_else(
+        || failed("no_backup"),
+        |g| {
+            let newer = if name.is_some() { 0 } else { damaged.iter().chain(&unread).filter(|n| **n > g.name).count() };
+            Ok((g, newer, bodies))
+        },
+    )
 }
 /// 確認の結果
 pub struct Checked {
     pub name: String,
+    pub newer: usize,
     pub files: usize,
+    pub lacking: usize,
     pub bad_db: bool,
     /// ないか壊れているファイルの数
     pub bad: usize,
+    /// 読めなかった数。データベースの写しも数える
+    pub unread: usize,
 }
 /// 1回分を、全部読んで確認する。何も書かない
 pub fn check(to: &dyn Shelf, name: Option<&str>, part: u64) -> Result<Checked> {
-    let (g, bodies) = pick(read_store(to)?, name)?;
-    let bad_db = !is_good(to, &format!("{}.db", g.name), &g.db, DB_PART);
-    let bad = g.files.iter().filter(|id| bodies.get(*id).is_none_or(|b| !is_good(to, &in_files(id), b, part))).count();
-    Ok(Checked { name: g.name, files: g.files.len(), bad_db, bad })
+    let (g, newer, bodies) = pick(read_store(to)?, name)?;
+    let mut out = Checked { newer, files: g.files.len(), lacking: g.lacking, bad_db: false, bad: 0, unread: 0, name: g.name };
+    match is_same(to, &format!("{}.db", out.name), &g.db, DB_PART) {
+        Ok(same) => out.bad_db = !same,
+        Err(_) => out.unread += 1,
+    }
+    for id in &g.files {
+        match bodies.get(id).map_or(Ok(false), |b| is_same(to, &in_files(id), b, part)) {
+            Ok(same) => out.bad += usize::from(!same),
+            Err(_) => out.unread += 1,
+        }
+    }
+    Ok(out)
 }
 
 // ---- 戻す ----
@@ -803,8 +913,10 @@ const NEW: &str = ".new";
 /// 戻した結果
 pub struct Restored {
     pub name: String,
+    /// これより新しいのに、壊れているか読めなくて使えなかった世代の数
+    pub newer: usize,
     pub files: usize,
-    /// 控えになかったので、中身がないまま戻したファイルの数
+    /// 控えになかったので、中身がないまま戻したファイルの数。控えを取ったときに、もうなかったものも数える
     pub lacking: usize,
     /// 前のデータがあれば、よけた先の名前の終わり
     pub before: Option<String>,
@@ -813,7 +925,7 @@ pub struct Restored {
 /// lacking なら、控えで壊れているファイルがあっても、中身がないまま戻す
 pub fn restore(home: &Home<'_>, to: &dyn Shelf, name: Option<&str>, lacking: bool, outside: &dyn Outside) -> Result<Restored> {
     finish(home)?;
-    let (g, bodies) = pick(read_store(to)?, name)?;
+    let (g, newer, bodies) = pick(read_store(to)?, name)?;
     let stamp = {
         let mut at = outside.now();
         while home.dir.size(&home.name(&format!(".before-{}", name_of(at)))).map_err(here)?.is_some() {
@@ -824,7 +936,8 @@ pub fn restore(home: &Home<'_>, to: &dyn Shelf, name: Option<&str>, lacking: boo
     clean(home, NEW)?;
     match copy(to, &format!("{}.db", g.name), home.dir, &home.name(NEW), &g.db, DB_PART).map_err(here)? {
         Copied::Done => {}
-        _ => return failed("damaged_database"),
+        Copied::Unread => return failed("unread"),
+        Copied::Gone | Copied::Broken => return failed("damaged_database"),
     }
 
     for dir in ["", "whole", "part"] {
@@ -860,12 +973,17 @@ pub fn restore(home: &Home<'_>, to: &dyn Shelf, name: Option<&str>, lacking: boo
     for id in &g.files {
         let Some(body) = bodies.get(id) else { continue };
         let target = in_whole(id);
-        if have.get(id) == Some(&body.size) && is_good(home.files, &target, body, home.part) {
+        if have.get(id) == Some(&body.size) && is_same(home.files, &target, body, home.part).unwrap_or(false) {
             continue;
         }
         match copy(to, &in_files(id), home.files, &target, body, home.part).map_err(here)? {
             Copied::Done => {}
-            _ => bad += 1,
+            // 読めないだけのものを、ないことにして戻さない
+            Copied::Unread => {
+                clean(home, NEW)?;
+                return failed("unread");
+            }
+            Copied::Gone | Copied::Broken => bad += 1,
         }
     }
     if bad > 0 && !lacking {
@@ -885,7 +1003,13 @@ pub fn restore(home: &Home<'_>, to: &dyn Shelf, name: Option<&str>, lacking: boo
     home.dir.rename(&home.name(NEW), &home.name(&format!(".ready-{stamp}"))).map_err(here)?;
     home.dir.sync_dir("").map_err(here)?;
     finish(home)?;
-    Ok(Restored { name: g.name, files: g.files.len(), lacking: bad, before: before.then(|| format!(".before-{stamp}")) })
+    Ok(Restored {
+        name: g.name,
+        newer,
+        files: g.files.len() + g.lacking,
+        lacking: bad + g.lacking,
+        before: before.then(|| format!(".before-{stamp}")),
+    })
 }
 /// 戻すと決まったあとで、止まっているか
 pub fn pending(home: &Home<'_>) -> Result<Option<String>> {
@@ -916,18 +1040,21 @@ mod tests {
     fn 毎日取ると_日ごとに7つと週ごとに4つが残る() {
         // 2030-01-01 は火曜日
         let start = 1_893_456_000_000;
-        let mut all: Vec<i64> = Vec::new();
+        let mut all: Vec<(i64, i64)> = Vec::new();
         for day in 0..60 {
             for hour in [3, 15] {
-                all.push(start + day * DAY + hour * DAY / 24);
+                all.push((day * 2 + hour / 15, start + day * DAY + hour * DAY / 24));
                 let keep = kept(&all, 7, 4);
-                all.retain(|at| keep.contains(at));
+                all.retain(|(n, _)| keep.contains(n));
             }
         }
-        let days: Vec<i64> = all.iter().map(|at| (at - start) / DAY).collect();
+        // 一番新しい2つは、同じ日でも残る
+        let last = all.remove(all.len() - 2);
+        assert_eq!(last.1, start + 59 * DAY + 3 * DAY / 24);
+        let days: Vec<i64> = all.iter().map(|(_, at)| (at - start) / DAY).collect();
         // 日曜日は 5、12、… 。最後の週は、7日より前の一番新しい日
         assert_eq!(days, [33, 40, 47, 52, 53, 54, 55, 56, 57, 58, 59]);
-        assert!(all.iter().all(|at| (at - start) % DAY == 15 * DAY / 24), "同じ日なら、新しいほう");
+        assert!(all.iter().all(|(_, at)| (at - start) % DAY == 15 * DAY / 24), "同じ日なら、新しいほう");
     }
     #[test]
     fn 一覧は_1文字でも違えば読まない() {
@@ -935,8 +1062,9 @@ mod tests {
         let bodies = HashMap::from([(id, Body { size: 3, hash: [9; 32] })]);
         let g = Generation {
             name: name_of(1_893_553_445_678),
+            n: 6,
             at: 1_893_553_445_678,
-            ok: true,
+            lacking: 2,
             checked: id,
             checked_db: 5,
             db: Body { size: 5, hash: [1; 32] },
@@ -948,7 +1076,7 @@ mod tests {
         let mut read = HashMap::new();
         let back = read_list(&g.name, &text, &mut read).unwrap();
         assert!(
-            back.ok
+            (back.n, back.lacking) == (6, 2)
                 && back.at == g.at
                 && back.checked == id
                 && back.checked_db == 5

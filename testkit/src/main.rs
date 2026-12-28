@@ -138,10 +138,20 @@ struct Trouble<'a> {
     /// 控えの置き場所への、この回数目の書き込みで、中身を1文字変える
     flip: i64,
     writes: i64,
+    /// 控えの置き場所から読むとき、この間の回数は、読めないか、違う中身が返る
+    lies: Vec<Lie>,
     /// 控えの置き場所に、あと書ける量
     room: i64,
     /// この回数のときに、動いているサーバーに頼むこと
     then: Vec<(i64, String, String)>,
+}
+struct Lie {
+    from: i64,
+    to: i64,
+    /// 名前がこれで終わるものだけ
+    end: String,
+    /// 読めない。そうでなければ、中身が1文字違う
+    blind: bool,
 }
 struct Faulty<'a, 'b> {
     folder: Folder,
@@ -179,7 +189,17 @@ impl Shelf for Faulty<'_, '_> {
     }
     fn read(&self, path: &str, at: u64, size: usize) -> std::io::Result<Vec<u8>> {
         self.whole()?;
-        self.folder.read(path, at, size)
+        let mut bytes = self.folder.read(path, at, size)?;
+        let t = self.trouble.borrow();
+        for lie in t.lies.iter().filter(|l| self.to && (l.from..=l.to).contains(&t.count) && path.ends_with(&l.end)) {
+            if lie.blind {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            if let Some(b) = bytes.last_mut() {
+                *b ^= 1;
+            }
+        }
+        Ok(bytes)
     }
     fn write(&self, path: &str, at: u64, bytes: &[u8]) -> std::io::Result<()> {
         if self.step()? {
@@ -244,6 +264,7 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
     let then = h.get("then").and_then(|v| v.array(99)).unwrap_or_default().into_iter().filter_map(Raw::object);
     let then =
         then.map(|t| (whole(&t, "at").unwrap_or_default(), text(&t, "header").unwrap_or_default(), text(&t, "body").unwrap_or_default()));
+    let lies = h.get("lies").and_then(|v| v.array(99)).unwrap_or_default().into_iter().filter_map(Raw::object);
     let trouble = RefCell::new(Trouble {
         kit,
         count: 0,
@@ -251,6 +272,14 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
         only_to: h.get("onlyTo").is_some_and(Raw::truthy),
         flip: whole(h, "flip").unwrap_or_default(),
         writes: 0,
+        lies: lies
+            .map(|l| Lie {
+                from: whole(&l, "from").unwrap_or_default(),
+                to: whole(&l, "to").unwrap_or(i64::MAX),
+                end: text(&l, "end").unwrap_or_default(),
+                blind: l.get("blind").is_some_and(Raw::truthy),
+            })
+            .collect(),
         room: whole(h, "room").unwrap_or(i64::MAX),
         then: then.collect(),
     });
@@ -271,7 +300,7 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
             backup::backup(&home, &to, &Rules { limit, days: count("days", 7), weeks: count("weeks", 4), new }, &outside).json()
         }
         "restore" => match backup::restore(&home, &to, name.as_deref(), h.get("lacking").is_some_and(Raw::truthy), &outside) {
-            Ok(r) => format!(r#"{{"error":null,"name":"{}","files":{},"lacking":{}}}"#, r.name, r.files, r.lacking),
+            Ok(r) => format!(r#"{{"error":null,"name":"{}","newer":{},"files":{},"lacking":{}}}"#, r.name, r.newer, r.files, r.lacking),
             Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
         },
         "finish" => match backup::finish(&home) {
@@ -279,13 +308,16 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
             Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
         },
         "check" => match backup::check(&to, name.as_deref(), part) {
-            Ok(c) => format!(r#"{{"error":null,"name":"{}","files":{},"badDb":{},"bad":{}}}"#, c.name, c.files, c.bad_db, c.bad),
+            Ok(c) => format!(
+                r#"{{"error":null,"name":"{}","newer":{},"files":{},"lacking":{},"badDb":{},"bad":{},"unread":{}}}"#,
+                c.name, c.newer, c.files, c.lacking, c.bad_db, c.bad, c.unread
+            ),
             Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
         },
         _ => match backup::list(&to) {
-            Ok((all, damaged)) => {
-                let names: Vec<String> = all.iter().map(|e| format!("\"{}\"", e.name)).collect();
-                format!(r#"{{"error":null,"names":[{}],"damaged":{damaged}}}"#, names.join(","))
+            Ok(l) => {
+                let names: Vec<String> = l.all.iter().map(|e| format!("\"{}\"", e.name)).collect();
+                format!(r#"{{"error":null,"names":[{}],"damaged":{},"unread":{}}}"#, names.join(","), l.damaged, l.unread)
             }
             Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
         },

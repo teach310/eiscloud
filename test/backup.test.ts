@@ -120,7 +120,7 @@ test('2回目からは、増えた分だけを写す。日ごとと週ごとに�
   // 期限で消えたファイルは、使う世代がなくなったら、控えからも消える
   assert.equal(readdirSync(join(to, 'files')).length, 3);
   assert.ok(ids.length === 3);
-  for (const name of tool.list(w.places(to)).names) assert.deepEqual({ ...tool.check(w.places(to), { name }), steps: 0 }, { error: null, name, files: 3, badDb: false, bad: 0, steps: 0 });
+  for (const name of tool.list(w.places(to)).names) assert.deepEqual({ ...tool.check(w.places(to), { name }), steps: 0 }, { error: null, name, newer: 0, files: 3, lacking: 0, badDb: false, bad: 0, unread: 0, steps: 0 });
   w.end();
 });
 
@@ -570,4 +570,194 @@ test('送りかけのファイルがある控えに、続けて戻しても、�
   await mac.sync();
   assert.equal(await (await mac.cloud.openFile(g, id)).text(), text);
   w.end();
+});
+
+test('控えの置き場所が、いつ読めなくなっても、違う中身を返しても、途中で切れても、戻せる世代が残り、無事な世代は消えない', async () => {
+  const { w, to } = await scene();
+  prepare(to);
+  const kept = join(w.dir, 'kept');
+  const names: string[] = [];
+  /** 前からある世代を全部読んで、使えるものを返す */
+  const usable = (): string[] => tool.list(w.places(to)).names.filter((name) => {
+    const c = tool.check(w.places(to), { name });
+    return c.error === null && !c.badDb && c.bad === 0;
+  });
+  for (let i = 0; i < 3; i++) {
+    good(tool.backup(w.places(to), { new: true }));
+    w.now += DAY;
+  }
+  names.push(...tool.list(w.places(to)).names);
+  assert.equal(names.length, 3);
+  cpSync(to, kept, { recursive: true });
+  const { steps } = tool.backup(w.places(to));
+  let [cases, unread] = [0, 0];
+  const run = (what: object, once = false): void => {
+    cases++;
+    rmSync(to, { recursive: true });
+    cpSync(kept, to, { recursive: true });
+    const r = tool.backup(w.places(to), what);
+    const at = JSON.stringify([what, r]);
+    assert.ok(usable().length >= 1, `戻せる世代がない ${at}`);
+    // 新しい世代は使える。前の世代も、1度の読み違えでは外れない
+    if (r.saved) assert.ok(usable().length >= (once ? 4 : 1), at);
+    if (r.unread > 0) unread++;
+    if (r.unread + r.damaged > 0) assert.equal(r.ok, false, at);
+    // 読めるようになれば、どれも元どおり
+    for (let i = 0; i < 2; i++) {
+      w.now += 1000;
+      tool.backup(w.places(to));
+    }
+    w.now -= 2000;
+    const left = usable();
+    for (const name of names) assert.ok(left.includes(name), `無事な ${name} が消えた ${at}`);
+    w.now += 3000;
+    good(tool.backup(w.places(to)));
+    w.now -= 3000;
+  };
+  for (const blind of [true, false]) {
+    // 1回だけ、しばらくの間、そこから先はずっと
+    for (let from = 1; from <= steps; from++) for (const more of [0, 5, 999]) run({ lies: [{ from, to: from + more, blind }] }, more === 0);
+    // その種類のものは、どれも。途中で切れる
+    for (const end of ['.db', '.list']) for (let die = 1; die <= steps + 10; die++) run({ lies: [{ end, blind }], die, onlyTo: true });
+  }
+  assert.ok(unread > 50 && cases > 500, `${unread} ${cases}`);
+  w.end();
+});
+
+test('壊れた世代を外すのは、新しい世代ができたあと。本当に壊れていれば、もう一度読んでから消す', async () => {
+  for (const end of ['.list', '.db']) {
+    const { w, to } = await scene();
+    prepare(to);
+    good(tool.backup(w.places(to), { new: true }));
+    w.now += DAY;
+    good(tool.backup(w.places(to)));
+    const [target, other] = tool.list(w.places(to)).names as [string, string];
+    const bytes = readFileSync(join(to, target + end));
+    bytes[bytes.length >> 1]! ^= 1;
+    writeFileSync(join(to, target + end), bytes);
+    const kept = join(w.dir, 'kept');
+    cpSync(to, kept, { recursive: true });
+    w.now += DAY;
+    for (let die = 1; ; die++) {
+      rmSync(to, { recursive: true });
+      cpSync(kept, to, { recursive: true });
+      const r = tool.backup(w.places(to), { die });
+      const { names } = tool.list(w.places(to));
+      assert.ok(names.includes(other));
+      if (existsSync(join(to, `${target}.bad`))) assert.ok(names.length >= 2, `新しい世代より先に外した ${die}`);
+      if (r.error === null && r.steps < die) break;
+    }
+    // 外した世代の写しが、読めない間は消さない
+    w.now += 1000;
+    const r = tool.backup(w.places(to), { lies: [{ end: '.bad', blind: true }] });
+    assert.deepEqual([r.ok, r.saved, r.unread, r.damaged, r.dropped], [false, true, 1, 0, 0]);
+    assert.ok(existsSync(join(to, `${target}.bad`)));
+    w.now += 1000;
+    good(tool.backup(w.places(to)));
+    assert.ok(!readdirSync(to).some((n) => n.startsWith(target)));
+    w.end();
+  }
+});
+
+test('上限に近いときも、残す新しい2つが本当に戻せると確認してから、古い世代を消す', async () => {
+  for (const what of ['中身が違う', '読めない'] as const) {
+    const { w, to } = await scene();
+    prepare(to);
+    const { total: single } = good(tool.backup(w.places(to), { new: true }));
+    for (let i = 0; i < 3; i++) {
+      w.now += DAY;
+      good(tool.backup(w.places(to)));
+    }
+    w.now += DAY;
+    const { names } = tool.list(w.places(to));
+    const files = readdirSync(to);
+    const lies = [{ end: '.db', blind: what === '読めない' }];
+    const r = tool.backup(w.places(to), { limit: Math.ceil(single * 3.2), lies });
+    assert.deepEqual([r.ok, r.saved, r.error, r.dropped], [false, false, 'full', 0], what);
+    assert.ok(what === '読めない' ? r.unread > 0 : r.damaged > 0);
+    assert.deepEqual([tool.list(w.places(to)).names, readdirSync(to)], [names, files]);
+    good(tool.backup(w.places(to), { limit: Math.ceil(single * 3.2) }));
+    w.end();
+  }
+});
+
+test('一番新しい控えが壊れているか読めなくて、前のものを使うときは、そう伝える。欠けている数も出す', async () => {
+  const { w, to, ids } = await scene();
+  prepare(to);
+  good(tool.backup(w.places(to), { new: true }));
+  w.now += DAY;
+  good(tool.backup(w.places(to)));
+  const [newest, before] = tool.list(w.places(to)).names as [string, string];
+  const list = readFileSync(join(to, `${newest}.list`));
+  assert.deepEqual([tool.check(w.places(to)).name, tool.check(w.places(to)).newer], [newest, 0]);
+  const spoiled = Buffer.from(list);
+  spoiled[20]! ^= 1;
+  writeFileSync(join(to, `${newest}.list`), spoiled);
+  assert.deepEqual([tool.check(w.places(to)).name, tool.check(w.places(to)).newer], [before, 1]);
+  assert.equal(tool.check(w.places(to), { name: before }).newer, 0, '時点を選んだのなら、言わない');
+  const elsewhere = (n: number) => {
+    mkdirSync(join(w.dir, `e${n}`));
+    return { path: join(w.dir, `e${n}/x.db`), files: join(w.dir, `e${n}/x.files`), to, now: w.now };
+  };
+  const r = tool.restore(elsewhere(1));
+  assert.deepEqual([r.error, r.name, r.newer], [null, before, 1]);
+  writeFileSync(join(to, `${newest}.list`), list);
+  // 読めないだけのときも同じ。壊れているとは言わない
+  const hidden = tool.check(w.places(to), { lies: [{ end: `${newest}.list`, blind: true }] });
+  assert.deepEqual([hidden.name, hidden.newer], [before, 1]);
+  const db = tool.check(w.places(to), { lies: [{ end: '.db', blind: true }] });
+  assert.deepEqual([db.name, db.badDb, db.unread], [newest, false, 1]);
+  assert.equal(tool.restore(elsewhere(2), { lies: [{ end: '.db', blind: true }] }).error, 'unread');
+  assert.equal(tool.restore(elsewhere(3), { lies: [{ from: 1, end: '', blind: true }], name: newest }).error, 'unread');
+
+  // 控えを取ったときに、サーバーの側で中身がなかった
+  const [big] = w.app.db.all<{ name: string }>('SELECT name FROM files WHERE id = ?', ids[1]!);
+  rmSync(join(w.dir, 'files/whole', big!.name));
+  rmSync(join(to, 'files', big!.name));
+  w.now += DAY;
+  const lacking = tool.backup(w.places(to));
+  assert.deepEqual([lacking.ok, lacking.saved, lacking.broken, lacking.files], [false, true, 1, 2]);
+  const c = tool.check(w.places(to));
+  assert.deepEqual([c.files, c.bad, c.lacking], [2, 0, 1]);
+  const back = tool.restore(elsewhere(4));
+  assert.deepEqual([back.error, back.files, back.lacking], [null, 3, 1]);
+  w.end();
+});
+
+test('残す数を 0 にしても、一番新しい完成した2つは残る', async () => {
+  const { w, to } = await scene();
+  prepare(to);
+  for (let i = 0; i < 4; i++) {
+    good(tool.backup(w.places(to), { new: true, days: 0, weeks: 0 }));
+    w.now += 60_000;
+    assert.equal(tool.list(w.places(to)).names.length, Math.min(i + 1, 2));
+    restoreElsewhere(w, to);
+  }
+  w.end();
+});
+
+test('時計が1度おかしくなっても、日ごとと週ごとの控えは残り、結果でおかしいと伝える', async () => {
+  for (const wrong of [400 * DAY, -400 * DAY]) {
+    const { w, to } = await scene();
+    prepare(to);
+    for (let i = 0; i < 5; i++) {
+      good(tool.backup(w.places(to), { new: true }));
+      w.now += DAY;
+    }
+    w.now += wrong;
+    const odd = good(tool.backup(w.places(to)));
+    assert.equal(odd.clock, wrong < 0, '前の控えより1日以上前なら、すぐに分かる');
+    w.now -= wrong;
+    const days: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      w.now += DAY;
+      const r = good(tool.backup(w.places(to)));
+      if (i === 0) assert.equal(r.clock, wrong > 0);
+      days.push(r.at.slice(0, 10).replaceAll('-', ''));
+    }
+    const { names } = tool.list(w.places(to));
+    assert.deepEqual(names.slice(0, 7).map((n) => n.slice(0, 8)), days.reverse().slice(0, 7), '並びは取った順で、名前は取った日時');
+    assert.ok(names.length > 7, `${names.join()}`);
+    w.end();
+  }
 });

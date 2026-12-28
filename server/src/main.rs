@@ -126,11 +126,18 @@ fn enter(db: &str) -> Result<File, String> {
         at_home(db, &moved, backup::finish).map_err(trouble)?;
     }
 }
+fn lacking(count: usize) -> String {
+    format!("取ったときに、サーバーの側で中身がないか壊れていて、入っていないファイルが {count} 個あります")
+}
+fn newer(count: usize) -> String {
+    format!("これは一番新しい控えではありません。もっと新しいものが {count} 個ありますが、壊れているか、読めませんでした")
+}
 fn trouble(Failed(kind): Failed) -> String {
     let why = match kind.as_str() {
         "no_backup" => "その控えはありません",
         "damaged_database" => "控えのデータベースが壊れています。別の時点を選んでください",
         "damaged_files" => "控えのファイルに壊れたものがあります。別の時点を選ぶか、--lacking を付けて、その中身なしで戻してください",
+        "unread" => "控えを読めませんでした。壊れているとは限らないので、もう一度試してください",
         "server:StorageFull" => "戻す場所の空きが足りません",
         _ => return format!("できませんでした（{kind}）"),
     };
@@ -200,15 +207,15 @@ fn run() -> Result<(), String> {
     // サーバーのデータを使わないもの
     match words[..] {
         ["backups", to, ..] => {
-            let (all, damaged) = backup::list(&shelf(to)).map_err(trouble)?;
-            for e in all {
-                let note = if e.ok { "" } else { "\t取ったときに、サーバーの側に壊れたファイルがあった" };
+            let list = backup::list(&shelf(to)).map_err(trouble)?;
+            for e in list.all {
+                let note = if e.lacking == 0 { String::new() } else { format!("\t{}", lacking(e.lacking)) };
                 println!("{}\tファイル {} 個\t{}{note}", e.name, e.files, size(e.bytes));
             }
-            return if damaged == 0 {
-                Ok(())
-            } else {
-                Err(format!("ほかに、一覧が壊れているものが {damaged} 個あります"))
+            return match (list.damaged, list.unread) {
+                (0, 0) => Ok(()),
+                (damaged, 0) => Err(format!("ほかに、一覧が壊れているものが {damaged} 個あります")),
+                (damaged, unread) => Err(format!("ほかに、一覧が壊れているものが {damaged} 個、読めなかったものが {unread} 個あります")),
             };
         }
         ["check", to, ref name @ ..] => {
@@ -217,8 +224,17 @@ fn run() -> Result<(), String> {
                 let db = if c.bad_db { "データベース、" } else { "" };
                 return Err(format!("{} は壊れています（{db}ファイル {} 個のうち {} 個）", c.name, c.files, c.bad));
             }
+            if c.unread > 0 {
+                return Err(format!(
+                    "{} は、確認できませんでした。読めないものが {} 個あります。壊れているとは限らないので、もう一度試してください",
+                    c.name, c.unread
+                ));
+            }
             println!("{} は、全部読めて、中身も合っています（ファイル {} 個）", c.name, c.files);
-            return Ok(());
+            if c.lacking > 0 {
+                println!("{}", lacking(c.lacking));
+            }
+            return if c.newer == 0 { Ok(()) } else { Err(newer(c.newer)) };
         }
         // 使い方が違うだけなら、何も作らない
         ["serve", ..]
@@ -242,6 +258,9 @@ fn run() -> Result<(), String> {
         let done = at_home(&db, &Arc::default(), |home| backup::restore(home, &shelf(to), name.first().copied(), args.lacking, &Real));
         let done = done.map_err(trouble)?;
         println!("{} に戻しました（ファイル {} 個、うち中身のないもの {} 個）", done.name, done.files, done.lacking);
+        if done.newer > 0 {
+            println!("{}", newer(done.newer));
+        }
         if let Some(before) = done.before {
             println!(
                 "前のデータは、データベースの横の *{before} と、ファイルのフォルダの {} にあります。要らなくなったら消してください",
