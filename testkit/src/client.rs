@@ -376,6 +376,10 @@ fn start(cloud: Rc<Cloud>, args: Object<'_>, task: i64, events: &Events) -> Late
         }
         "forget" => Box::pin(async move { cloud.forget().await.map(nothing) }),
         "sync" => Box::pin(async move { Ok(outcome(cloud.sync().await)) }),
+        "run" => {
+            let every = whole(&args, "every").unwrap_or_default().unsigned_abs();
+            Box::pin(async move { match cloud.run(every).await {} })
+        }
         "groups" => Box::pin(async move { Ok(list(cloud.groups(&service.unwrap_or_default())?, |g| group_json(&g))) }),
         "items" => Box::pin(async move {
             let mut out = Vec::new();

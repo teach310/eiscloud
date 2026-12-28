@@ -449,7 +449,10 @@ impl Cloud {
     /// 送れるファイルを送り、送信待ちの変更も送る。送るファイルがなくても、変更があれば同期する。
     /// 前に、ファイルを送り終えて、使う件を送る前に止まっていることがあるため
     pub async fn send_files(&self) -> Outcome {
-        let mut synced = false;
+        self.send_after(false).await
+    }
+    /// synced なら、同期し終えたところ
+    pub(crate) async fn send_after(&self, mut synced: bool) -> Outcome {
         loop {
             let sent = self.files.sending.run(|| (), async || self.send_all().await).await;
             match sent.and_then(|sent| Ok(sent || (!synced && self.pending_count()? > 0))) {

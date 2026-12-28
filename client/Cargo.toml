@@ -8,6 +8,9 @@ publish = false
 # 版は = で固定する。足すときは、理由を PR に書く
 [dependencies]
 getrandom = "=0.4.4"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled", "cache"] }
 sha2 = "=0.11.3"
-tokio = { version = "=1.55.0", default-features = false, features = ["sync"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["net", "rt", "sync", "time"] }
