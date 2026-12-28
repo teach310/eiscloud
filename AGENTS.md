@@ -17,4 +17,5 @@
 - 試験のための入口は `testkit/` にだけ足す。`server/` に、試験のときだけ動く道を作らない
 - `src/client/` は、http のページでも動くようにする（`crypto.randomUUID`、`navigator.locks` は使えない）
 - IndexedDB のトランザクションの中で、ほかのもの（fetch など）を await しない
+- `deploy/` の見本に、家の情報（アドレス、機器名、起こし方、通知の送り先）を書かない。手順を変えたら、`test/install.sh`（CI だけで動く）も合わせる
 - 出す前に `npm run typecheck`、`npm run check`、`npm test`。同期や共有を変えたら `npm run test:long` も回す。控えから戻したあとの決まり（`docs/design.md` の表）を変えたら、`npm run test:long -- --small 4` と `--small 3 --rebuild` も回す。ビルドとテストの並列は2まで

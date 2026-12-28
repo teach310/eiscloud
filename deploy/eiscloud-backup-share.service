@@ -1,0 +1,22 @@
+# 控えの置き場所を、使える形にし、終わったら片づける。eiscloud-backup.service の前に始まり、終わると止まる。
+#
+# 中のコマンドは家ごとに違うので、/etc/eiscloud/ に自分で書く。root で動くので、root だけが書けるようにする。
+# before がなければ、何もしない。
+# 控えのユニットに差し込まずに分けているのは、権限を絞ったユニットの中でつないでも、ほかから見えないため
+[Unit]
+Description=eiscloud の控えの置き場所をつなぐ
+StopWhenUnneeded=yes
+# 止まっていた間の分は、起動してすぐに動く。ネットワークの用意ができるのを待つ
+Wants=network-online.target
+After=network-online.target
+ConditionFileIsExecutable=/etc/eiscloud/before
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# 置き場所の機械を起こし、/mnt/eiscloud-backup につなぐ。つながらなければ、0 でない終了コードで終わる
+ExecStart=/etc/eiscloud/before
+# 外して、寝かせる。before が失敗しても動く
+ExecStopPost=/etc/eiscloud/after
+TimeoutStartSec=10min
+TimeoutStopSec=5min

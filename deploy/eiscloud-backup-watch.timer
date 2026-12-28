@@ -1,0 +1,10 @@
+[Unit]
+Description=eiscloud の控えが取れているかを、毎日見る
+
+[Timer]
+# 夜中に鳴らさないように、控えの時刻とは分ける
+OnCalendar=*-*-* 09:00
+Persistent=yes
+
+[Install]
+WantedBy=timers.target
