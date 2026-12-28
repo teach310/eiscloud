@@ -251,7 +251,7 @@ export class Cloud {
     const reply = await this.#call('/v1/register', body, null);
     if (reply.status === 401) throw new CloudError('bad_code');
     if (reply.status === 429) throw new CloudError('try_later');
-    if (reply.status === 409) throw new CloudError((reply.body as { error: 'no_person' | 'person_exists' | 'person_taken' }).error);
+    if (reply.status === 409) throw new CloudError((reply.body as { error: 'no_person' | 'person_exists' | 'person_taken' | 'wrong_person' }).error);
     if (reply.status !== 200) throw new CloudError('server');
     const got = reply.body as RegisterResponse;
     const me: Me = { ...got, past: servers.filter((s) => s !== got.server).slice(0, LIMITS.servers - 1) };

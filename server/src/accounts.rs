@@ -49,7 +49,7 @@ pub enum Registered {
     },
     BadCode,
     Throttled,
-    /// 番号は合っていたが、つなげない。番号は使ったことにしない
+    /// 番号は合っていたが、つなげない。wrong_person のほかは、番号は使ったことにしない
     Refused(&'static str),
 }
 /// 端末が、登録のときに言うこと
@@ -213,6 +213,12 @@ impl Desk {
                         // --id で足した人のはじめの端末が、ID と合う秘密を持っている。引き継ぐ人ではなく、本人である。
                         // つなぐと、引き継ぐ人に出し直した番号で、本人の「自分だけ」が見える。管理する人に決めてもらう
                         None if claimed.as_ref().is_some_and(|s| same(&person_id(s), &person)) => return refused("person_taken"),
+                        // 引き継ぐ人が、別の人のデータの残る端末に入れた。端末の側でも断るが、秘密を決めてからでは、だれもつないで
+                        // いないのに取り消せなくなる。番号を渡す相手か端末を間違えているので、番号は使えなくする
+                        None if claim.person.as_ref().is_some_and(|p| *p != person) => {
+                            db.run("DELETE FROM codes WHERE hash = ?", [&hash])?;
+                            return refused("wrong_person");
+                        }
                         // 前に --id で引き継いだ人なら、そのときの秘密を持っている。それをこの人の秘密にする
                         None => {
                             let secret = claimed.unwrap_or_else(|| new_secret(outside));

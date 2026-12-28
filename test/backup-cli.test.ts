@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -213,6 +213,58 @@ test('控えなしで作り直したサーバーに、HTTP でつなぎ直す。
   assert.equal(await fresh.sync(), 'ok');
   assert.deepEqual((await fresh.items('notes')).map((i) => i.data), ['x']);
   assert.doesNotMatch(s.output(), new RegExp(`${person}|${code}`));
+  await kill(s.child, 'SIGTERM');
+});
+
+test('--id で引き継いだ人がつないだあとに本人の端末が見つかったら、README のとおりに作り直すと、家族が入れたファイルの中身も戻る', async () => {
+  const home = join(dir, 'g');
+  const at = (name: string) => join(home, name, 'eiscloud.db');
+  mkdirSync(join(home, 'data'), { recursive: true });
+  const more = { EISCLOUD_FREE_GB: '0' };
+  const settle = async (...ds: Cloud[]): Promise<void> => {
+    for (let i = 0; i < 3; i++) for (const d of ds) {
+      assert.equal(await d.sync(), 'ok');
+      assert.equal(await d.sendFiles(), 'ok');
+    }
+  };
+  // 1回目：a と b が使っていたサーバー
+  const first = join(home, 'first.db');
+  const [a, b] = [cli(first, 'person', 'add', 'a', '--admin'), cli(first, 'person', 'add', 'b')];
+  let s = await serve(first, 0, more);
+  const { port } = s;
+  const [ours, theirs] = [await device(port, cli(first, 'code', a)), await device(port, cli(first, 'code', b))];
+  const hidden = await theirs.write((w) => w.createGroup('notes', 'private'));
+  const own = await theirs.addFile(hidden, new Blob(['bだけのファイル']));
+  await theirs.write((w) => w.put(hidden, 'x', 'bの秘密', [own]));
+  const shared = await theirs.write((w) => w.createGroup('notes', 'family'));
+  await settle(theirs, ours);
+  const file = await ours.addFile(shared, new Blob(['aが入れたファイル']));
+  await ours.write((w) => w.put(shared, 'y', '家族', [file]));
+  await settle(ours, theirs);
+  await kill(s.child, 'SIGTERM');
+
+  // 控えなしで作り直し、引き継ぐ人がつなぐ
+  s = await serve(at('data'), port, more);
+  await ours.register(cli(at('data'), 'rebuild', 'a', '--admin'), 'd');
+  await settle(ours);
+  cli(at('data'), 'person', 'add', 'b', '--id', b);
+  await settle(await device(port, cli(at('data'), 'code', b)));
+  assert.throws(() => cli(at('data'), 'person', 'cancel', b), /取り消せません/);
+  await assert.rejects(theirs.register(cli(at('data'), 'code', b), 'd'), { code: 'person_taken' });
+  await kill(s.child, 'SIGTERM');
+
+  // README に書いてあるコマンドを、そのまま打つ
+  const [, commands] = /```sh\n([^`]*data-new[^`]*)```/.exec(readFileSync(join(import.meta.dirname, '../README.md'), 'utf8'))!;
+  execFileSync('sh', ['-ec', commands!], { cwd: home });
+  s = await serve(at('data-new'), port, more);
+  await ours.register(cli(at('data-new'), 'rebuild', 'a', '--admin'), 'd');
+  await theirs.register(cli(at('data-new'), 'rebuild', 'b'), 'd');
+  await settle(ours, theirs, ours);
+  assert.deepEqual((await theirs.items('notes')).map((i) => i.data).sort(), ['bの秘密', '家族']);
+  assert.equal(await (await theirs.openFile(shared, file)).text(), 'aが入れたファイル');
+  assert.equal(await (await theirs.openFile(hidden, own)).text(), 'bだけのファイル');
+  assert.ok(!JSON.stringify(await ours.items('notes')).includes('bの秘密'));
+  await assert.rejects(ours.openFile(hidden, own));
   await kill(s.child, 'SIGTERM');
 });
 

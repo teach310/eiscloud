@@ -418,6 +418,45 @@ test('--id で足しただけで、まだだれも引き継いでいないとき
   }
 });
 
+test('引き継ぐ人が、自分のデータの残る端末に番号を入れて断られても、つないだことにはならず、取り消せる', async () => {
+  for (const after of ['取り消す', '引き継ぐ'] as const) {
+    const w = new World();
+    const [a, b] = [w.person('a'), w.person('b')];
+    const [ours, theirs] = [await w.device(a), await w.device(b)];
+    const hidden = await theirs.create('notes', 'private');
+    await theirs.put(hidden, 'x', 'bの秘密');
+    const shared = await theirs.create('notes', 'family');
+    await theirs.put(shared, 'y', '家族のもの');
+    for (let i = 0; i < 2; i++) for (const d of [theirs, ours]) await d.sync();
+    w.rebuild();
+    const { accounts, db } = w.app;
+    await ours.register();
+    await ours.sync();
+    accounts.addPerson('b', false, b);
+    const wrong = accounts.issueCode(b)!.code;
+    const [view, all] = [await ours.view(), db.all('SELECT * FROM people ORDER BY id')];
+    await assert.rejects(ours.cloud.register(wrong, 'd'), code('wrong_person'));
+    assert.deepEqual(db.all('SELECT * FROM people ORDER BY id'), all);
+    assert.deepEqual(db.all('SELECT 1 FROM devices WHERE person = ?', b), []);
+    // 端末は、前の登録のまま使える。番号は出し直す
+    assert.equal(await ours.cloud.sync(), 'ok');
+    assert.deepEqual(await ours.view(), view);
+    assert.equal(w.call('/v1/register', null, { code: wrong, name: 'd', person: null, secret: null, servers: [] }).status, 401);
+    if (after === '取り消す') {
+      assert.equal(accounts.cancelPerson(b), true);
+      await theirs.cloud.register(accounts.issueRebuild('b').code, 'd');
+      await theirs.sync();
+      assert.equal((await theirs.view())[`${hidden}/x`], 'bの秘密');
+    } else {
+      const heir = await w.device(b);
+      await heir.sync();
+      assert.deepEqual(await heir.view(), { [`${shared}/y`]: '家族のもの' });
+      assert.equal(accounts.cancelPerson(b), false);
+    }
+    w.end();
+  }
+});
+
 test('--id で引き継いだ人がつないだあとでも、空の場所からもう一度作り直せば、本人の中身が戻る', async () => {
   const w = new World();
   const [a, b] = [w.person('a'), w.person('b')];
