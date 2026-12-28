@@ -19,4 +19,5 @@
 - `client/`（Rust の端末）は、`src/client/` と同じ動きにする。片方の決まりを変えたら両方を直し、`npm run test:client` で、同じ試験を Rust 版と、混ぜた形で回す
 - `client/` の手元の記録の形（`client/src/schema.sql`）を変えたら、`store.rs` の `VERSION` を上げ、前の形から移す。OS に固有の処理は、記録の権限のほかに入れない
 - IndexedDB のトランザクションの中で、ほかのもの（fetch など）を await しない
+- `deploy/` の見本に、家の情報（アドレス、機器名、起こし方、通知の送り先）を書かない。手順を変えたら、`test/install.sh`（CI だけで動く）も合わせる
 - 出す前に `npm run typecheck`、`npm run check`、`npm test`。同期や共有を変えたら `npm run test:long` も回す。控えから戻したあとの決まり（`docs/design.md` の表）を変えたら、`npm run test:long -- --small 4` と `--small 3 --rebuild` も回す。ビルドとテストの並列は2まで
