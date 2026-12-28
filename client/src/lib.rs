@@ -23,4 +23,5 @@ mod wire;
 
 pub use cloud::{Cloud, GroupView, Held, ItemFile, ItemView, Options, Outcome, Writer};
 pub use error::{Code, Error, Result};
+pub use store::Forgot;
 pub use wire::{Device, FileRef, History, Me, Person, Trash, Trashed, Version};

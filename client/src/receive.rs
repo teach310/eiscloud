@@ -134,12 +134,13 @@ impl Receiver<'_> {
         if old.is_some_and(|seq| row.seq <= seq) {
             return tx.run("UPDATE items SET mark = ? WHERE group_id = ? AND id = ?", params![mark, row.group, row.id]).map(drop);
         }
-        // 使うファイルの行は、前の件と一緒に消える
+        // 中身と、使うファイルの行は、前の件と一緒に消える
         tx.run("DELETE FROM items WHERE group_id = ? AND id = ?", [&row.group, &row.id])?;
         tx.run(
-            "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
-            params![row.group, row.id, row.deleted, row.data, row.ver, row.stamp, row.rev, row.born, row.seq, row.was, row.known, mark],
+            "INSERT INTO items VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            params![row.group, row.id, row.deleted, row.ver, row.stamp, row.rev, row.born, row.seq, row.was, row.known, mark],
         )?;
+        tx.run("INSERT INTO contents VALUES (last_insert_rowid(), ?)", [&row.data])?;
         for (pos, f) in row.files.iter().enumerate() {
             tx.run(
                 "INSERT INTO refs VALUES (?, ?, ?, ?, ?, ?, ?)",

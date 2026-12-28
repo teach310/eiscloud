@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import type { Op } from '../src/shared/protocol.ts';
 import { LIMITS } from '../src/shared/protocol.ts';
 import { Device, World } from './harness.ts';
-import { RustStore } from './rust-client.ts';
+import { type RustCloud, RustStore } from './rust-client.ts';
 import { TESTKIT } from './testkit.ts';
+
+// SQLite が一時ファイルを作る所。試験用のプロセスは、はじめて頼んだときに、この設定で始まる
+const TEMP = mkdtempSync(join(tmpdir(), 'eiscloud-temp-'));
+process.env['SQLITE_TMPDIR'] = TEMP;
+after(() => rmSync(TEMP, { recursive: true }));
 
 // Rust 版の端末（client/）だけの試験。両方の版で同じことは、EISCLOUD_CLIENT=rust で、ほかの試験を回して見る
 
@@ -61,7 +67,7 @@ test('記録は、本人だけが読める。前からあるフォルダでも�
   const { d } = await onDisk(w, w.person('one'), dir);
   await d.create('notes', 'private');
   const modes = Object.fromEntries(['', ...readdirSync(dir)].map((name) => [name, (statSync(join(dir, name)).mode & 0o777).toString(8)]));
-  assert.deepEqual(modes, { '': '700', 'cloud.db': '600', 'cloud.db-wal': '600', 'cloud.db-shm': '600' });
+  assert.deepEqual(modes, { '': '700', 'cloud.db': '600', 'cloud.db-wal': '600', 'cloud.db-shm': '600', 'cloud.spare': '600' });
   w.end();
 });
 
@@ -76,6 +82,158 @@ test('全部消すと、中身も登録の鍵も、ディスクに残らない',
   assert.ok(has('SECRET-1') && has('SECRET-2') && has(d.key!));
   await d.cloud.forget();
   assert.deepEqual([has('SECRET'), has(d.key!)], [false, false]);
+  w.end();
+});
+
+test('全部消すときに、別の接続が読んでいたら「消し切れていない」と返し、読み終わったあとで消す', async () => {
+  for (const next of ['もう一度頼む', '同期する', '登録する', '開き直す']) {
+    const w = new World();
+    const { d, store, dir } = await onDisk(w, w.person('one'));
+    const cloud = d.cloud as unknown as RustCloud;
+    const g = await d.create('notes', 'private');
+    await d.sync();
+    await d.put(g, 'x', 'SECRET');
+    const key = d.key!;
+    const left = () => bytes(dir).some(([, body]) => body.includes('SECRET') || body.includes(key));
+    // このプロセスでは開かない。中身を見るためにファイルを読んで閉じると、その接続のロックも外れる
+    const reader = new RustStore(dir);
+    assert.ok(reader.sql('BEGIN; SELECT * FROM meta'));
+    await d.cloud.forget();
+    assert.deepEqual([cloud.erased, left(), await d.view(), await d.cloud.pendingCount()], [false, true, {}, 0], next);
+    // 読んでいる間は、同期しても登録しても、待たせずに続く
+    const from = Date.now();
+    assert.equal(await d.cloud.sync(), 'unregistered');
+    assert.deepEqual([left(), Date.now() - from < 1000], [true, true]);
+    assert.ok(reader.sql('COMMIT'));
+    if (next === '開き直す') {
+      const again = new RustStore(dir);
+      assert.ok(!left(), next);
+      again.close();
+    } else if (next === 'もう一度頼む') {
+      await d.cloud.forget();
+      assert.ok(cloud.erased);
+    } else if (next === '同期する') await d.cloud.sync();
+    else await d.register();
+    assert.ok(!left(), next);
+    reader.close();
+    store.close();
+    w.end();
+  }
+});
+
+test('置き場がいっぱいでも、全部消せる', async () => {
+  const w = new World();
+  const { d, store, dir } = await onDisk(w, w.person('one'));
+  const g = await d.create('notes', 'private');
+  await d.sync();
+  for (let i = 0; i < 40; i++) await d.put(g, `i${i}`, 'SECRET'.padEnd(100_000, '.'));
+  const key = d.key!;
+  d.cloud.close();
+  store.close();
+  // どのファイルも、これより大きくは書けない（いっぱいのときと同じく、書こうとすると失敗する）
+  const run = (kb: number) => execFileSync('bash', ['-c', `trap '' XFSZ; ulimit -f ${kb}; exec "$0" "$1" forget`, join(TESTKIT, '../eiscloud-writes'), dir]).toString();
+  assert.equal(run(1000).trim(), 'All');
+  for (const [name, body] of bytes(dir)) assert.ok(!body.includes('SECRET') && !body.includes(key), name);
+  const again = new RustStore(dir);
+  assert.deepEqual([...again.rows('meta'), ...again.rows('outbox')], []);
+  again.close();
+  w.end();
+});
+
+test('同じプロセスで2回開いても、はじめの接続のロックは残る', async () => {
+  const w = new World();
+  const { d, store, dir } = await onDisk(w, w.person('one'));
+  const again = new RustStore(dir);
+  // 使っている接続があれば、ほかのプロセスは、追記して書く形をやめられない
+  const other = new DatabaseSync(join(dir, 'cloud.db'));
+  assert.throws(() => other.exec('PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = DELETE'), /locked/);
+  other.close();
+  again.close();
+  d.cloud.close();
+  store.close();
+  w.end();
+});
+
+test('はじめて開くときに、ほかのプロセスが作っている最中なら、待つ', async () => {
+  const w = new World();
+  const dir = w.file();
+  mkdirSync(dir, { mode: 0o700 });
+  writeFileSync(join(dir, 'cloud.db'), '', { mode: 0o600 });
+  const other = new DatabaseSync(join(dir, 'cloud.db'));
+  other.exec('BEGIN IMMEDIATE');
+  const child = spawn(join(TESTKIT, '../eiscloud-writes'), [dir, '1'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const ended = new Promise((done) => child.on('close', done));
+  await new Promise((done) => setTimeout(done, 1000));
+  other.exec('ROLLBACK');
+  other.close();
+  assert.equal(await ended, 0);
+  w.end();
+});
+
+test('結果や行のない返事は、おかしな返事として1回でやめる', async () => {
+  const w = new World();
+  const { d } = await onDisk(w, w.person('one'));
+  await d.create('notes', 'private');
+  const call = w.call.bind(w);
+  for (const missing of ['results', 'rows']) {
+    let calls = 0;
+    w.call = (path, key, body) => {
+      const res = call(path, key, body);
+      // 止まらないときも、試験は終わるようにする
+      if (++calls < 20) delete (res.body as Record<string, unknown>)[missing];
+      return res;
+    };
+    assert.deepEqual([await d.cloud.sync(), calls], ['error', 1], missing);
+  }
+  w.call = call;
+  assert.equal(await d.cloud.sync(), 'ok');
+  w.end();
+});
+
+test('はじめから受け取り直すとき、印だけを書き、中身は書き直さない', async () => {
+  const w = new World();
+  const { d, dir, store } = await onDisk(w, w.person('one'));
+  const g = await d.create('notes', 'private');
+  await d.sync();
+  const saved = w.backup();
+  for (let i = 0; i < 10; i++) await d.cloud.write((t) => { for (let j = 0; j < 20; j++) t.put(g, `i${i}-${j}`, 'x'.repeat(50_000)); });
+  await d.sync();
+  w.restore(saved);
+  assert.ok(store.sql('PRAGMA wal_checkpoint(TRUNCATE)'));
+  let most = 0;
+  d.cloud.onChange(() => (most = Math.max(most, statSync(join(dir, 'cloud.db-wal')).size)));
+  await d.sync();
+  assert.ok(most > 0 && most < 8 << 20, `${most}`); // 中身は、全部で 10MB
+  assert.equal(Object.keys(await d.view()).length, 200);
+  w.end();
+});
+
+test('送信待ちが多いまま画面を読んでも、中身を一時ファイルに書かない', async () => {
+  const w = new World();
+  const { d } = await onDisk(w, w.person('one'));
+  const g = await d.create('notes', 'private');
+  for (let i = 0; i < 90; i++) await d.put(g, `i${i}`, `${i}`.padEnd(100_000, '.'));
+  const before = statSync(TEMP, { bigint: true }).mtimeNs;
+  assert.equal(Object.keys(await d.view()).length, 90);
+  assert.equal(statSync(TEMP, { bigint: true }).mtimeNs, before);
+  w.end();
+});
+
+test('送れなかった分は、1つずつ読む', async () => {
+  const w = new World();
+  const dir = w.file();
+  const store = new RustStore(dir);
+  const data = 'x'.repeat(1_000_000);
+  const row = { kind: 'put', service: 'notes', group: 'g', data, scope: 'private', reason: 'scope_changed', wroteAt: 0 };
+  store.load(JSON.stringify({ held: Array.from({ length: 100 }, (_, i) => ({ k: `k${i}`, id: `i${i}`, ...row })) }));
+  store.close();
+  const child = spawn(join(TESTKIT, '../eiscloud-writes'), [dir, 'held'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const ended = new Promise((done) => child.on('close', done));
+  const size = await new Promise((done) => child.stdout.once('data', (b: Buffer) => done(Number(b.toString()))));
+  const rss = Number(execFileSync('ps', ['-o', 'rss=', '-p', `${child.pid}`]).toString()) / 1024;
+  child.stdin.end();
+  assert.deepEqual([size, await ended], [100 * 1_000_002, 0]);
+  assert.ok(rss < 40, `${rss}MB`);
   w.end();
 });
 

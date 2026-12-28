@@ -122,8 +122,8 @@ impl Cloud {
         }
         let mut part = Part::new();
         // 受け取りの途中で、まとまりだけが新しいと、この件が「家族」になる前のものか分からない
-        let sql = "SELECT i.group_id, i.id, i.deleted, i.data, i.ver, i.was, i.stamp, i.rev, i.born, i.known, g.mark = i.mark AND g.scope = 'family'
-                   FROM items i JOIN groups g ON g.k = i.group_id
+        let sql = "SELECT i.group_id, i.id, i.deleted, c.data, i.ver, i.was, i.stamp, i.rev, i.born, i.known, g.mark = i.mark AND g.scope = 'family'
+                   FROM items i JOIN contents c USING (n) JOIN groups g ON g.k = i.group_id
                    WHERE (i.group_id, i.id) > (?, ?) ORDER BY i.group_id, i.id";
         tx.each(sql, [&after.0, &after.1], |r| {
             let (group, id, deleted): (String, String, bool) = (r.get(0)?, r.get(1)?, r.get(2)?);
@@ -185,7 +185,7 @@ fn keep(tx: &Tx<'_>, stuck: &Stuck) -> Result<()> {
     for StuckItem { group, id, scope, reason } in &stuck.items {
         tx.run(
             "INSERT OR REPLACE INTO held
-             SELECT 'r-' || i.ver, 'put', g.service, i.group_id, i.id, i.data, ?, ?, i.stamp FROM items i JOIN groups g ON g.k = i.group_id
+             SELECT 'r-' || i.ver, 'put', g.service, i.group_id, i.id, c.data, ?, ?, i.stamp FROM items i JOIN contents c USING (n) JOIN groups g ON g.k = i.group_id
              WHERE i.group_id = ? AND i.id = ?",
             params![scope.as_str(), reason.as_str(), group, id],
         )?;
