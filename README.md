@@ -170,6 +170,9 @@ const memo = await cloud.write((w) => {
   return g;
 });
 await cloud.write((w) => w.share(memo, 'family'));
+// 見ていた版のままなら書く。ほかの端末の変更が先に届いていたら、code が 'changed' の失敗になる
+const seen = await cloud.item(memo, 'line1');
+if (seen.state === 'here') await cloud.write((w) => w.putIf(memo, 'line1', { ...seen.item.data as object, text: '牛乳 2本' }, seen.item.ver));
 const lines = await cloud.items('notes', memo);
 ```
 
@@ -214,7 +217,7 @@ npm run test:long -- --small 4         # 小さな場面を、4手までの全�
 npm run test:long -- --small 3 --rebuild  # 控えなしの作り直しも混ぜる
 npm run test:long -- --small 3 --client rust  # Rust 版の端末で調べる（mix なら混ぜる）。--seed が同じなら、どの版でも、通り数も手数も同じになる
 npm run test:big                       # 2GB のファイルを送り、受け取り、控えて戻し、速さとメモリを測る（空きが 7GB ほど要る）
-npm run test:big-client                # Rust 版の端末で、10万件と 2GB のファイルを送り、受け取り、速さとメモリを測る（空きが 13GB ほど要る。Mac でも動く）
+npm run test:big-client                # Rust 版の端末で、10万件と 2GB のファイルを送り、受け取り、速さとメモリを測る（空きが 15GB ほど要る。Mac でも動く）
 ```
 
 開発には Node 24 も要る。テストは TypeScript で書き、本物のサーバーを動かすものと、試験用の実行ファイル（`testkit/`）でサーバーの中を直接呼ぶものがある。`test/install.sh` は、`deploy/` の手順で機械に本当に置くので、CI だけで動かす。`testkit/` は、時刻と乱数を決めたり、控えから戻したりするためのもので、`eiscloud` には入らない。

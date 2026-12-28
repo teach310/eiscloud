@@ -265,7 +265,7 @@ impl Play {
                     std::fs::write(&path, bytes(1)).expect("書く");
                     let added = it.add_placed(&group, &path).await.expect("渡す");
                     assert!((added.size, added.hash.as_str()) == (100_000, FILES[1].0) && !path.exists(), "種 {seed}");
-                    let put = |w: &mut Writer<'_>| w.put(&group, &added.id, "1", &[added.id.clone()]);
+                    let put = |w: &mut Writer<'_>| w.put(&group, &added.id, "1", std::slice::from_ref(&added.id));
                     it.write(put).await.expect("書く");
                 });
                 self.tasks.push(Task { cloud, work });
