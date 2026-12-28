@@ -135,6 +135,14 @@ pub fn file_key(group: Option<String>, id: Option<String>) -> Option<Key> {
     Some(Key { group: group.filter(|g| is_group_id(g))?, id: id.filter(|i| is_file_id(i))? })
 }
 
+/// Authorization ヘッダーの鍵だけで決める。Tailscale などが付ける名乗りのヘッダーは見ない
+pub fn caller(db: &Db, authorization: Option<&str>) -> Result<Option<Caller>> {
+    let key = authorization
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|k| k.len() == 43 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+    key.map_or(Ok(None), |key| accounts::authenticate(db, key))
+}
+
 pub struct App {
     pub db: Db,
     outside: Box<dyn Outside>,
@@ -166,12 +174,8 @@ impl App {
         &*self.outside
     }
 
-    /// Authorization ヘッダーの鍵だけで決める。Tailscale などが付ける名乗りのヘッダーは見ない
     pub fn caller(&self, authorization: Option<&str>) -> Result<Option<Caller>> {
-        let key = authorization
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .filter(|k| k.len() == 43 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
-        key.map_or(Ok(None), |key| accounts::authenticate(&self.db, key))
+        caller(&self.db, authorization)
     }
 
     /// 本文を読み切ったあとの、リクエスト1つ。登録だけは鍵がなくてよい

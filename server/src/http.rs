@@ -18,19 +18,20 @@ use hyper::{Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, Semaphore, mpsc, watch};
-use tokio::task::spawn_blocking;
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::{spawn_blocking, yield_now};
 use tokio::time::{interval, sleep, timeout};
 
 use crate::accounts::Caller;
-use crate::app::{App, FILE_FINISH, FILE_GET, FILE_PART, REGISTER, ROUTES, Reply, file_key, tidy};
-use crate::db::{Error, Real};
+use crate::app::{App, FILE_FINISH, FILE_GET, FILE_PART, Next, REGISTER, ROUTES, Reply, caller, file_key, tidy};
+use crate::db::{Db, Error, Real};
 use crate::disk::{Disk, Stopped, alone, alone_now, read_at};
-use crate::files::{Files, Key};
+use crate::files::{Files, Key, Plan};
 use crate::log;
 use crate::net::{Budget, Claim, Patient, counted};
 use crate::protocol::{BODY_BYTES, PART_BYTES, is_hash};
-use crate::worker::{Failed, Worker};
+use crate::seats::{Seat, Seats};
+use crate::worker::{Failed, Lane, Worker};
 
 const SWEEP: Duration = Duration::from_secs(60 * 60);
 const REGISTER_BYTES: usize = 4096;
@@ -44,7 +45,6 @@ const REGISTERING: Duration = Duration::from_secs(60);
 const CLOSING: Duration = Duration::from_secs(5);
 /// 見出し全部の大きさの上限。1つの接続が使うメモリの上限にもなる
 const HEADER_BYTES: usize = 16 * 1024;
-const MAX_CONNECTIONS: usize = 200;
 /// OS が持つ、送る前の分の大きさ。大きいと、遅い相手が読んでいるのに「少しも読まない」に見える
 const SEND_BUFFER: u32 = 256 * 1024;
 /// ディスクに1回で読み書きする量
@@ -54,7 +54,9 @@ const READ_BYTES: i64 = 128 * 1024;
 const RECHECK_BYTES: i64 = PART_BYTES;
 
 struct Server {
-    worker: Worker,
+    worker: Worker<App>,
+    /// 鍵を確かめるだけの、読むだけのスレッド。重い仕事の間も、鍵のない相手をすぐに断り、登録済みの端末をすぐに席へ通す
+    keys: Worker<Db>,
     /// このサーバーの目印
     id: String,
     disk: Arc<Disk>,
@@ -85,21 +87,32 @@ impl<T: Send + 'static> Drop for Aside<T> {
 impl Server {
     async fn tidy(&self) -> Result<(), Failed> {
         let _one = self.tidying.lock().await;
-        if self.worker.run(|app| app.dropping()).await? {
+        if self.worker.run(Lane::Own, |app| app.dropping()).await? {
             // 順番を取れたら、`waiting drop` は途中で止まっている。取れなければ、まだ消している
             let db = self.db.clone();
             let alone = blocking(move || alone_now(&db)).await?.map_err(disk_failed)?;
             if alone.is_some() {
-                self.worker.run(|app| app.take_over()).await?;
+                self.worker.run(Lane::Own, |app| app.take_over()).await?;
             }
         }
-        let (due, now) = self.worker.run(|app| Ok((app.due()?, app.now()))).await?;
+        let (due, now) = self.worker.run(Lane::Own, |app| Ok((app.due()?, app.now()))).await?;
         if due.is_empty() {
             return Ok(());
         }
         let disk = self.disk.clone();
         let (gone, kept) = blocking(move || tidy(&disk, due, now)).await?;
-        self.worker.run(move |app| app.removed(&gone, &kept)).await
+        self.worker.run(Lane::Own, move |app| app.removed(&gone, &kept)).await
+    }
+    /// 変更を入れたあと、返事の前に、ディスクですること。now は、変更を入れた時刻
+    async fn settle(&self, reply: Reply, now: i64) -> Result<Reply, Failed> {
+        if !reply.used.is_empty() {
+            let (disk, used) = (self.disk.clone(), reply.used.clone());
+            blocking(move || used.iter().try_for_each(|name| disk.touch(name, now))).await?.map_err(disk_failed)?;
+        }
+        if reply.tidy {
+            self.tidy().await?;
+        }
+        Ok(reply)
     }
 }
 
@@ -174,7 +187,7 @@ impl From<Reply> for Answer {
 }
 
 /// 本文を最後まで読んだら、read を true にする
-async fn respond(server: &Arc<Server>, req: &mut Request<Incoming>, read: &mut bool) -> Result<Answer, Failed> {
+async fn respond(server: &Arc<Server>, seat: &Arc<Seat>, req: &mut Request<Incoming>, read: &mut bool) -> Result<Answer, Failed> {
     if req.version() == Version::HTTP_11 && !req.headers().contains_key(HOST) {
         return Ok(Reply::new(400, String::new()).into());
     }
@@ -184,6 +197,7 @@ async fn respond(server: &Arc<Server>, req: &mut Request<Incoming>, read: &mut b
     let post = req.method() == Method::POST;
 
     if post && route == REGISTER {
+        seat.unknown();
         let body = match timeout(REGISTERING, read_all(req.body_mut(), declared, REGISTER_BYTES, None)).await {
             Ok(Ok(body)) => body,
             Err(_) | Ok(Err(Unread::Slow)) => return Ok(Reply::new(408, String::new()).into()),
@@ -191,11 +205,17 @@ async fn respond(server: &Arc<Server>, req: &mut Request<Incoming>, read: &mut b
             Ok(Err(_)) => return Ok(Reply::unauthorized().into()),
         };
         *read = true;
-        return Ok(server.worker.run(move |app| app.respond(&route, None, &body)).await?.into());
+        return Ok(server.worker.run(Lane::New, move |app| app.respond(&route, None, &body)).await?.into());
     }
 
     let key = authorization.clone();
-    let Some(me) = server.worker.run(move |app| app.caller(key.as_deref())).await? else { return Ok(Reply::unauthorized().into()) };
+    let Some(me) = server.keys.run(Lane::Own, move |db| caller(db, key.as_deref())).await? else {
+        seat.unknown();
+        return Ok(Reply::unauthorized().into());
+    };
+    if !seat.known(&me.person) {
+        return Ok(Reply::error(503, "busy").into());
+    }
     if req.method() == Method::GET && route == FILE_GET {
         return send_file(server, &me, req.headers(), authorization).await;
     }
@@ -216,20 +236,33 @@ async fn respond(server: &Arc<Server>, req: &mut Request<Incoming>, read: &mut b
         Err(Unread::Busy) => return Ok(Reply::error(503, "busy").into()),
         Err(Unread::Broken) => Vec::new(),
     };
+    // 相手が切ると、まだ始めていない仕事は、本文と席ごと消える。始めた仕事は、ディスクですることまで済ませ、席もそれまで持つ
+    let (lane, held, desk) = (Lane::Person(me.person.clone()), seat.clone(), server.clone());
     let reply = if route == FILE_FINISH {
-        finish(server, authorization, body).await?
+        let start = move |app: &mut App| {
+            let _claim = claim;
+            Ok((app.finish_start(authorization.as_deref(), &body)?, app.now()))
+        };
+        let then = async move |(planned, now): (Next<Plan>, i64)| {
+            let _held = held;
+            let reply = match planned {
+                Ok(plan) => finish(&desk, plan, now).await?,
+                Err(reply) => reply,
+            };
+            desk.settle(reply, now).await
+        };
+        server.worker.run_then(lane, start, then).await?
     } else {
-        server.worker.run(move |app| app.respond(&route, authorization.as_deref(), &body)).await?
+        let work = move |app: &mut App| {
+            let _claim = claim;
+            Ok((app.respond(&route, authorization.as_deref(), &body)?, app.now()))
+        };
+        let then = async move |(reply, now): (Reply, i64)| {
+            let _held = held;
+            desk.settle(reply, now).await
+        };
+        server.worker.run_then(lane, work, then).await?
     };
-    drop(claim);
-    if !reply.used.is_empty() {
-        let (disk, used) = (server.disk.clone(), reply.used.clone());
-        let now = server.worker.run(|app| Ok(app.now())).await?;
-        blocking(move || used.iter().try_for_each(|name| disk.touch(name, now))).await?.map_err(disk_failed)?;
-    }
-    if reply.tidy {
-        server.tidy().await?;
-    }
     // 変更はもう入っている。返事だけを断っても、端末が同じものを送り直せば、同じ結果になる
     let mut claim = server.budget.claim(&me);
     if !claim.grow(reply.body.len()) {
@@ -258,8 +291,9 @@ async fn receive_part(
     let Some(turn) = blocking(move || disk.turn(name)).await? else { return Ok(Reply::busy()) };
     let turn = Aside(Some(turn));
     let expected = hash.clone();
-    let (n, name, offset) = match server.worker.run(move |app| app.part_start(authorization.as_deref(), &key, part, len, &expected)).await?
-    {
+    let lane = Lane::Person(me.person.clone());
+    let begun = server.worker.run(lane.clone(), move |app| app.part_start(authorization.as_deref(), &key, part, len, &expected));
+    let (n, name, offset) = match begun.await? {
         Ok(place) => place,
         Err(reply) => return Ok(reply),
     };
@@ -321,19 +355,14 @@ async fn receive_part(
         Ok(turn) => Aside(Some(turn)),
         Err(e) => return stopped(e),
     };
-    server.worker.run(move |app| app.part_done(n, part, &hash)).await
+    server.worker.run(lane, move |app| app.part_done(n, part, &hash)).await
 }
 
 /// 全部届いたファイルを「預かった」にする
-async fn finish(server: &Arc<Server>, authorization: Option<String>, body: Vec<u8>) -> Result<Reply, Failed> {
-    let planned = server.worker.run(move |app| Ok(app.finish_start(authorization.as_deref(), &body)?.map(|plan| (plan, app.now()))));
-    let (plan, now) = match planned.await? {
-        Ok(planned) => planned,
-        Err(reply) => return Ok(reply),
-    };
+async fn finish(server: &Server, plan: Plan, now: i64) -> Result<Reply, Failed> {
     let (disk, moving) = (server.disk.clone(), plan.clone());
     let moved = blocking(move || disk.complete(&moving.from, &moving.to, moving.size, now)).await?.map_err(disk_failed)?;
-    server.worker.run(move |app| app.finish_done(&plan, moved)).await
+    server.worker.run(Lane::Own, move |app| app.finish_done(&plan, moved)).await
 }
 
 // ---- ファイルを渡す ----
@@ -366,7 +395,7 @@ fn range(header: Option<&str>, size: i64) -> Result<Option<(i64, i64)>, ()> {
 
 async fn send_file(server: &Arc<Server>, me: &Caller, headers: &HeaderMap, authorization: Option<String>) -> Result<Answer, Failed> {
     let Some((key, hash)) = file_headers(headers) else { return Ok(Reply::not_found().into()) };
-    let look = Look { key, hash, authorization };
+    let look = Look { key, hash, authorization, lane: Lane::Person(me.person.clone()) };
     let found = match look.look(server).await? {
         Ok(found) => found,
         Err(reply) => return Ok(reply.into()),
@@ -416,11 +445,12 @@ struct Look {
     key: Key,
     hash: String,
     authorization: Option<String>,
+    lane: Lane,
 }
 impl Look {
-    async fn look(&self, server: &Server) -> Result<crate::app::Next<crate::files::Found>, Failed> {
+    async fn look(&self, server: &Server) -> Result<Next<crate::files::Found>, Failed> {
         let (key, hash, authorization) = (self.key.clone(), self.hash.clone(), self.authorization.clone());
-        server.worker.run(move |app| app.file(authorization.as_deref(), &key, &hash)).await
+        server.worker.run(self.lane.clone(), move |app| app.file(authorization.as_deref(), &key, &hash)).await
     }
 }
 /// 相手が読む速さに合わせて、少しずつ読む。相手が切ると、送り先がなくなって終わる
@@ -438,7 +468,11 @@ async fn read_file(
     while at < to {
         if at - checked >= RECHECK_BYTES {
             // 渡している間に「自分だけ」に戻したか、端末を外した
-            if !matches!(look.look(&server).await, Ok(Ok(_))) {
+            let seen = tokio::select! {
+                seen = look.look(&server) => seen,
+                () = chunks.closed() => return,
+            };
+            if !matches!(seen, Ok(Ok(_))) {
                 let _ = chunks.send(Err(io::ErrorKind::PermissionDenied.into())).await;
                 return;
             }
@@ -507,10 +541,10 @@ async fn discard(mut body: Incoming) {
     .await;
 }
 
-async fn serve(server: Arc<Server>, mut req: Request<Incoming>) -> Result<Response<Outgoing>, Infallible> {
+async fn serve(server: Arc<Server>, seat: Arc<Seat>, mut req: Request<Incoming>) -> Result<Response<Outgoing>, Infallible> {
     let started = Instant::now();
     let mut read = req.body().is_end_stream();
-    let answer = respond(&server, &mut req, &mut read).await.unwrap_or_else(|Failed(kind)| {
+    let answer = respond(&server, &seat, &mut req, &mut read).await.unwrap_or_else(|Failed(kind)| {
         log::error(&kind);
         Reply::internal().into()
     });
@@ -532,7 +566,7 @@ async fn serve(server: Arc<Server>, mut req: Request<Incoming>) -> Result<Respon
         Answer::File { body, status, headers } => (status, body, headers),
     };
     if status == 507 {
-        match server.worker.run(|app| Ok((app.used()?, app.waiting()?))).await {
+        match server.worker.run(Lane::Own, |app| Ok((app.used()?, app.waiting()?))).await {
             Ok(((used, limit), waiting)) => log::full(used, limit, &waiting),
             Err(Failed(kind)) => log::error(&kind),
         }
@@ -557,19 +591,21 @@ async fn serve(server: Arc<Server>, mut req: Request<Incoming>) -> Result<Respon
     Ok(res)
 }
 
-async fn connection(stream: TcpStream, server: Arc<Server>, mut stop: watch::Receiver<bool>) {
+/// leave が返ったら、席はもうほかの接続に渡っている
+async fn connection(stream: TcpStream, server: Arc<Server>, seat: Seat, leave: oneshot::Receiver<()>, mut stop: watch::Receiver<bool>) {
     let _ = stream.set_nodelay(true);
-    let service = service_fn(|req| serve(server.clone(), req));
+    let seat = Arc::new(seat);
+    // 相手が切ったことには、返事を待つ間も気づく（half_close を使わない）。待っている仕事は、列から消える
+    let service = service_fn(|req| serve(server.clone(), seat.clone(), req));
     let conn = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADERS)
         .max_buf_size(HEADER_BYTES)
-        // これだけを外さない。外すと、切れた接続の席が仕事の終わる前に返り、本文を持った仕事が待ち行列にたまり続ける
-        .half_close(true)
         .serve_connection(TokioIo::new(Patient::new(stream)), service);
     tokio::pin!(conn);
     tokio::select! {
         _ = conn.as_mut() => return,
+        _ = leave => return,
         _ = stop.changed() => conn.as_mut().graceful_shutdown(),
     }
     let _ = conn.await;
@@ -599,20 +635,23 @@ pub async fn run(db: String, files: Files, host: &str, port: u16, stop: impl Fut
     let listener = listen(host, port).await.map_err(|e| format!("待ち受けられません（{:?}）", e.kind()))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let path = db.clone();
-    let (worker, thread) = Worker::start(move || {
+    let (worker, thread) = Worker::start("db", move || {
         let _alone = alone(&path, log::waiting)?;
         App::open(&path, files, Box::new(Real))
     })
     .map_err(|e| e.to_string())?;
     let worker = worker.map_err(|e| format!("データベースを開けません（{}）", e.kind()))?;
+    let path = db.clone();
+    let (keys, keys_thread) = Worker::start("keys", move || Db::open_reader(&path)).map_err(|e| e.to_string())?;
+    let keys = keys.map_err(|e| format!("データベースを開けません（{}）", e.kind()))?;
     let failed = |Failed(kind)| format!("データベースを使えません（{kind}）");
-    let (disk, id) = worker.run(|app| Ok((app.disk.clone(), app.room.id().to_owned()))).await.map_err(failed)?;
-    let server = Arc::new(Server { worker, id, disk, db, budget: Budget::default(), tidying: Mutex::default() });
+    let (disk, id) = worker.run(Lane::Own, |app| Ok((app.disk.clone(), app.room.id().to_owned()))).await.map_err(failed)?;
+    let server = Arc::new(Server { worker, keys, id, disk, db, budget: Budget::default(), tidying: Mutex::default() });
     server.tidy().await.map_err(failed)?;
     log::listening(port);
 
     let (stopping, stopped) = watch::channel(false);
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let (seats, mut closed) = Seats::new();
     let accept = async {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -621,12 +660,10 @@ pub async fn run(db: String, files: Files, host: &str, port: u16, stop: impl Fut
                 continue;
             };
             // 接続が終わると、panic した場合も、席が返る
-            let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
-            let (server, stopped) = (server.clone(), stopped.clone());
-            tokio::spawn(async move {
-                connection(stream, server, stopped).await;
-                drop(slot);
-            });
+            let (seat, leave) = seats.sit();
+            tokio::spawn(connection(stream, server.clone(), seat, leave, stopped.clone()));
+            // まとめて来ても、来た接続が鍵を見せる番を、先に回す。見せる前に、次の接続に席を取られないように
+            yield_now().await;
         }
     };
     let sweep = async {
@@ -635,7 +672,7 @@ pub async fn run(db: String, files: Files, host: &str, port: u16, stop: impl Fut
         loop {
             every.tick().await;
             let swept = async {
-                server.worker.run(|app| app.sweep()).await?;
+                server.worker.run(Lane::Own, |app| app.sweep()).await?;
                 server.tidy().await
             };
             if let Err(Failed(kind)) = swept.await {
@@ -651,9 +688,13 @@ pub async fn run(db: String, files: Files, host: &str, port: u16, stop: impl Fut
 
     drop(listener);
     let _ = stopping.send(true);
-    let _ = timeout(CLOSING, slots.acquire_many(MAX_CONNECTIONS as u32)).await;
-    // 残った接続が server を持っていなければ、データベースを閉じ終えるまで待つ
-    if Arc::into_inner(server).is_some() {
+    drop(seats);
+    let _ = timeout(CLOSING, closed.recv()).await;
+    // 残った接続が server を持っていなければ、データベースを閉じ終えるまで待つ。書く側を、あとに閉じる
+    if let Some(Server { worker, keys, .. }) = Arc::into_inner(server) {
+        drop(keys);
+        let _ = keys_thread.join();
+        drop(worker);
         let _ = thread.join();
     }
     Ok(())

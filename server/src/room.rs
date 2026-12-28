@@ -1,6 +1,6 @@
 //! データの部屋。1件ずつ預かり、変わった分だけ配る。決まりは docs/design.md にある
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -19,6 +19,8 @@ use crate::protocol::{
 /// 受け取り済みの印を残す長さ。端末の最後の送信分は、これを過ぎても消さない
 const OPS_KEEP_MS: i64 = 400 * 24 * 60 * 60 * 1000;
 const HISTORY_ROWS: i64 = 100;
+/// 1回の同期で、共有の切り替えのために見る、書き直す件の数。超えたら、そこまでの結果だけを返す
+const SHARE_ROWS: i64 = 20_000;
 /// 返事に付ける、ファイル1つ分の大きさの目安
 const FILE_ROW: usize = 160;
 
@@ -389,6 +391,8 @@ struct Work<'a> {
     files: Desk<'a>,
     /// この処理で、使われ始めたファイル（files の n）
     used: RefCell<Vec<i64>>,
+    /// この処理で、共有の切り替えのために見た件と、書き直した件の数
+    rows: Cell<i64>,
 }
 /// 処理の結果。used は「最後に使われた時」をディスクに残す、ファイルの名前
 pub struct Done {
@@ -434,7 +438,7 @@ impl Room {
         work.parse_token(token).map_or(Ok(false), |t| Ok(!work.is_intact(&t)?))
     }
     fn begin<'a>(&'a self, files: Desk<'a>, me: &'a Caller) -> Work<'a> {
-        Work { room: self, db: files.db, now: files.outside.now(), me, files, used: RefCell::default() }
+        Work { room: self, db: files.db, now: files.outside.now(), me, files, used: RefCell::default(), rows: Cell::default() }
     }
     fn work(&self, files: Desk<'_>, me: &Caller, run: impl FnOnce(&Work<'_>) -> Result<Option<String>>) -> Result<Done> {
         files.db.tx(|| {
@@ -603,16 +607,20 @@ impl Work<'_> {
         if scope == g.scope || scope == Scope::Private {
             return Ok(());
         }
-        let live: Vec<String> =
-            self.db.all("SELECT id FROM items WHERE group_id = ? AND deleted = 0 ORDER BY born", [&g.id], |r| r.get(0))?;
         // 負けた版があると rev と seq が進んでいるので、rev は振り直し、順番は、家族にも見える born で決める。
         // そうしないと、「自分だけ」の間にどの件で負けたかが、家族に分かる
-        for id in live {
-            self.db.run("UPDATE items SET seq = ?1, rev = ?1, fam = 1 WHERE group_id = ?2 AND id = ?3", params![self.next()?, g.id, id])?;
-        }
+        let count = self.db.run(
+            "UPDATE items SET seq = ?1 + n, rev = ?1 + n, fam = 1
+             FROM (SELECT rowid AS at, row_number() OVER (ORDER BY born) AS n FROM items WHERE group_id = ?2 AND deleted = 0)
+             WHERE items.rowid = at",
+            params![self.seq()?, g.id],
+        )?;
+        let count = i64::try_from(count).unwrap_or(MAX_SAFE);
+        self.db.run("UPDATE meta SET value = value + ? WHERE key = 'seq'", [count])?;
+        self.worked(count);
         // 家族の端末は丸ごと受け取り直すので、前に消した件を知らせなくてよい。
         // 「自分だけ」の間に消した件だけを隠すと、隠したことが分かるので、全部を同じに隠す
-        self.db.run("UPDATE items SET fam = 0 WHERE group_id = ? AND deleted = 1", [&g.id])?;
+        self.db.run("UPDATE items SET fam = 0 WHERE group_id = ? AND deleted = 1 AND fam = 1", [&g.id])?;
         Ok(())
     }
 
@@ -621,7 +629,11 @@ impl Work<'_> {
         let shown: HashSet<&str> = shown.iter().map(String::as_str).collect();
         let live: Vec<String> =
             self.db.all("SELECT ver FROM items WHERE group_id = ? AND deleted = 0 AND fam = 0", [&g.id], |r| r.get(0))?;
+        self.worked(i64::try_from(live.len()).unwrap_or(MAX_SAFE));
         Ok(live.iter().any(|ver| !shown.contains(ver.as_str())))
+    }
+    fn worked(&self, rows: i64) {
+        self.rows.set(self.rows.get().saturating_add(rows));
     }
 
     // ---- 端末からの変更 ----
@@ -926,6 +938,11 @@ impl Work<'_> {
                     .run("INSERT OR REPLACE INTO ops VALUES (?, ?, ?, ?, ?)", params![device, op.uid, batch, self.now, status.as_str()])?;
             }
             out.push(status);
+            // 大きなまとまりの切り替えを並べて、ほかの人を待たせない。残りは、端末がもう一度送る。
+            // 切り替えそのものは分けないので、途中までが見えることはない
+            if self.rows.get() >= SHARE_ROWS {
+                break;
+            }
         }
         Ok(out)
     }
