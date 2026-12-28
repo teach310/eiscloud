@@ -1408,3 +1408,42 @@ test('受け取っている間にまとまりが見えなくなったら、端�
     w.end();
   }
 });
+
+test('入れ直したファイルをまだ送っていないとき、元のファイルを受け取り直して途中でやめても、入れ直したほうの中身は残る', async () => {
+  const { w, phone, mac } = await family();
+  const g = await phone.create('things', 'private');
+  const text = 'a'.repeat(60);
+  const id = await attach(phone, g, 'a', text);
+  await send(phone);
+  const small = await w.device(phone.person, { store: w.store(100) });
+  await small.sync();
+  assert.equal(await open(small, g, id), text);
+  small.offline = true;
+  await small.cloud.write((x) => x.put(g, 'b', 'もう1つの件でも使う', [id]));
+  await phone.share(g, 'family');
+  await phone.sync();
+  small.offline = false;
+  await small.sync();
+  const [h] = await small.cloud.held();
+  small.offline = true;
+  const fresh = await small.cloud.saveHeldAsNew(h!.k, (_, ids) => [...ids.values()]);
+  const mine = (await small.cloud.files(fresh))[0]!;
+  // 置き場を空けるために、元のほうの記録が捨てられる
+  await assert.rejects(small.cloud.addFile(fresh, blob('b'.repeat(50))), code('device_full'));
+  assert.deepEqual((await small.cloud.files()).map((f) => f.group), [fresh]);
+  small.offline = false;
+  const { half } = halfway(small);
+  const stop = new AbortController();
+  const opening = small.cloud.openFile(g, id, { signal: stop.signal });
+  await half;
+  stop.abort();
+  await assert.rejects(opening, code('offline'));
+  await phone.cloud.write((x) => x.remove(g, 'a'));
+  await phone.sync();
+  assert.equal(await open(small, fresh, mine.id), text);
+  assert.equal(await small.cloud.sendFiles(), 'ok');
+  assert.deepEqual(await small.cloud.held(), []);
+  await mac.sync();
+  assert.equal(await open(mac, fresh, mine.id), text);
+  w.end();
+});

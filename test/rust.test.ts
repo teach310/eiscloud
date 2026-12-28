@@ -213,6 +213,57 @@ test('別の接続が書いていて全部消せなかったら、取ってお�
   w.end();
 });
 
+test('中身をいまは読めないだけなら、まだ送っていないファイルを消さず、ほかを先に送り、読めるようになったら送る', { skip: process.getuid?.() === 0 && '管理者は、いつでも読める' }, async () => {
+  const w = new World();
+  const { d, store, dir } = await onDisk(w, w.person('one'));
+  const g = await d.create('notes', 'private');
+  const ids: string[] = [];
+  for (const text of ['one', 'two', 'three']) {
+    ids.push(await d.cloud.addFile(g, new Blob([text])));
+    await d.cloud.write((x) => x.put(g, text, text, [ids.at(-1)!]));
+  }
+  const bodies = () => store.rows('files').map((r) => join(dir, 'bodies', String(r['body'])));
+  const first = store.rows('files').sort((a, b) => (String(a['id']) < String(b['id']) ? -1 : 1))[0]!;
+  const path = join(dir, 'bodies', String(first['body']));
+  chmodSync(path, 0);
+  assert.equal(await d.cloud.sendFiles(), 'error');
+  assert.equal(bodies().length, 3);
+  assert.deepEqual(readdirSync(join(dir, 'bodies')).length, 3);
+  assert.deepEqual((await d.cloud.files()).filter((f) => f.state !== 'here').map((f) => f.id), [first['id']]);
+  await assert.rejects(d.cloud.openFile(g, String(first['id'])), code('local'));
+  const again = await restart(d, dir);
+  assert.deepEqual(readdirSync(join(dir, 'bodies')).length, 3);
+  chmodSync(path, 0o600);
+  assert.equal(await again.d.cloud.sendFiles(), 'ok');
+  assert.deepEqual([await again.d.cloud.pendingCount(), await again.d.cloud.held()], [0, []]);
+  const other = await w.device(d.person);
+  await other.sync();
+  const texts = await Promise.all(ids.map(async (id) => (await other.cloud.openFile(g, id)).text()));
+  assert.deepEqual(texts, ['one', 'two', 'three']);
+  again.store.close();
+  w.end();
+});
+
+test('置き場に消せないものがあっても、足すのも、受け取るのも続ける。全部消したとは言わない', async () => {
+  const w = new World();
+  const { d, store, dir } = await onDisk(w, w.person('one'));
+  const g = await d.create('notes', 'private');
+  mkdirSync(join(dir, 'bodies', '0'.repeat(32)), { recursive: true });
+  const id = await d.cloud.addFile(g, new Blob(['text']));
+  await d.cloud.write((x) => x.put(g, 'x', 1, [id]));
+  await assert.rejects(d.cloud.addFile('f'.repeat(32), new Blob(['x'])), code('not_found'));
+  assert.equal(await d.cloud.sendFiles(), 'ok');
+  // 中身がなくなっていたら、受け取り直す
+  rmSync(join(dir, 'bodies', String(store.rows('files')[0]!['body'])));
+  assert.equal(await (await d.cloud.openFile(g, id)).text(), 'text');
+  assert.equal(await (await d.cloud.openFile(g, id)).text(), 'text');
+  await d.cloud.forget();
+  assert.equal((d.cloud as unknown as RustCloud).erased, false);
+  assert.deepEqual(readdirSync(join(dir, 'bodies')), ['0'.repeat(32)]);
+  store.close();
+  w.end();
+});
+
 test('同じプロセスで2回開いても、はじめの接続のロックは残る', async () => {
   const w = new World();
   const { d, store, dir } = await onDisk(w, w.person('one'));
@@ -491,7 +542,10 @@ test('ファイルを足している最中に強制終了しても、ID を返�
   const dir = w.file();
   const size = 3_000_000;
   let half = 0;
-  for (const ms of [0, 3, 10, 25, 40]) {
+  const rounds: string[] = [];
+  // 足し終えてから次を始めるまでの間に終わることもある。足している途中で終わった回が出るまで、続ける
+  for (let round = 0; round < 5 || (half === 0 && round < 100); round++) {
+    const ms = [0, 3, 10, 25, 40][round % 5]!;
     const said = (await killed([dir, '1000000', String(size)], ms)).split('\n').slice(0, -1).map((line) => line.split(' ') as [string, string]);
     const store = new RustStore({ dir });
     const rows = new Map(store.rows('files').map((r) => [r['id'], r]));
@@ -501,10 +555,12 @@ test('ファイルを足している最中に強制終了しても、ID を返�
       const body = readFileSync(join(dir, 'bodies', String(row!['body'])));
       assert.ok(body.length === size && body.every((b) => b === letter.charCodeAt(0)), `${ms} ミリ秒、${id}：${body.length} バイト`);
     }
-    half += [...rows.values()].filter((r) => r['state'] === 'adding').length;
+    const states = [...rows.values()].map((r) => r['state']);
+    half += states.filter((s) => s === 'adding').length;
+    rounds.push(`${ms} ミリ秒：返したもの ${said.length}、記録 ${states.slice(-3).join('、')}（全部で ${states.length}）、中身 ${readdirSync(join(dir, 'bodies')).length}`);
     store.close();
   }
-  assert.ok(half > 0, 'どれも、書いている最中ではなかった');
+  assert.ok(half > 0, `どれも、足している途中ではなかった\n${rounds.join('\n')}`);
   // 書く件がないまま 7 日たつと、足し終えた分も消える
   const store = new RustStore({ dir });
   const d = new Device(w, 'x', { store });

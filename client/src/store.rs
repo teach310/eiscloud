@@ -177,6 +177,24 @@ impl Store {
     }
 }
 
+/// フォルダの中の名前を、ディスクへ書き切る
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+/// フォルダを、ファイルのようには開けない
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+/// path そのものの名前を、ディスクへ書き切る
+pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
+    match path.parent() {
+        Some(dir) if dir.as_os_str().is_empty() => sync_dir(Path::new(".")),
+        Some(dir) => sync_dir(dir),
+        None => Ok(()),
+    }
+}
 /// 本人だけのフォルダにする。なければ作る
 #[cfg(unix)]
 fn private_dir(dir: &Path) -> std::io::Result<()> {
@@ -210,8 +228,10 @@ pub(crate) fn private(dir: &Path, name: &str) -> std::io::Result<File> {
 fn private_db(dir: &Path, path: &Path) -> std::io::Result<()> {
     private_dir(dir)?;
     match create(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
-        _ => private_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => private_file(path),
+        Err(e) => Err(e),
+        // 電源が切れても、フォルダごとなくならないように
+        Ok(_) => sync_dir(dir).and_then(|()| sync_parent(dir)),
     }
 }
 /// ないときだけ、本人だけのファイルを作る
