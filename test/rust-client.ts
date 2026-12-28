@@ -16,6 +16,8 @@ let tasks = 0;
 /** 終わりを待っている頼みごと */
 const waiting = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
 const opened = new Map<number, RustCloud>();
+/** 記録を残さない端末の、ファイルの中身を置く所。Linux ではメモリ。ディスクへ書き切るのを、試験のあいだ何万回も待たずに済む */
+const MEMORY = existsSync('/dev/shm') ? '/dev/shm' : tmpdir();
 
 /** TypeScript 版では項目ごと省くものを、同じように省く */
 function tidy(table: Table, row: Row): Row {
@@ -51,7 +53,7 @@ export class RustStore implements Store {
   /** dir を渡すと、記録をディスクに置く。なければ、ファイルの中身だけを置く */
   constructor({ dir, limit = null }: { dir?: string; limit?: number | null } = {}) {
     this.limit = limit;
-    this.#bodies = dir === undefined ? join(tmpdir(), `eiscloud-bodies-${process.pid}-${this.id}`) : join(dir, 'bodies');
+    this.#bodies = dir === undefined ? join(MEMORY, `eiscloud-bodies-${process.pid}-${this.id}`) : join(dir, 'bodies');
     const { error } = JSON.parse(askClient('store', { id: this.id, ...(dir === undefined ? { bodies: this.#bodies } : { dir }) }).text) as { error?: CloudErrorCode };
     if (error) throw new CloudError(error);
     this.#temporary = dir === undefined;
@@ -84,6 +86,8 @@ export class RustStore implements Store {
     });
   }
   close(): void {
+    // 端末が残っていると、試験の世界が、丸ごとメモリに残る
+    for (const cloud of opened.values()) if (cloud.store === this) cloud.kill();
     askClient('closeStore', { id: this.id });
     if (this.#temporary) rmSync(this.#bodies, { recursive: true, force: true });
   }
@@ -150,7 +154,7 @@ export class RustCloud implements Client {
   readonly id = clouds++;
   readonly #o: CloudOptions;
   readonly #random: { state: number } | null;
-  readonly #store: RustStore;
+  readonly store: RustStore;
   readonly #listeners = new Set<() => void>();
   readonly #tasks = new Set<number>();
   #person: string | null = null;
@@ -158,7 +162,7 @@ export class RustCloud implements Client {
   #dead = false;
 
   constructor(store: RustStore, o: CloudOptions, random: { state: number } | null) {
-    this.#store = store;
+    this.store = store;
     this.#o = o;
     this.#random = random;
     opened.set(this.id, this);
@@ -196,7 +200,7 @@ export class RustCloud implements Client {
   #ask(op: string, header: object, body: string): void {
     const r = askClient(op, { id: this.id, now: this.#now(), random: this.#random?.state ?? null, ...header }, body);
     if (this.#random) this.#random.state = r.random;
-    if (this.#store instanceof RustSnapStore) this.#store.touched();
+    if (this.store instanceof RustSnapStore) this.store.touched();
     this.#state(r.text);
   }
   /** 頼まれた通信をして、返事を渡す。失敗したら、届かなかったことにする */
@@ -294,12 +298,12 @@ export class RustCloud implements Client {
   blockedShares: Client['blockedShares'] = (service) => this.#do('blockedShares', { ...(service !== undefined && { service }) });
   resendHeld: Client['resendHeld'] = (key, scope) => this.#do('resendHeld', { key, scope });
   saveHeldAsNew: Client['saveHeldAsNew'] = async (key, fix) => {
-    const held = this.#store.rows('held').find((h) => h['k'] === key) as { group: string; data: unknown; files?: string[] } | undefined;
+    const held = this.store.rows('held').find((h) => h['k'] === key) as { group: string; data: unknown; files?: string[] } | undefined;
     if (!fix || !held) return this.#do('saveHeldAsNew', { key });
     // 新しい ID を先に決めておき、fix が書き直した中身と一緒に渡す。順番は、まとまり、ファイル
     const newId = () => this.#o.newId!();
     const group = newId();
-    const there = new Set(this.#store.rows('files').filter((f) => f['state'] === 'here' || f['state'] === 'unsent').map((f) => f['k']));
+    const there = new Set(this.store.rows('files').filter((f) => f['state'] === 'here' || f['state'] === 'unsent').map((f) => f['k']));
     const ids = new Map((held.files ?? []).map((id) => [id, there.has(`${held.group}/${id}`) ? newId() : null]));
     return this.#do('saveHeldAsNew', { key, ids: [group, ...[...ids.values()].filter((id) => id !== null)], data: JSON.stringify(fix(held.data, ids)) });
   };

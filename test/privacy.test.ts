@@ -745,9 +745,10 @@ test('「自分だけ」の間に消した件の印は、その件を消そう�
 
 /**
  * 家族に見えないものだけが違う2つの世界で、家族が同じことを尋ねたときの、返事の全部。
- * size は、見えないものの大きさ。null なら、そこには何もなく、同じ数の変更が、家族の知らないまとまりに入っている
+ * size は、見えないものの大きさ。null なら、そこには何もなく、同じ数の変更が、家族の知らないまとまりに入っている。
+ * 全部で 1GB ほどになるので、ハッシュと、はじめのところだけを返す
  */
-async function repliesWith(size: number | null, recover = false): Promise<string[]> {
+async function repliesWith(size: number | null, recover = false): Promise<{ hash: string; start: string }[]> {
   const w = new World(random(7));
   const [one, two] = [w.person('one'), w.person('two')];
   const [phone, mac, other] = [await w.device(one), await w.device(one), await w.device(two)];
@@ -837,7 +838,10 @@ async function repliesWith(size: number | null, recover = false): Promise<string
   // 消したことが見えない件に、古い時刻で書く
   for (const id of ['hidden', 'hidden2', 'c', 'nothing']) sync({ ...base(), at: 1, kind: 'put', group: shared, id, scope: 'family', data: 1 });
   await other.sync();
-  const out = w.replies.slice(from).filter((r) => r.person === two).map((r) => `${r.path} ${r.text}`);
+  const out = w.replies.slice(from).filter((r) => r.person === two).map((r) => ({
+    hash: createHash('sha256').update(r.path).update(' ').update(r.text).digest('hex'),
+    start: Buffer.from(`${r.path} ${r.text.slice(0, 300)}`).toString(), // 写して、元の長い文字を残さない
+  }));
   w.end();
   return out;
 }
@@ -848,7 +852,7 @@ test('家族に見えない件があるか、どれだけ大きいかで、家�
     for (const size of sizes) {
       const got = await repliesWith(size, recover);
       assert.equal(got.length, none.length);
-      got.forEach((text, i) => assert.ok(text === none[i], `大きさ ${size}：${i} 番目の返事が違う\n${text.slice(0, 300)}\n${none[i]!.slice(0, 300)}`));
+      got.forEach(({ hash, start }, i) => assert.ok(hash === none[i]!.hash, `大きさ ${size}：${i} 番目の返事が違う\n${start}\n${none[i]!.start}`));
     }
   }
 });
