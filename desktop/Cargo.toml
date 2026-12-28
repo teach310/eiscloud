@@ -1,0 +1,20 @@
+# サーバーとは別の組。ルートの Cargo.toml / Cargo.lock には入れない
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/app-slint", "crates/app-web"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.101"
+publish = false
+
+[workspace.lints.rust]
+# forbid にすると、Slint の窓の定義から作られるコードが通らない。自分のコードに書けば、deny でもエラーになる
+unsafe_code = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

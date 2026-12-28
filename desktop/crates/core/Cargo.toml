@@ -1,0 +1,19 @@
+[package]
+name = "trial-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+notify = "=9.0.1"
+tray-icon = { version = "=0.29.0", default-features = false }
+trash = { version = "=5.4.2", default-features = false }
+auto-launch = "=0.6.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "=3.7.0", features = ["OSX_10_15"] }
+smappservice-rs = "=0.1.3"

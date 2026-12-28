@@ -1,0 +1,14 @@
+[package]
+name = "eisdrive-slint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+trial-core = { path = "../core" }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "unstable-winit-030"] }
+winit = { version = "=0.30.13", default-features = false }

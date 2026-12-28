@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; font: 13px system-ui; }
+  body { margin: 16px; display: grid; gap: 8px; }
+  input { font: inherit; padding: 4px 6px; width: 100%; box-sizing: border-box; }
+  button { justify-self: end; font: inherit; }
+</style>
+<label for="name">この Mac の呼び名</label>
+<input id="name" value="{{name}}" placeholder="例：書斎のパソコン">
+<label for="memo">メモ</label>
+<input id="memo" value="{{memo}}">
+<div id="told"></div>
+<button id="save">保存</button>
+<script>
+  const [name, memo, told] = ['name', 'memo', 'told'].map((id) => document.getElementById(id));
+  const show = () => { told.textContent = `届いた文字：${name.value}／${memo.value}`; };
+  name.oninput = memo.oninput = show;
+  show();
+  document.getElementById('save').onclick = () => {
+    window.ipc.postMessage(`${name.value}\n${memo.value}`);
+    told.textContent = '保存しました';
+  };
+</script>
+</html>
