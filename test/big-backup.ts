@@ -11,7 +11,7 @@ import { parseArgs } from 'node:util';
 import { Cloud } from '../src/client/index.ts';
 import { MemoryStore } from '../src/client/store.ts';
 import { LIMITS } from '../src/shared/protocol.ts';
-import { BIN, cli, kill, serve } from './process.ts';
+import { BIN, children, cli, kill, serve } from './process.ts';
 import { TEST_KEY } from './sealed.ts';
 import type { BackupReport } from './testkit.ts';
 
@@ -21,7 +21,10 @@ const MB = 1e6;
 const base = join(import.meta.dirname, '../target');
 mkdirSync(base, { recursive: true });
 const dir = mkdtempSync(join(base, 'big-'));
-process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
+process.on('exit', () => {
+  for (const c of children) c.kill('SIGKILL'); // 途中で失敗しても、サーバーを残さない
+  rmSync(dir, { recursive: true, force: true });
+});
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => process.exit(1));
 
 /** root は、部分ごとのハッシュをつなげたもののハッシュ */
@@ -108,8 +111,9 @@ for (let i = 0; i < count; i += 500) {
   await one.cloud.write((w) => {
     for (let k = i; k < Math.min(count, i + 500); k++) w.put(notes, `n${k}`, { title: `件 ${k}`, body: randomBytes(100 + (k % 7) * 100).toString('hex') });
   });
+  // 作り終えるまで黙っていると10秒を超え、サーバーが接続を閉じるのと、はじめの送信が重なることがある
+  assert.equal(await one.cloud.sync(), 'ok');
 }
-assert.equal(await one.cloud.sync(), 'ok');
 async function add(size: number): Promise<void> {
   const file = await make(size);
   const id = await one.cloud.addFile(notes, file.blob);
