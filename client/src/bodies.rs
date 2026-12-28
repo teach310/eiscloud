@@ -1,15 +1,17 @@
 //! ファイルの中身の置き場。1つのファイルを、フォルダの中の1つのファイルに置く。ここの関数は、別のスレッドで動かす
 
-use std::fs::File;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use crate::outside::hex;
 use crate::protocol::PART_BYTES;
-use crate::store::{private, private_dir, private_file};
+use crate::store::{private, private_dir, private_file, sync_dir, sync_parent};
 
 /// 一度に読み書きする量
 pub(crate) const CHUNK: usize = 256 * 1024;
@@ -146,25 +148,40 @@ pub fn file_hash(mut from: impl Read) -> io::Result<(u64, String)> {
     Ok(hash.finish())
 }
 
+/// 置き場の全部の大きさを、数え直すまで。ほかのプロセスが足したり捨てたりしたことに、これだけ遅れて気づく
+const COUNTED: Duration = Duration::from_secs(1);
+
+/// 名前は、置くたびに新しい乱数にする。どの記録からも指されなくなった名前は、二度と使わない。
+/// だから、片づけるときに「使っていない」と分かったものを、あとから消してもよい
 #[derive(Clone)]
 pub(crate) struct Bodies {
     dir: Arc<Path>,
+    /// 置き場のフォルダの名前を、ディスクへ書き切ったか
+    named: Arc<AtomicBool>,
+    /// 全部の大きさと、それを数えた時刻
+    used: Arc<Mutex<Option<(Instant, u64)>>>,
 }
 impl Bodies {
     pub fn new(dir: PathBuf) -> Bodies {
-        Bodies { dir: dir.into() }
+        Bodies { dir: dir.into(), named: Arc::default(), used: Arc::default() }
     }
-    /// なければ、空で作る
-    pub fn open(&self, name: &str) -> io::Result<Writing> {
+    /// 空で作り、書く役を持つ。もうだれかが持っていれば None
+    pub fn create(&self, name: &str) -> io::Result<Option<Writing>> {
         let file = private(&self.dir, name)?;
-        let len = file.metadata()?.len();
-        Ok(Writing { place: Some(self.clone()), file: Arc::new(Mutex::new(file)), len })
+        let alone = match file.try_lock() {
+            Ok(()) => true,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            // ロックを使えない置き場でも、受け取れるようにする。続きからは、だれも書かない
+            Err(TryLockError::Error(_)) => false,
+        };
+        Ok(Some(Writing { place: Some(self.clone()), file: Arc::new(Mutex::new(file)), len: 0, alone }))
     }
     /// 同じディスクにあるファイルを、付け替えて置く
     pub fn take(&self, from: &Path, name: &str) -> io::Result<()> {
         private_dir(&self.dir)?;
         let to = self.dir.join(name);
         std::fs::rename(from, &to)?;
+        self.counted().take();
         private_file(&to)?;
         self.sync()
     }
@@ -173,15 +190,35 @@ impl Bodies {
         // 戻せなければ、置き場の片づけで消える
         let _ = std::fs::rename(self.dir.join(name), to);
     }
-    /// 名前も、ディスクへ書き切る。フォルダを開けない OS では、しなくてよい
-    fn sync(&self) -> io::Result<()> {
-        File::open(&self.dir).map_or(Ok(()), |dir| dir.sync_all())
+    /// 前に途中で終わったものの、書く役を取る。ないか、まだだれかが書いているか、書く役を決められない置き場なら None
+    pub fn resume(&self, name: &str) -> io::Result<Option<Writing>> {
+        let file = match OpenOptions::new().read(true).write(true).open(self.dir.join(name)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            file => file?,
+        };
+        if file.try_lock().is_err() {
+            return Ok(None);
+        }
+        let len = file.metadata()?.len();
+        Ok(Some(Writing { place: Some(self.clone()), file: Arc::new(Mutex::new(file)), len, alone: true }))
     }
-    /// 大きさがちょうど size のときだけ
-    pub fn read(&self, name: &str, size: u64) -> Option<Body> {
-        let file = File::open(self.dir.join(name)).ok()?;
-        let there = file.metadata().ok()?.len();
-        (there == size).then(|| Body { file: Arc::new(Mutex::new(file)), from: 0, size, at: 0 })
+    /// ないか、大きさが size と違えば None。開けないだけなら、ないことにせず、失敗を返す
+    pub fn read(&self, name: &str, size: u64) -> io::Result<Option<Body>> {
+        let file = match File::open(self.dir.join(name)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            file => file?,
+        };
+        let there = file.metadata()?.len();
+        Ok((there == size).then(|| Body { file: Arc::new(Mutex::new(file)), from: 0, size, at: 0 }))
+    }
+    /// 中身の名前を、ディスクへ書き切る。はじめは、置き場のフォルダの名前も
+    fn sync(&self) -> io::Result<()> {
+        sync_dir(&self.dir)?;
+        if !self.named.load(Ordering::Relaxed) {
+            sync_parent(&self.dir)?;
+            self.named.store(true, Ordering::Relaxed);
+        }
+        Ok(())
     }
     pub fn list(&self) -> io::Result<Vec<String>> {
         let all = match std::fs::read_dir(&self.dir) {
@@ -190,49 +227,79 @@ impl Bodies {
         };
         all.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect()
     }
-    pub fn remove(&self, names: &[String]) -> io::Result<()> {
-        for name in names {
-            match std::fs::remove_file(self.dir.join(name)) {
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-        }
-        Ok(())
+    /// 消せた数と、消せなかった数。ほかの人が開いていると、消せない OS がある
+    pub fn remove(&self, names: &[String]) -> (usize, usize) {
+        self.counted().take();
+        let left = |name: &&String| std::fs::remove_file(self.dir.join(name)).is_err_and(|e| e.kind() != ErrorKind::NotFound);
+        let left = names.iter().filter(left).count();
+        (names.len() - left, left)
     }
-    fn used(&self) -> io::Result<u64> {
+    fn counted(&self) -> MutexGuard<'_, Option<(Instant, u64)>> {
+        self.used.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn count(&self) -> io::Result<u64> {
         let mut sum = 0;
         for name in self.list()? {
-            // 数えている間に消えることもある
-            sum += std::fs::metadata(self.dir.join(name)).map_or(0, |m| m.len());
+            sum += match std::fs::metadata(self.dir.join(name)) {
+                // 数えている間に消えることもある
+                Err(e) if e.kind() == ErrorKind::NotFound => 0,
+                there => there?.len(),
+            };
         }
         Ok(sum)
     }
+    /// 足しても limit に収まるか。足すたびに全部を数えると、数が多いほど遅くなるので、少しの間は覚えておく
+    fn fits(&self, more: u64, limit: u64) -> io::Result<bool> {
+        let mut known = self.counted();
+        if let Some((at, sum)) = *known
+            && at.elapsed() < COUNTED
+            && sum + more <= limit
+        {
+            return Ok(true);
+        }
+        // 足りないと言う前には、必ず数え直す
+        let sum = self.count()?;
+        *known = Some((Instant::now(), sum));
+        Ok(sum + more <= limit)
+    }
+    fn grew(&self, more: u64) {
+        if let Some((_, sum)) = &mut *self.counted() {
+            *sum += more;
+        }
+    }
 }
 
-/// 書いている途中のファイル
+/// 書いている途中のファイル。書く役は1人だけで、これがなくなるか、アプリが落ちると、空く
 pub(crate) struct Writing {
     /// 端末に残すのをやめたら None。あとは、開いているこのファイルにだけある
     pub place: Option<Bodies>,
     file: Shared,
     pub len: u64,
+    /// 書く役を、確かに持っている。持っていなければ、続きから書けるようには記録しない
+    pub alone: bool,
 }
 impl Writing {
     /// 置き場の外の、使う側が指定したファイル
     pub fn outside(file: File) -> io::Result<Writing> {
         let len = file.metadata()?.len();
-        Ok(Writing { place: None, file: Arc::new(Mutex::new(file)), len })
+        Ok(Writing { place: None, file: Arc::new(Mutex::new(file)), len, alone: true })
     }
     /// 終わりに足す。置き場が足りなければ、何も足さずに false
     pub fn push(&mut self, bytes: &[u8], limit: Option<u64>) -> io::Result<bool> {
         if let (Some(place), Some(limit)) = (&self.place, limit)
-            && place.used()? + bytes.len() as u64 > limit
+            && !place.fits(bytes.len() as u64, limit)?
         {
             return Ok(false);
         }
         let mut file = lock(&self.file);
         file.seek(SeekFrom::Start(self.len))?;
         match file.write_all(bytes) {
-            Ok(()) => self.len += bytes.len() as u64,
+            Ok(()) => {
+                self.len += bytes.len() as u64;
+                if let Some(place) = &self.place {
+                    place.grew(bytes.len() as u64);
+                }
+            }
             Err(e) if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) => {
                 file.set_len(self.len)?;
                 return Ok(false);
@@ -256,5 +323,11 @@ impl Writing {
     }
     pub fn body(&self) -> Body {
         Body { file: self.file.clone(), from: 0, size: self.len, at: 0 }
+    }
+}
+impl Drop for Writing {
+    fn drop(&mut self) {
+        // 中身を渡したあとも、受け取った人が開いたままにしている
+        let _ = lock(&self.file).unlock();
     }
 }

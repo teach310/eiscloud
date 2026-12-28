@@ -1,6 +1,7 @@
 //! 端末の同期の部品に、2件ずつまとめて書かせ続ける。書けたと返るたびに、その番号を出す。
 //! 3つ目に大きさを渡すと、代わりに、その大きさのファイルを足し続け、足せたと返るたびに、その ID と、中身の1文字を出す。
 //! 回数の代わりに forget を渡すと、全部消す。held を渡すと、送れなかった分を読み、100 個目を持ったまま、標準入力が閉じるのを待つ。
+//! full を渡すと、フォルダのある小さなディスクを、いろいろな形でいっぱいにして、全部消せるかを1行ずつ出す。
 //! test/rust.test.ts が、途中で強制終了したり、書ける大きさを絞ったり、使うメモリを見たりする。書く速さを測るのにも使う
 
 #![forbid(unsafe_code)]
@@ -85,11 +86,55 @@ fn staging(cloud: &Cloud) {
     let _ = std::io::stdin().read(&mut [0]);
     println!("{}", std::fs::read(dir.join("copy")).is_ok());
 }
+/// 空きを room だけ残し、書けなくなるまで件を書いて、いっぱいにする
+fn full(disk: &Path) {
+    for size in [2_000, 20_000, 100_000, 200_000] {
+        for room in [2, 3, 5, 7, 9, 12] {
+            let dir = disk.join("cloud");
+            let (count, forgot, again) = one_full(disk, &dir, size, room << 20);
+            println!("{size} バイトを {count} 件、{room}MB：{forgot}、{again}");
+            std::fs::remove_dir_all(&dir).expect("片づける");
+        }
+    }
+}
+fn one_full(disk: &Path, dir: &Path, size: usize, room: usize) -> (usize, String, &'static str) {
+    let store = Store::open(dir).expect("開く");
+    let options = Options { merge_ms: 0, ..Options::default() };
+    let cloud = now(Cloud::open(Rc::new(store), Rc::new(Fake), Rc::new(Real), options)).expect("開く");
+    now(cloud.register("x", "x")).expect("登録");
+    let group = now(cloud.write(|w| w.create_group("notes", Scope::Private))).expect("作る");
+    let rest = disk.join("rest");
+    let mut file = std::fs::File::create(&rest).expect("作る");
+    // 大きく書けなくなったら、小さく書いて、すき間も埋める
+    for block in [1 << 16, 1 << 9] {
+        while file.write_all(&vec![1; block]).and_then(|()| file.sync_data()).is_ok() {}
+    }
+    file.set_len(file.metadata().expect("大きさ").len().saturating_sub(room as u64)).expect("空ける");
+    file.sync_all().expect("書き切る");
+    let data = format!("\"SECRET{}\"", ".".repeat(size));
+    let mut count = 0;
+    while now(cloud.write(|w| w.put(&group, &format!("i{count}"), &data, &[]))).is_ok() {
+        count += 1;
+    }
+    let forgot = now(cloud.forget()).map_or_else(|e| e.to_string(), |f| format!("{f:?}"));
+    let mut left = false;
+    for entry in std::fs::read_dir(dir).expect("一覧") {
+        let path = entry.expect("一覧").path();
+        left |= path.is_file() && std::fs::read(&path).expect("読む").windows(6).any(|w| w == b"SECRET");
+    }
+    // いっぱいのままでも、登録し直して書ける
+    let again = now(cloud.register("x", "x")).is_ok() && now(cloud.write(|w| w.create_group("notes", Scope::Private))).is_ok();
+    std::fs::remove_file(&rest).expect("片づける");
+    (count, if left { format!("{forgot}、中身が残っている") } else { forgot }, if again { "書ける" } else { "書けない" })
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let dir = args.next().expect("フォルダ");
     let what = args.next().expect("回数か、すること");
+    if what == "full" {
+        return full(Path::new(&dir));
+    }
     let store = Rc::new(Store::open(Path::new(&dir)).expect("開く"));
     let cloud = now(Cloud::open(store, Rc::new(Fake), Rc::new(Real), Options { merge_ms: 0, ..Options::default() })).expect("開く");
     match what.as_str() {

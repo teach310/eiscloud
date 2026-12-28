@@ -1,0 +1,63 @@
+# 控えを1回取って終わる。eiscloud-backup.timer が動かす。
+# 置き場所の機械を起こす・つなぐ、外す・寝かせるは、eiscloud-backup-share.service がする
+[Unit]
+Description=eiscloud の控えを取る
+# つなぐのに失敗しても、控えのコマンドは動かす。印がないので書かずに失敗し（not_prepared）、それが記録に残る
+Wants=eiscloud-backup-share.service
+# 置き場所をつなぎっぱなしにしているときは、起動のときに OS がつなぎ終えるのを待つ
+After=eiscloud.service eiscloud-backup-share.service remote-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/eiscloud/eiscloud-backup run /mnt/eiscloud-backup
+Environment=EISCLOUD_DB=/var/lib/eiscloud/eiscloud.db
+Environment=EISCLOUD_BACKUP_KEY=/etc/eiscloud/key/backup.key
+Environment=EISCLOUD_BACKUP_STATE=/var/lib/eiscloud-backup
+# 進まないまま 10 分たつと、控えのコマンドが自分でやめる。これは、進んではいるが終わらないとき
+TimeoutStartSec=6h
+
+# ほかの仕事のじゃまをしない
+Nice=19
+CPUWeight=idle
+IOSchedulingClass=idle
+MemoryHigh=200M
+MemoryMax=300M
+TasksMax=64
+
+# 書けるのは、データと、控えの結果の記録と、控えの置き場所だけ
+User=eiscloud
+Group=eiscloud
+StateDirectory=eiscloud eiscloud-backup
+StateDirectoryMode=0700
+ReadWritePaths=/mnt/eiscloud-backup
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+# 控えのコマンドは、ネットワークを使わない。離れた置き場所とのやりとりは、OS がする
+RestrictAddressFamilies=AF_UNIX
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RemoveIPC=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM

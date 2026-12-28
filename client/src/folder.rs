@@ -13,7 +13,7 @@ use crate::enqueue::view;
 use crate::error::{Code, Error, Result};
 use crate::files::{Progress, Sink};
 use crate::outside::{away, new_id};
-use crate::store::{private, private_file};
+use crate::store::{Tx, private, private_file};
 use crate::wire::FileRef;
 
 /// ファイルのハッシュは、4MB ごとの SHA-256（16進）をつなげた文字の SHA-256（[`FileHash`]）
@@ -135,11 +135,16 @@ fn plain(path: &Path) -> Result<File> {
     let same = true;
     if ordinary(&now) && ordinary(&opened) && same { Ok(file) } else { Err(Code::Invalid.into()) }
 }
-/// 受け取る先。なければ作る
+/// 受け取る先。なければ作る。ほかで受け取っている最中か、やめた受け取りがまだ書いていれば `Local`
 fn target(path: &Path) -> Result<File> {
-    match crate::store::create(path) {
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => plain(path),
-        made => Ok(made?),
+    let file = match crate::store::create(path) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => plain(path)?,
+        made => made?,
+    };
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => Err(Code::Local.into()),
+        // ロックを使えない所でも、受け取れるようにする
+        _ => Ok(file),
     }
 }
 /// 全部を読んで、ディスクへ書き切る。大きさとハッシュを返す
@@ -150,6 +155,20 @@ fn measure(path: &Path, part: u64) -> Result<FileHash> {
     file.sync_all()?;
     Ok(hash)
 }
+
+/// 失われていて、この端末が送り直してもいないファイル。件が使っていなければ `NoFile`
+fn wanted(tx: &Tx<'_>, person: &str, group: &str, id: &str) -> Result<Option<FileRef>> {
+    if view(tx, person, group)?.is_none() {
+        return Err(Code::NotFound.into());
+    }
+    let sql = "SELECT size, hash, missing FROM refs WHERE group_id = ? AND id = ? ORDER BY item LIMIT 1";
+    let r = tx.get(sql, [group, id], |r| Ok(FileRef { id: id.into(), size: r.get(0)?, hash: r.get(1)?, missing: r.get(2)? }))?;
+    let r = r.ok_or(Code::NoFile)?;
+    let there = "SELECT 1 FROM files WHERE group_id = ? AND id = ? AND state <> 'getting'";
+    Ok(if r.missing && tx.get(there, [group, id], |_| Ok(()))?.is_none() { Some(r) } else { None })
+}
+/// 置き場へ付け替える直前の確認
+type Still<'a> = &'a dyn Fn(&Tx<'_>) -> Result<bool>;
 
 impl Cloud {
     /// [`Cloud::add_placed`] に渡すものを作るためのフォルダ。置き場と同じディスクにある。
@@ -171,7 +190,7 @@ impl Cloud {
         }
         let hash = self.measured(path).await?;
         let id = new_id(&*self.outside);
-        self.place(&me.key, group, &id, path, &hash, true).await?;
+        self.place(&me.key, group, &id, path, &hash, None).await?;
         self.changed();
         Ok(Added { id, size: hash.size(), hash: hash.root() })
     }
@@ -179,46 +198,43 @@ impl Cloud {
     /// もう失われていないか、送り直すところなら、path を残して false。中身が違えば `Changed`、件が使っていなければ `NoFile`
     pub async fn give_file(&self, group: &str, id: &str, path: &Path) -> Result<bool> {
         let me = self.me_now()?;
-        let Some(want) = self.wanted(&me.person, group, id)? else { return Ok(false) };
+        let Some(want) = self.store.read(|tx| wanted(tx, &me.person, group, id))? else { return Ok(false) };
         let hash = self.measured(path).await?;
         if hash.size() != want.size.unsigned_abs() || hash.root() != want.hash {
             return Err(Code::Changed.into());
         }
-        // 読んでいる間に、ほかの端末が送り直したかもしれない
-        if self.wanted(&me.person, group, id)?.as_ref() != Some(&want) {
-            return Ok(false);
-        }
-        self.place(&me.key, group, id, path, &hash, false).await?;
+        // 読んでいる間に、ほかの端末か、別の Cloud が送り直したかもしれない
+        let still = |tx: &Tx<'_>| Ok(wanted(tx, &me.person, group, id)?.as_ref() == Some(&want));
+        let placed = self.place(&me.key, group, id, path, &hash, Some(&still)).await?;
         self.changed();
-        Ok(true)
-    }
-    fn wanted(&self, person: &str, group: &str, id: &str) -> Result<Option<FileRef>> {
-        self.store.read(|tx| {
-            if view(tx, person, group)?.is_none() {
-                return Err(Code::NotFound.into());
-            }
-            let sql = "SELECT size, hash, missing FROM refs WHERE group_id = ? AND id = ? ORDER BY item LIMIT 1";
-            let r = tx.get(sql, [group, id], |r| Ok(FileRef { id: id.into(), size: r.get(0)?, hash: r.get(1)?, missing: r.get(2)? }))?;
-            let r = r.ok_or(Code::NoFile)?;
-            let there = "SELECT 1 FROM files WHERE group_id = ? AND id = ? AND state <> 'getting'";
-            Ok(if r.missing && tx.get(there, [group, id], |_| Ok(()))?.is_none() { Some(r) } else { None })
-        })
+        Ok(placed)
     }
     async fn measured(&self, path: &Path) -> Result<FileHash> {
         let (path, part) = (path.to_owned(), self.options.part_bytes);
         away(&*self.outside, move || measure(&path, part)).await?
     }
-    /// 置き場へ付け替えて、まだ送っていないものとして記録する。new でなければ、失われた中身の送り直し
-    async fn place(&self, key: &str, group: &str, id: &str, path: &Path, hash: &FileHash, new: bool) -> Result<()> {
+    /// 置き場へ付け替えて、まだ送っていないものとして記録する。
+    /// still があれば、失われた中身の送り直しで、もう要らなければ、付け替えずに false
+    async fn place(&self, key: &str, group: &str, id: &str, path: &Path, hash: &FileHash, still: Option<Still<'_>>) -> Result<bool> {
+        let new = still.is_none();
         let body = new_id(&*self.outside);
         let (size, root) = (i64::try_from(hash.size()).map_err(|_| Code::TooLarge)?, hash.root());
         // 先に記録する。別の Cloud が、だれのものでもない中身として片づけないように
-        self.write_as(key, |tx| {
+        let wanted = self.write_as(key, |tx| {
+            if let Some(still) = still
+                && !still(tx)?
+            {
+                return Ok(false);
+            }
             tx.run(
                 "INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, 'adding', ?, ?, ?, 0, 0, 0, 0, NULL, 0, 0, NULL)",
                 params![group, id, size, root, body, new, self.outside.now()],
-            )
+            )?;
+            Ok(true)
         })?;
+        if !wanted {
+            return Ok(false);
+        }
         let (bodies, from, name) = (self.store.bodies.clone(), path.to_owned(), body.clone());
         let moved = away(&*self.outside, move || bodies.take(&from, &name)).await.and_then(|done| Ok(done?));
         let done = moved.and_then(|()| {
@@ -241,13 +257,13 @@ impl Cloud {
             self.collect().await?;
             return Err(e);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// 中身を、置き場に残さず、to に直接書く。全部のハッシュを確かめ、ディスクへ書き切ってから返す。それまで、to を使わないこと。
     /// to のフォルダを書き切るのは、使う側でする。from は [`Cloud::open_file`] と同じ。
     ///
-    /// 途中で終わったら、同じ to で、もう一度呼ぶと続きから受け取る。to は、ファイルの ID とハッシュごとに分け、同時に2回渡さない。
+    /// 途中で終わったら、同じ to で、もう一度呼ぶと続きから受け取る。to は、ファイルの ID とハッシュごとに分ける。同時に2回渡すと、あとのほうは `Local`。
     /// to に、リンクや別の種類のもの、ほかの名前でも指されているファイルがあれば、さわらずに `Invalid`。
     /// まとまりが見えなくなったら `NotFound`、届いたもののハッシュが違えば `Server` で、どちらも to を消す
     pub async fn save_file(&self, group: &str, id: &str, from: Option<&FileRef>, to: &Path, progress: Option<Progress>) -> Result<Added> {
@@ -306,12 +322,12 @@ fn resume(file: &File, size: u64, part: u64) -> Result<Sink> {
         parts.truncate(usize::try_from(whole).map_err(|_| Code::Local)?);
         to.cut(whole * part)?;
     }
-    Ok(Sink::new(to, size, parts))
+    Ok(Sink::new(String::new(), to, size, parts))
 }
 /// 端末にある中身を写す
 fn copy(mut sink: Sink, mut from: Body, part: u64) -> Result<Sink> {
     sink.to.cut(0)?;
-    sink = Sink::new(sink.to, from.size(), Vec::new());
+    sink = Sink::new(String::new(), sink.to, from.size(), Vec::new());
     loop {
         let mut buf = Vec::new();
         Read::by_ref(&mut from).take((CHUNK as u64).min(part - sink.to.len % part)).read_to_end(&mut buf)?;

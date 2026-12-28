@@ -32,3 +32,5 @@ jobs:
       - run: npm run check
       - run: npx playwright-core install --with-deps --only-shell chromium
       - run: npm test
+      # 使い捨ての機械なので、deploy/README.md の手順で、本当に置いて動かす
+      - run: test/install.sh target/debug/eiscloud

@@ -86,16 +86,29 @@ impl Store {
 
     /// 全部消す。中身を塗りつぶすと、記録と同じだけの空きが要るので、行を外してから、ファイルを小さく作り直す
     pub(crate) fn erase(&self) -> Result<Forgot> {
-        self.with_spare(|| self.wipe())?;
-        self.erasing.set(true);
-        let all = self.with_spare(|| self.clean()).unwrap_or(false);
+        let all = self.unhurried(|| {
+            self.with_spare(|| self.wipe())?;
+            self.erasing.set(true);
+            Ok(self.with_spare(|| self.clean()).unwrap_or(false))
+        });
+        // だめだったときも、次のために取り直す
         self.keep_spare();
-        Ok(if all { Forgot::All } else { Forgot::Partly })
+        Ok(if all? { Forgot::All } else { Forgot::Partly })
+    }
+    /// 追記用のファイルから記録のファイルへの書き戻しを、work の間は、SQLite に任せない。
+    /// 途中で書き戻すと、空けた場所を先に使い切り、最後まで消せなくなる
+    fn unhurried<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let usual: i64 = self.raw.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?;
+        let set = |pages: i64| self.raw.query_row(&format!("PRAGMA wal_autocheckpoint = {pages}"), [], |_| Ok(()));
+        set(0)?;
+        let done = work();
+        set(usual)?;
+        done
     }
     /// 前に消し切れなかったものがあれば、もう一度試す。読んでいる相手は待たない
     pub(crate) fn erase_rest(&self) {
         if self.erasing.get() && self.raw.busy_timeout(Duration::ZERO).is_ok() {
-            let _ = self.clean();
+            let _ = self.unhurried(|| self.clean());
             let _ = self.raw.busy_timeout(WAIT);
         }
     }
@@ -127,10 +140,15 @@ impl Store {
         self.erasing.set(false);
         Ok(true)
     }
-    /// できなければ、取っておいた場所を空けて、もう一度
+    /// できなければ、取っておいた場所を空けて、もう一度。ほかの接続を待つのは、1度だけにする
     fn with_spare<T>(&self, work: impl Fn() -> Result<T>) -> Result<T> {
         work().or_else(|e| match &self.spare {
-            Some(path) if std::fs::remove_file(path).is_ok() => work(),
+            Some(path) if std::fs::remove_file(path).is_ok() => {
+                self.raw.busy_timeout(Duration::ZERO)?;
+                let done = work();
+                self.raw.busy_timeout(WAIT)?;
+                done
+            }
             _ => Err(e),
         })
     }
@@ -162,6 +180,24 @@ impl Store {
     }
 }
 
+/// フォルダの中の名前を、ディスクへ書き切る
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+/// フォルダを、ファイルのようには開けない
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+/// path そのものの名前を、ディスクへ書き切る
+pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
+    match path.parent() {
+        Some(dir) if dir.as_os_str().is_empty() => sync_dir(Path::new(".")),
+        Some(dir) => sync_dir(dir),
+        None => Ok(()),
+    }
+}
 /// 本人だけのフォルダにする。なければ作る
 #[cfg(unix)]
 pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
@@ -195,8 +231,10 @@ pub(crate) fn private(dir: &Path, name: &str) -> std::io::Result<File> {
 fn private_db(dir: &Path, path: &Path) -> std::io::Result<()> {
     private_dir(dir)?;
     match create(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
-        _ => private_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => private_file(path),
+        Err(e) => Err(e),
+        // 電源が切れても、フォルダごとなくならないように
+        Ok(_) => sync_dir(dir).and_then(|()| sync_parent(dir)),
     }
 }
 /// ないときだけ、本人だけのファイルを作る
