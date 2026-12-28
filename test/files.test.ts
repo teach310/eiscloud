@@ -4,7 +4,6 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, w
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { type CloudError, NotSavedError } from '../src/client/index.ts';
-import { MemoryStore } from '../src/client/store.ts';
 import type { FileRef } from '../src/shared/protocol.ts';
 import { DAY, Device, World } from './harness.ts';
 import { PART, tool } from './testkit.ts';
@@ -785,15 +784,7 @@ test('送っているファイルを取りやめると、それを使う書き�
 
 test('端末の置き場がいっぱいなら、サーバーから取り直せるものを古い順に捨て、まだ送っていないものは捨てない', async () => {
   const { w, phone, mac } = await family();
-  const store = new MemoryStore();
-  const small = await w.device(phone.person, { store });
-  const { put, keys, get } = store.bodies;
-  store.bodies.put = async (k, body) => {
-    let total = body.size;
-    for (const key of await keys()) if (key !== k) total += (await get(key))!.size;
-    if (total > 100) throw new DOMException('full', 'QuotaExceededError');
-    return put(k, body);
-  };
+  const small = await w.device(phone.person, { store: w.store(100) });
   const g = await phone.create('things', 'private');
   const ids: string[] = [];
   for (let i = 0; i < 4; i++) ids.push(await attach(phone, g, `i${i}`, String(i).repeat(30)));

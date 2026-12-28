@@ -1,9 +1,11 @@
 //! 手元の記録。途中で落ちても、トランザクションの前か後のどちらかになる
 
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Params, Row, TransactionBehavior};
 
+use crate::bodies::Bodies;
 use crate::error::{Code, Result};
 use crate::json::{Raw, push_string};
 use crate::wire::Account;
@@ -12,25 +14,26 @@ use crate::wire::Account;
 pub const VERSION: i64 = 1;
 const SCHEMA: &str = include_str!("schema.sql");
 /// 全部消すときの表。残りは、これらの行と一緒に消える
-const TABLES: [&str; 5] = ["meta", "groups", "items", "outbox", "held"];
+const TABLES: [&str; 7] = ["meta", "groups", "items", "outbox", "held", "files", "hashes"];
 
 /// 手元の記録。同じ記録を、2つの [`crate::Cloud`] で使ってもよい
 pub struct Store {
     pub raw: Connection,
+    pub(crate) bodies: Bodies,
 }
 
 impl Store {
     /// フォルダの中の記録を開く。なければ作る。ほかの利用者には読めない形にする
     pub fn open(dir: &Path) -> Result<Store> {
-        let path = dir.join("cloud.db");
-        private(dir, &path).map_err(|_| Code::Local)?;
-        Store::with(Connection::open(path)?)
+        // 登録の鍵を置く。-wal と -shm は、SQLite がこのファイルと同じ権限で作る
+        private(dir, "cloud.db").map_err(|_| Code::Local)?;
+        Store::with(Connection::open(dir.join("cloud.db"))?, dir.join("bodies"))
     }
-    /// 端末に残さない
-    pub fn in_memory() -> Result<Store> {
-        Store::with(Connection::open_in_memory()?)
+    /// 記録を端末に残さない。ファイルの中身だけは、bodies に置く
+    pub fn in_memory(bodies: PathBuf) -> Result<Store> {
+        Store::with(Connection::open_in_memory()?, bodies)
     }
-    fn with(raw: Connection) -> Result<Store> {
+    fn with(raw: Connection, bodies: PathBuf) -> Result<Store> {
         raw.set_prepared_statement_cache_capacity(96);
         raw.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -2048; PRAGMA foreign_keys = ON;")?;
         // 新しい版のアプリが作った記録なら、何も書かずに断る。WAL に変えるのも、確認したあと
@@ -43,7 +46,7 @@ impl Store {
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;
              PRAGMA secure_delete = ON; PRAGMA journal_size_limit = 4194304;",
         )?;
-        let store = Store { raw };
+        let store = Store { raw, bodies: Bodies::new(bodies) };
         store.tx(|tx| match version(&tx.0.raw)? {
             0 => Ok(tx.0.raw.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {VERSION};"))?),
             VERSION => Ok(()),
@@ -75,21 +78,22 @@ impl Store {
     }
 }
 
-/// フォルダと記録のファイルを、本人だけのものにして用意する。登録の鍵を置くので、前からあるものも直す。
-/// -wal と -shm は、SQLite が記録のファイルと同じ権限で作る
+/// 本人だけのフォルダの中の、本人だけのファイルを、読み書きできるように開く。なければ作る。前からあるものも、本人だけのものに直す
 #[cfg(unix)]
-fn private(dir: &Path, file: &Path) -> std::io::Result<()> {
-    use std::fs::{DirBuilder, OpenOptions, set_permissions};
+pub(crate) fn private(dir: &Path, name: &str) -> std::io::Result<File> {
+    use std::fs::{DirBuilder, set_permissions};
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     set_permissions(dir, PermissionsExt::from_mode(0o700))?;
-    let file = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(file)?;
-    file.set_permissions(PermissionsExt::from_mode(0o600))
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(dir.join(name))?;
+    file.set_permissions(PermissionsExt::from_mode(0o600))?;
+    Ok(file)
 }
 /// 権限の仕組みが違う OS では、置き場所のフォルダの決まりに任せる。使う側が、本人だけのフォルダを渡す
 #[cfg(not(unix))]
-fn private(dir: &Path, _file: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)
+pub(crate) fn private(dir: &Path, name: &str) -> std::io::Result<File> {
+    std::fs::create_dir_all(dir)?;
+    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(name))
 }
 
 /// トランザクションの中での読み書き
@@ -121,10 +125,10 @@ impl Tx<'_> {
 
     // ---- meta ----
 
-    fn meta(&self, k: &str) -> Result<Option<String>> {
+    pub(crate) fn meta(&self, k: &str) -> Result<Option<String>> {
         self.get("SELECT v FROM meta WHERE k = ?", [k], |r| r.get(0))
     }
-    fn set_meta(&self, k: &str, v: &str) -> Result<()> {
+    pub(crate) fn set_meta(&self, k: &str, v: &str) -> Result<()> {
         self.run("INSERT OR REPLACE INTO meta VALUES (?, ?)", [k, v]).map(drop)
     }
     pub(crate) fn text(&self, k: &str) -> Result<Option<String>> {

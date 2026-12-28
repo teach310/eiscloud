@@ -15,7 +15,7 @@
     "test:rust": "cargo test --workspace --locked -j2",
     "typecheck": "tsc --noEmit",
     "test": "npm run build:test && npm run test:rust && node --test --test-concurrency=2 \"test/*.test.ts\" && npm run test:client",
-    "test:client": "EISCLOUD_CLIENT=rust node --test --test-concurrency=2 test/sync.test.ts test/tabs.test.ts test/privacy.test.ts test/restore.test.ts test/rebuild.test.ts test/small.test.ts && EISCLOUD_CLIENT=mix node --test --test-concurrency=2 test/sync.test.ts test/privacy.test.ts test/restore.test.ts test/rebuild.test.ts",
+    "test:client": "EISCLOUD_CLIENT=rust node --test --test-concurrency=2 test/sync.test.ts test/tabs.test.ts test/files.test.ts test/privacy.test.ts test/restore.test.ts test/rebuild.test.ts test/small.test.ts test/random.test.ts test/random-rewind.test.ts test/random-backup.test.ts && EISCLOUD_CLIENT=mix node --test --test-concurrency=2 test/sync.test.ts test/files.test.ts test/privacy.test.ts test/restore.test.ts test/rebuild.test.ts test/random.test.ts test/random-rewind.test.ts test/random-backup.test.ts",
     "test:big": "npm run build && EISCLOUD_BIN=target/release/eiscloud node test/big.ts && EISCLOUD_BIN=target/release/eiscloud node test/big-backup.ts",
     "test:long": "npm run build:test && node test/long.ts"
   },

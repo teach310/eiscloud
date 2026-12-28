@@ -1,15 +1,17 @@
 //! 端末の同期の部品に、2件ずつまとめて書かせ続ける。書けたと返るたびに、その番号を出す。
+//! 3つ目に大きさを渡すと、代わりに、その大きさのファイルを足し続け、足せたと返るたびに、その ID と、中身の1文字を出す。
 //! test/rust.test.ts が、途中で強制終了する。書く速さを測るのにも使う
 
 #![forbid(unsafe_code)]
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use eiscloud_client::outside::{Later, Net, Offline, Real, Reply};
+use eiscloud_client::Body;
+use eiscloud_client::outside::{Later, Net, Offline, Outside, PartInfo, Received, Reply, Wanted, clock, entropy};
 use eiscloud_client::protocol::Scope;
 use eiscloud_client::store::Store;
 use eiscloud_client::{Cloud, Options};
@@ -30,6 +32,28 @@ impl Net for Fake {
         let reply = if path == "/v1/register" { Ok(Reply { status: 200, body, server: None }) } else { Err(Offline) };
         Box::pin(async move { reply })
     }
+    fn send<'a>(&'a self, _: &'a str, _: PartInfo<'a>, _: Body, _: &'a dyn Fn(u64)) -> Later<'a, Result<Reply, Offline>> {
+        Box::pin(async { Err(Offline) })
+    }
+    fn receive<'a>(&'a self, _: &'a str, _: Wanted<'a>, _: u64) -> Later<'a, Result<Received, Offline>> {
+        Box::pin(async { Err(Offline) })
+    }
+}
+struct Real;
+impl Outside for Real {
+    fn now(&self) -> i64 {
+        clock()
+    }
+    fn random(&self, out: &mut [u8]) {
+        entropy(out);
+    }
+    fn sleep(&self, _: u64) -> Later<'_, ()> {
+        Box::pin(async {})
+    }
+    fn offload(&self, work: Box<dyn FnOnce() + Send>) -> Later<'_, ()> {
+        work();
+        Box::pin(async {})
+    }
 }
 /// 待つところのない仕事を、終わりまで動かす
 fn now<T>(work: impl Future<Output = T>) -> T {
@@ -44,7 +68,7 @@ fn main() {
     let dir = args.next().expect("フォルダ");
     let count: u64 = args.next().and_then(|n| n.parse().ok()).expect("回数");
     let store = Rc::new(Store::open(Path::new(&dir)).expect("開く"));
-    let cloud = Cloud::open(store, Rc::new(Fake), Rc::new(Real), Options { merge_ms: 0 }).expect("開く");
+    let cloud = now(Cloud::open(store, Rc::new(Fake), Rc::new(Real), Options { merge_ms: 0, ..Options::default() })).expect("開く");
     if cloud.person().is_none() {
         now(cloud.register("x", "x")).expect("登録");
     }
@@ -54,6 +78,14 @@ fn main() {
         None => now(cloud.write(|w| w.create_group("notes", Scope::Private))).expect("作る"),
     };
     let mut out = std::io::stdout().lock();
+    if let Some(size) = args.next().and_then(|n| n.parse().ok()) {
+        for n in 0..count {
+            let letter = b'a' + (n % 26) as u8;
+            let id = now(cloud.add_file(&group, std::io::repeat(letter).take(size))).expect("足す");
+            writeln!(out, "{id} {}", char::from(letter)).and_then(|()| out.flush()).expect("出す");
+        }
+        return;
+    }
     for n in from..from + count {
         now(cloud.write(|w| {
             w.put(&group, &format!("a{n}"), &n.to_string(), &[]);

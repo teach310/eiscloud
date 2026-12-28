@@ -1,14 +1,16 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use rusqlite::params;
-use tokio::sync::oneshot;
 
 use crate::enqueue::{Change, Queue, view};
 use crate::error::{Code, Error, Result};
+use crate::files::{self, Files};
 use crate::json::Raw;
+use crate::once::Once;
 use crate::outside::{Net, Outside, Reply, new_id};
-use crate::protocol::{OPS_PER_REQUEST, SERVERS, Scope, owner_of};
+use crate::protocol::{OPS_PER_REQUEST, PART_BYTES, SERVERS, Scope, owner_of};
 use crate::receive::Receiver;
 use crate::recover::refs;
 use crate::store::{Store, Tx};
@@ -21,10 +23,14 @@ pub(crate) const SEND_BYTES: usize = 768 * 1024;
 pub struct Options {
     /// 同じ件を続けて書いたとき、まだ送っていない分を1つにまとめる長さ（ミリ秒）
     pub merge_ms: i64,
+    /// 端末に置くファイルの、全部の大きさの上限（バイト）。超えるときは、サーバーから取り直せるものを、古い順に捨てる
+    pub keep_bytes: Option<u64>,
+    /// ファイルを分けて送る大きさ。サーバーと同じにする
+    pub part_bytes: u64,
 }
 impl Default for Options {
     fn default() -> Options {
-        Options { merge_ms: 60_000 }
+        Options { merge_ms: 60_000, keep_bytes: None, part_bytes: PART_BYTES.unsigned_abs() }
     }
 }
 
@@ -87,6 +93,12 @@ pub struct Held {
     pub wrote_at: i64,
     pub files: Vec<String>,
 }
+/// 入れ直したファイルの、前の ID と新しい ID
+pub struct NewFile {
+    pub old: String,
+    /// 端末に中身がなければ、ない
+    pub new: Option<String>,
+}
 
 /// まとめて書くもの
 pub struct Writer<'a> {
@@ -122,36 +134,41 @@ type Listener = Rc<dyn Fn()>;
 /// 1つの端末。1つのスレッドの中で使い、同時にいくつ呼んでもよい
 pub struct Cloud {
     pub(crate) store: Rc<Store>,
-    net: Rc<dyn Net>,
-    outside: Rc<dyn Outside>,
-    options: Options,
+    pub(crate) net: Rc<dyn Net>,
+    pub(crate) outside: Rc<dyn Outside>,
+    pub(crate) options: Options,
+    pub(crate) files: Files,
     me: RefCell<Option<Account>>,
     rebuilt: Cell<bool>,
     listener: RefCell<Option<Listener>>,
-    /// 同期の最中なら、終わりを待っている呼び出し
-    running: RefCell<Option<Vec<oneshot::Sender<Outcome>>>>,
+    syncing: Once<Outcome>,
     again: Cell<bool>,
 }
 
 impl Cloud {
-    pub fn open(store: Rc<Store>, net: Rc<dyn Net>, outside: Rc<dyn Outside>, options: Options) -> Result<Cloud> {
+    pub async fn open(store: Rc<Store>, net: Rc<dyn Net>, outside: Rc<dyn Outside>, options: Options) -> Result<Cloud> {
         let me = store.read(|tx| tx.account())?;
-        Ok(Cloud {
+        let files = Files::new(&*outside);
+        let cloud = Cloud {
             store,
             net,
             outside,
             options,
+            files,
             me: RefCell::new(me),
             rebuilt: Cell::new(false),
             listener: RefCell::new(None),
-            running: RefCell::new(None),
+            syncing: Once::default(),
             again: Cell::new(false),
-        })
+        };
+        // できなくても、次に開いたときに片づける
+        let _ = cloud.tidy().await;
+        Ok(cloud)
     }
 
     // ---- 登録 ----
 
-    fn me_now(&self) -> Result<Account> {
+    pub(crate) fn me_now(&self) -> Result<Account> {
         Ok(self.me.borrow().clone().ok_or(Code::Unregistered)?)
     }
     /// 登録が key のままのときだけ書く。変わっていたら何も書かずに断る。
@@ -234,6 +251,7 @@ impl Cloud {
         self.store.tx(|tx| tx.wipe())?;
         self.store.forget_log();
         *self.me.borrow_mut() = None;
+        self.collect().await?;
         self.changed();
         Ok(())
     }
@@ -319,11 +337,11 @@ impl Cloud {
         let mut writer = Writer { person: &me.person, new_id: &new_id, changes: Vec::new() };
         let out = fill(&mut writer);
         let changes = writer.changes;
-        self.commit(&me, None, |_| Ok(changes))?;
+        self.commit(&me, None, |_| Ok(changes)).await?;
         Ok(out)
     }
     /// make は、書くものを、書くのと同じトランザクションの中で作る。used は、この書き込みで用が済む「送れなかった分」
-    fn commit(&self, me: &Account, used: Option<&str>, make: impl FnOnce(&Tx<'_>) -> Result<Vec<Change>>) -> Result<()> {
+    async fn commit(&self, me: &Account, used: Option<&str>, make: impl FnOnce(&Tx<'_>) -> Result<Vec<Change>>) -> Result<()> {
         self.store.tx(|tx| {
             // 同じ人が別の Cloud で登録し直しただけなら、続けて書ける
             if tx.account()?.is_none_or(|now| now.person != me.person) {
@@ -334,11 +352,12 @@ impl Cloud {
             let queue = Queue { tx, person: &me.person, at: self.outside.now(), merge_ms: self.options.merge_ms, new_id: &new_id };
             queue.add(&changes)?;
             if let Some(used) = used {
-                tx.run("DELETE FROM held WHERE k = ?", [used])?;
+                files::release(tx, used, false, self.outside.now(), self.dropped())?;
             }
             Ok(())
         })?;
         self.changed();
+        self.clean_up().await;
         Ok(())
     }
 
@@ -366,30 +385,64 @@ impl Cloud {
         if h.reason != Code::ScopeChanged && h.reason != Code::NoFile {
             return Err(h.reason.into());
         }
-        self.commit_approved(h.group, h.id, h.data, scope, h.files, Some(key))
+        self.commit_approved(h.group, h.id, h.data, scope, h.files, Some(key)).await
     }
-    /// 新しい「自分だけ」のまとまりに入れ直す。新しいまとまりの ID を返す
+    /// 新しい「自分だけ」のまとまりに入れ直す。新しいまとまりの ID を返す。ファイルを使うものは、[`Cloud::save_held_as_new_with`]
     pub async fn save_held_as_new(&self, key: &str) -> Result<String> {
+        self.save_as_new(key, None::<fn(&str, &[NewFile]) -> String>).await
+    }
+    /// ファイルも、新しい ID で入れ直す。fix には、中身と、ファイルの新しい ID を渡すので、中に ID があれば書き直して返す。
+    /// 端末に中身がないファイルは、新しい ID がなく、入らない
+    pub async fn save_held_as_new_with(&self, key: &str, fix: impl FnOnce(&str, &[NewFile]) -> String) -> Result<String> {
+        self.save_as_new(key, Some(fix)).await
+    }
+    async fn save_as_new(&self, key: &str, fix: Option<impl FnOnce(&str, &[NewFile]) -> String>) -> Result<String> {
         let me = self.me_now()?;
         let group = format!("{}.{}", me.person, new_id(&*self.outside));
-        self.commit(&me, Some(key), |tx| {
+        // ファイルの記録と件を1つのトランザクションで書く。間に同期の返事が入ると、まだどこにもないまとまりのものに見える
+        let make = |tx: &Tx<'_>| {
             let h = held(tx, key)?.ok_or(Code::NotFound)?;
-            if !h.files.is_empty() {
+            if !h.files.is_empty() && fix.is_none() {
                 return Err(Code::Invalid.into());
             }
+            let mut files = Vec::new();
+            for old in h.files {
+                let there = "FROM files WHERE group_id = ? AND id = ? AND state IN ('here', 'unsent')";
+                let new = tx.get(&format!("SELECT 1 {there}"), [&h.group, &old], |_| Ok(()))?.map(|()| new_id(&*self.outside));
+                if let Some(new) = &new {
+                    // 中身は写さず、同じものを指す
+                    tx.run(
+                        &format!("INSERT INTO files SELECT ?, ?, size, hash, 'unsent', body, 1, ?, 0, 0, 0, 0, NULL, 0, 0, NULL {there}"),
+                        params![group, new, self.outside.now(), h.group, old],
+                    )?;
+                }
+                files.push(NewFile { old, new });
+            }
+            let data = fix.map_or(h.data.clone(), |fix| fix(&h.data, &files));
+            let files = files.into_iter().filter_map(|f| f.new).collect();
             Ok(vec![
                 Change::Group { group: group.clone(), service: h.service },
-                Change::Put { group: group.clone(), id: h.id, data: h.data, approved: None, files: Vec::new() },
+                Change::Put { group: group.clone(), id: h.id, data, approved: None, files },
             ])
-        })?;
+        };
+        self.commit(&me, Some(key), make).await?;
         Ok(group)
     }
     pub async fn discard_held(&self, key: &str) -> Result<()> {
-        self.store.tx(|tx| tx.run("DELETE FROM held WHERE k = ?", [key]))?;
+        self.store.tx(|tx| files::release(tx, key, true, self.outside.now(), self.dropped()))?;
+        self.clean_up().await;
         self.changed();
         Ok(())
     }
-    fn commit_approved(&self, group: String, id: String, data: String, scope: Scope, files: Vec<String>, used: Option<&str>) -> Result<()> {
+    async fn commit_approved(
+        &self,
+        group: String,
+        id: String,
+        data: String,
+        scope: Scope,
+        files: Vec<String>,
+        used: Option<&str>,
+    ) -> Result<()> {
         let me = self.me_now()?;
         self.commit(&me, used, |tx| {
             if view(tx, &me.person, &group)?.ok_or(Code::NotFound)?.scope != scope {
@@ -397,6 +450,7 @@ impl Cloud {
             }
             Ok(vec![Change::Put { group, id, data, approved: Some(scope), files }])
         })
+        .await
     }
 
     // ---- 履歴とゴミ箱（つながっているときだけ） ----
@@ -411,7 +465,7 @@ impl Cloud {
     /// 前の版や消したものを戻す。scope には、本人が確認した「いまの共有の状態」を渡す
     pub async fn restore(&self, version: &Version, scope: Scope) -> Result<()> {
         let files = version.files.iter().map(|f| f.id.clone()).collect();
-        self.commit_approved(version.group.clone(), version.id.clone(), version.data.clone(), scope, files, None)
+        self.commit_approved(version.group.clone(), version.id.clone(), version.data.clone(), scope, files, None).await
     }
 
     // ---- 人と端末 ----
@@ -450,7 +504,7 @@ impl Cloud {
         }
         Ok(reply)
     }
-    async fn ask(&self, path: &str, body: String) -> Result<String> {
+    pub(crate) async fn ask(&self, path: &str, body: String) -> Result<String> {
         let key = self.me_now()?.key;
         self.ask_as(path, body, &key).await
     }
@@ -471,36 +525,8 @@ impl Cloud {
 
     /// 送って、受け取る。動いている最中に呼ぶと、その時点までの変更も送り終えてから返る
     pub async fn sync(&self) -> Outcome {
-        loop {
-            let wait = self.running.borrow_mut().as_mut().map(|waiting| {
-                let (tell, wait) = oneshot::channel();
-                waiting.push(tell);
-                wait
-            });
-            let Some(wait) = wait else { break };
-            self.again.set(true);
-            if let Ok(outcome) = wait.await {
-                return outcome;
-            }
-            // 動かしていた呼び出しが、途中でやめた。代わりに動かす
-        }
-        /// どう終わっても、次の同期を始められるようにする
-        struct Running<'a>(&'a Cloud);
-        impl Drop for Running<'_> {
-            fn drop(&mut self) {
-                self.0.running.borrow_mut().take();
-            }
-        }
-        *self.running.borrow_mut() = Some(Vec::new());
-        let running = Running(self);
-        let outcome = self.sync_all().await.map_or_else(Outcome::from, |()| Outcome::Ok);
-        // 終わる判断と同じ瞬間に戻す。間に入った sync() を取りこぼさない
-        let waiting = self.running.borrow_mut().take();
-        drop(running);
-        for tell in waiting.into_iter().flatten() {
-            let _ = tell.send(outcome);
-        }
-        outcome
+        let work = async || self.sync_all().await.map_or_else(Outcome::from, |()| Outcome::Ok);
+        self.syncing.run(|| self.again.set(true), work).await
     }
     async fn sync_all(&self) -> Result<()> {
         loop {
@@ -545,7 +571,9 @@ impl Cloud {
             }
             _ => return Err(Code::Server.into()),
         }
-        let received = self.write_as(&me.key, |tx| Receiver { tx, person: &me.person }.page(token.as_deref(), &res))?;
+        let received =
+            self.write_as(&me.key, |tx| Receiver { tx, person: &me.person, dropped: self.dropped() }.page(token.as_deref(), &res))?;
+        self.clean_up().await;
         let results = res.list("results")?.len();
         if results > 0 || !res.list("rows")?.is_empty() {
             self.changed();
@@ -562,11 +590,12 @@ fn number(json: Json, key: &str, v: Option<i64>) -> Json {
     }
 }
 
-/// 送信待ちの変更が使うファイル。大きさは、前の版と同じものなら分かる
+/// 送信待ちの変更が使うファイル。大きさは、端末にあるか、前の版と同じものなら分かる
 fn pending_files(tx: &Tx<'_>, group: &str, item: &str, k: i64) -> Result<Vec<ItemFile>> {
     tx.all(
-        "SELECT f.id, r.size, coalesce(r.missing, 0) FROM outbox_files f
-         LEFT JOIN refs r ON r.group_id = ?1 AND r.item = ?2 AND r.id = f.id WHERE f.k = ?3 GROUP BY f.pos ORDER BY f.pos",
+        "SELECT u.id, coalesce(f.size, r.size), f.size IS NULL AND coalesce(r.missing, 0) FROM outbox_files u
+         LEFT JOIN files f ON f.group_id = ?1 AND f.id = u.id
+         LEFT JOIN refs r ON r.group_id = ?1 AND r.item = ?2 AND r.id = u.id WHERE u.k = ?3 GROUP BY u.pos ORDER BY u.pos",
         params![group, item, k],
         |r| Ok(ItemFile { id: r.get(0)?, size: r.get(1)?, missing: r.get(2)? }),
     )
@@ -603,15 +632,33 @@ impl Default for Batch {
         Batch { ops: "[]".into(), sent: Vec::new(), rest: false }
     }
 }
-/// 送信待ちの先頭から、件数と量の上限まで
+/// 送信待ちの先頭から、件数と量の上限まで。ファイルを送り終えていない件は後にし、ほかの件は先に送る。
+/// 同じ件の変更の順番は変えない。「家族にする」は、そのまとまりの変更が全部出てから送る
 fn batch(tx: &Tx<'_>) -> Result<Batch> {
     let mut out = Batch { ops: "[".into(), ..Batch::default() };
+    let unsent = "(f.state = 'adding' OR (f.state = 'unsent' AND f.denied = 0))";
+    let any = tx.get(&format!("SELECT 1 FROM files f WHERE {unsent} LIMIT 1"), [], |_| Ok(()))?.is_some();
+    let blocked = format!("SELECT 1 FROM outbox_files u JOIN files f ON f.group_id = ? AND f.id = u.id WHERE u.k = ? AND {unsent}");
+    // 後にする件と、そのまとまり（件は空）
+    let mut later: HashSet<(String, Option<String>)> = HashSet::new();
     tx.each(
         "SELECT k, uid, kind, service, group_id, at, id, data, scope, base, base_ver, seen, cancels FROM outbox ORDER BY k",
         [],
         |r| {
             let (k, uid, kind, group): (i64, String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(4)?);
             let text = |n: usize| Ok::<_, Error>(r.get_ref(n)?.as_str_or_null().map_err(|_| Code::Local)?);
+            if any && kind != "group" {
+                let at = (group.clone(), text(6)?.map(String::from));
+                let wait = match kind.as_str() {
+                    "share" => text(8)? == Some(Scope::Family.as_str()) && later.contains(&at),
+                    _ => later.contains(&at) || tx.get(&blocked, params![group, k], |_| Ok(()))?.is_some(),
+                };
+                if wait {
+                    later.insert(at);
+                    later.insert((group, None));
+                    return Ok(true);
+                }
+            }
             let op = Json::new().text("uid", &uid).text("group", &group).int("at", r.get(5)?).text("kind", &kind);
             let op = match kind.as_str() {
                 "group" => op.text("service", &r.get::<_, String>(3)?),

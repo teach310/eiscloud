@@ -4,9 +4,11 @@
 //! 切断、遅れ、割り込みは、全部、試験の側（test/harness.ts）が起こす。
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::future::poll_fn;
+use std::io::{Cursor, Read as _};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,34 +16,60 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use eiscloud::db::Outside as _;
 use eiscloud::json::{Object, Raw, push_string};
-use eiscloud_client::outside::{Later, Net, Offline, Outside, Reply};
+use eiscloud_client::outside::{Incoming, Later, Net, Offline, Outside, PartInfo, Received, Reply, Wanted};
 use eiscloud_client::protocol::Scope;
 use eiscloud_client::store::Store;
-use eiscloud_client::{Cloud, Error, FileRef, GroupView, Held, ItemView, Options, Outcome, Result, Version};
+use eiscloud_client::{
+    Body, Cloud, Error, FileRef, FileState, FileView, GroupView, Held, ItemView, NewFile, Options, Outcome, Progress, Result, Version,
+};
 
 use crate::{Scripted, text, whole};
 
 /// 試験の側に伝えること。JSON の配列の中身
 type Events = Rc<RefCell<Vec<String>>>;
 
-/// 試験の側が決める時刻と、サーバーと同じ1本の乱数
-#[derive(Clone, Default)]
-struct Script(Scripted);
+/// 試験の側が決める時刻と、サーバーと同じ1本の乱数。待つのは、試験の側に頼む
+#[derive(Clone)]
+struct Script {
+    clock: Scripted,
+    /// 先に決めてある ID。乱数より先に使う
+    ids: Rc<RefCell<VecDeque<Vec<u8>>>>,
+    wire: Wire,
+}
 impl Outside for Script {
     fn now(&self) -> i64 {
-        self.0.now()
+        self.clock.now()
     }
     fn random(&self, out: &mut [u8]) {
-        self.0.random(out);
+        match self.ids.borrow_mut().pop_front() {
+            Some(id) => out.copy_from_slice(&id),
+            None => self.clock.random(out),
+        }
+    }
+    fn sleep(&self, ms: u64) -> Later<'_, ()> {
+        let wait = self.wire.ask("sleep", &format!(r#""ms":{ms}"#));
+        Box::pin(async move { drop(wait.await) })
+    }
+    fn offload(&self, work: Box<dyn FnOnce() + Send>) -> Later<'_, ()> {
+        // 順番が毎回同じになるように、ここでする
+        work();
+        Box::pin(async {})
     }
 }
 
 /// 返事を待っている通信
 struct Call {
-    answer: Option<std::result::Result<Reply, Offline>>,
+    answer: Option<std::result::Result<Answer, Offline>>,
     waker: Option<Waker>,
+    sent: Option<Rc<Cell<u64>>>,
+}
+struct Answer {
+    status: Option<u16>,
+    body: String,
+    server: Option<String>,
 }
 type Calls = Rc<RefCell<HashMap<i64, Call>>>;
+#[derive(Clone)]
 struct Wire {
     /// どの端末の通信か
     cloud: i64,
@@ -49,17 +77,19 @@ struct Wire {
     calls: Calls,
     events: Events,
 }
-/// やめたら、待っていたことも忘れる
+/// やめたら、待っていたことも忘れ、試験の側にも伝える
 struct Waiting {
     id: i64,
     calls: Calls,
+    events: Events,
 }
 impl Future for Waiting {
-    type Output = std::result::Result<Reply, Offline>;
+    type Output = std::result::Result<Answer, Offline>;
     fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut calls = self.calls.borrow_mut();
         let Some(call) = calls.get_mut(&self.id) else { return Poll::Ready(Err(Offline)) };
         if let Some(answer) = call.answer.take() {
+            calls.remove(&self.id);
             return Poll::Ready(answer);
         }
         call.waker = Some(cx.waker().clone());
@@ -68,18 +98,97 @@ impl Future for Waiting {
 }
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.calls.borrow_mut().remove(&self.id);
+        if self.calls.borrow_mut().remove(&self.id).is_some() {
+            self.events.borrow_mut().push(format!(r#"{{"t":"stop","call":{}}}"#, self.id));
+        }
+    }
+}
+impl Wire {
+    fn ask(&self, t: &str, rest: &str) -> Waiting {
+        let id = self.next.get();
+        self.next.set(id + 1);
+        self.calls.borrow_mut().insert(id, Call { answer: None, waker: None, sent: None });
+        self.events.borrow_mut().push(format!(r#"{{"t":"{t}","cloud":{},"call":{id},{rest}}}"#, self.cloud));
+        Waiting { id, calls: self.calls.clone(), events: self.events.clone() }
+    }
+}
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+fn from_hex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("16進")).collect()
+}
+fn read_all(mut body: Body) -> String {
+    let mut bytes = Vec::new();
+    body.read_to_end(&mut bytes).expect("読む");
+    to_hex(&bytes)
+}
+/// 試験の側にある、受け取っている途中の中身
+struct Stream {
+    wire: Wire,
+    id: i64,
+}
+impl Incoming for Stream {
+    fn next(&mut self) -> Later<'_, std::result::Result<Option<Vec<u8>>, Offline>> {
+        let wait = self.wire.ask("next", &format!(r#""stream":{}"#, self.id));
+        Box::pin(async move {
+            let got = wait.await?;
+            Ok((got.status == Some(200)).then(|| from_hex(&got.body)))
+        })
+    }
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.wire.events.borrow_mut().push(format!(r#"{{"t":"close","stream":{}}}"#, self.id));
     }
 }
 impl Net for Wire {
     fn call<'a>(&'a self, path: &'a str, key: Option<&'a str>, body: String) -> Later<'a, std::result::Result<Reply, Offline>> {
-        let id = self.next.replace(self.next.get() + 1);
-        self.calls.borrow_mut().insert(id, Call { answer: None, waker: None });
         let key = key.map_or("null".into(), string);
-        let event = format!(r#"{{"t":"call","cloud":{},"call":{id},"path":"{path}","key":{key},"body":{body}}}"#, self.cloud);
-        self.events.borrow_mut().push(event);
-        Box::pin(Waiting { id, calls: self.calls.clone() })
+        let wait = self.ask("call", &format!(r#""path":"{path}","key":{key},"body":{body}"#));
+        Box::pin(async move { wait.await.map(reply) })
     }
+    fn send<'a>(
+        &'a self,
+        key: &'a str,
+        part: PartInfo<'a>,
+        body: Body,
+        sent: &'a dyn Fn(u64),
+    ) -> Later<'a, std::result::Result<Reply, Offline>> {
+        let [key, group, id, hash] = [key, part.group, part.id, part.hash].map(string);
+        let mut wait = self.ask(
+            "part",
+            &format!(r#""key":{key},"group":{group},"id":{id},"part":{},"hash":{hash},"hex":"{}""#, part.part, read_all(body)),
+        );
+        let now = Rc::new(Cell::new(0));
+        if let Some(call) = self.calls.borrow_mut().get_mut(&wait.id) {
+            call.sent = Some(now.clone());
+        }
+        let mut last = 0;
+        Box::pin(poll_fn(move |cx| {
+            if now.get() > last {
+                last = now.get();
+                sent(last);
+            }
+            std::pin::Pin::new(&mut wait).poll(cx).map(|got| got.map(reply))
+        }))
+    }
+    fn receive<'a>(&'a self, key: &'a str, file: Wanted<'a>, from: u64) -> Later<'a, std::result::Result<Received, Offline>> {
+        let [key, group, id, hash] = [key, file.group, file.id, file.hash].map(string);
+        let wait = self.ask("get", &format!(r#""key":{key},"group":{group},"id":{id},"hash":{hash},"from":{from}"#));
+        let id = wait.id;
+        Box::pin(async move {
+            let got = wait.await?;
+            let stream = (got.body == "stream").then(|| Box::new(Stream { wire: self.clone(), id }) as Box<dyn Incoming>);
+            Ok(Received { status: got.status.unwrap_or(500), body: stream })
+        })
+    }
+}
+fn reply(a: Answer) -> Reply {
+    Reply { status: a.status.unwrap_or(500), body: a.body, server: a.server }
 }
 
 struct Awake(AtomicBool);
@@ -124,7 +233,7 @@ impl Clients {
             "store" => {
                 let store = match text(h, "dir") {
                     Some(dir) => Store::open(Path::new(&dir)),
-                    None => Store::in_memory(),
+                    None => Store::in_memory(PathBuf::from(text(h, "bodies").unwrap_or_default())),
                 };
                 match store {
                     Ok(store) => drop(self.stores.insert(id, Rc::new(store))),
@@ -146,14 +255,20 @@ impl Clients {
                 Some(format!("{{\"ok\":{}}}", done.is_ok()))
             }
             "open" => {
-                let script = Script::default();
-                script.0.with(|s| s.0 = whole(h, "now").unwrap_or_default());
-                let net = Wire { cloud: id, next: self.next.clone(), calls: self.calls.clone(), events: self.events.clone() };
-                let options = Options { merge_ms: whole(h, "mergeMs").unwrap_or_default() };
+                let wire = Wire { cloud: id, next: self.next.clone(), calls: self.calls.clone(), events: self.events.clone() };
+                let script = Script { clock: Scripted::default(), ids: Rc::default(), wire: wire.clone() };
+                script.clock.with(|s| s.0 = whole(h, "now").unwrap_or_default());
+                let options = Options {
+                    merge_ms: whole(h, "mergeMs").unwrap_or_default(),
+                    keep_bytes: whole(h, "keepBytes").map(i64::unsigned_abs),
+                    part_bytes: whole(h, "partBytes").unwrap_or(1).unsigned_abs(),
+                };
                 let store = self.stores[&whole(h, "store").unwrap_or_default()].clone();
-                let cloud = match Cloud::open(store, Rc::new(net), Rc::new(script.clone()), options) {
-                    Ok(cloud) => cloud,
-                    Err(e) => return Some(format!(r#"{{"error":"{e}"}}"#)),
+                let mut opening = std::pin::pin!(Cloud::open(store, Rc::new(wire), Rc::new(script.clone()), options));
+                let cloud = match opening.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Ready(Ok(cloud)) => cloud,
+                    Poll::Ready(Err(e)) => return Some(format!(r#"{{"error":"{e}"}}"#)),
+                    Poll::Pending => panic!("開くときに、待つところはないはず"),
                 };
                 let events = self.events.clone();
                 cloud.on_change(move || events.borrow_mut().push(format!(r#"{{"t":"changed","cloud":{id}}}"#)));
@@ -164,29 +279,43 @@ impl Clients {
             "kill" => {
                 self.tasks.retain(|_, t| t.cloud != id);
                 self.clouds.remove(&id);
-                Some("{}".into())
+                Some(self.state(id))
             }
-            "start" | "reply" => {
+            // 1つの頼みごとだけを、待つのをやめる
+            "cancel" => {
+                self.tasks.remove(&whole(h, "task").unwrap_or_default());
+                self.turn();
+                Some(self.state(id))
+            }
+            "start" | "reply" | "sent" => {
                 let client = self.clouds.get(&id)?;
                 let script = client.script.clone();
-                script.0.with(|s| {
+                script.clock.with(|s| {
                     s.0 = whole(h, "now").unwrap_or_default();
                     s.1 = whole(h, "random").and_then(|n| u32::try_from(n).ok());
                 });
                 if op == "start" {
-                    let work = start(client.cloud.clone(), Raw::parse(body).and_then(Raw::object).expect("JSON"));
+                    let args = Raw::parse(body).and_then(Raw::object).expect("JSON");
+                    script.ids.borrow_mut().extend(texts(&args, "ids").iter().map(|id| from_hex(id)));
+                    let task = whole(h, "task").unwrap_or_default();
+                    let work = start(client.cloud.clone(), args, task, &self.events);
                     let awake = Arc::new(Awake(AtomicBool::new(true)));
                     self.tasks.insert(whole(h, "task").unwrap_or_default(), Task { cloud: id, work, awake });
                 } else if let Some(call) = self.calls.borrow_mut().get_mut(&whole(h, "call").unwrap_or_default()) {
-                    let status = whole(h, "status").and_then(|n| u16::try_from(n).ok());
-                    call.answer =
-                        Some(status.map_or(Err(Offline), |status| Ok(Reply { status, body: body.into(), server: text(h, "server") })));
+                    if op == "sent" {
+                        call.sent.as_ref().expect("部分").set(whole(h, "bytes").unwrap_or_default().unsigned_abs());
+                    } else {
+                        let status = whole(h, "status").and_then(|n| u16::try_from(n).ok());
+                        call.answer = Some(status.map_or(Err(Offline), |status| {
+                            Ok(Answer { status: Some(status), body: body.into(), server: text(h, "server") })
+                        }));
+                    }
                     if let Some(waker) = call.waker.take() {
                         waker.wake();
                     }
                 }
                 self.turn();
-                self.random = script.0.with(|s| s.1);
+                self.random = script.clock.with(|s| s.1);
                 Some(self.state(id))
             }
             _ => panic!("知らない操作"),
@@ -213,10 +342,10 @@ impl Clients {
         }
     }
     fn state(&self, id: i64) -> String {
-        let cloud = &self.clouds[&id].cloud;
-        let person = cloud.person().map_or("null".into(), |p| string(&p));
+        let cloud = self.clouds.get(&id).map(|c| &c.cloud);
+        let person = cloud.and_then(|c| c.person()).map_or("null".into(), |p| string(&p));
         let events = std::mem::take(&mut *self.events.borrow_mut()).join(",");
-        format!(r#"{{"person":{person},"rebuilt":{},"events":[{events}]}}"#, cloud.rebuilt())
+        format!(r#"{{"person":{person},"rebuilt":{},"events":[{events}]}}"#, cloud.is_some_and(|c| c.rebuilt()))
     }
 }
 
@@ -233,7 +362,7 @@ fn optional(v: Option<i64>) -> String {
 }
 
 /// 頼まれたことを始める
-fn start(cloud: Rc<Cloud>, args: Object<'_>) -> Later<'static, Result<String>> {
+fn start(cloud: Rc<Cloud>, args: Object<'_>, task: i64, events: &Events) -> Later<'static, Result<String>> {
     let text = |key: &str| text(&args, key).unwrap_or_default();
     let maybe = |key: &str| crate::text(&args, key);
     let (group, id, key, service) = (text("group"), text("id"), text("key"), maybe("service"));
@@ -246,14 +375,7 @@ fn start(cloud: Rc<Cloud>, args: Object<'_>) -> Later<'static, Result<String>> {
             Box::pin(async move { cloud.register(&code, &name).await.map(nothing) })
         }
         "forget" => Box::pin(async move { cloud.forget().await.map(nothing) }),
-        "sync" => Box::pin(async move {
-            Ok(string(match cloud.sync().await {
-                Outcome::Ok => "ok",
-                Outcome::Offline => "offline",
-                Outcome::Unregistered => "unregistered",
-                Outcome::Error => "error",
-            }))
-        }),
+        "sync" => Box::pin(async move { Ok(outcome(cloud.sync().await)) }),
         "groups" => Box::pin(async move { Ok(list(cloud.groups(&service.unwrap_or_default())?, |g| group_json(&g))) }),
         "items" => Box::pin(async move {
             let mut out = Vec::new();
@@ -292,7 +414,40 @@ fn start(cloud: Rc<Cloud>, args: Object<'_>) -> Later<'static, Result<String>> {
         "held" => Box::pin(async move { Ok(list(cloud.held(service.as_deref())?, |h| held_json(&h))) }),
         "blockedShares" => Box::pin(async move { Ok(list(cloud.blocked_shares(service.as_deref())?, |g| string(&g))) }),
         "resendHeld" => Box::pin(async move { cloud.resend_held(&key, scope).await.map(nothing) }),
-        "saveHeldAsNew" => Box::pin(async move { Ok(string(&cloud.save_held_as_new(&key).await?)) }),
+        "saveHeldAsNew" => {
+            // 書き直した中身は、試験の側が先に作ってある
+            let data = maybe("data");
+            Box::pin(async move {
+                Ok(string(&match data {
+                    Some(data) => cloud.save_held_as_new_with(&key, |_: &str, _: &[NewFile]| data).await?,
+                    None => cloud.save_held_as_new(&key).await?,
+                }))
+            })
+        }
+        "addFile" => {
+            let bytes = from_hex(&text("hex"));
+            Box::pin(async move { Ok(string(&cloud.add_file(&group, Cursor::new(bytes)).await?)) })
+        }
+        "openFile" => {
+            let from = args.get("ref").and_then(Raw::object).map(|r| FileRef {
+                id: crate::text(&r, "id").unwrap_or_default(),
+                size: whole(&r, "size").unwrap_or_default(),
+                hash: crate::text(&r, "hash").unwrap_or_default(),
+                missing: r.get("missing").is_some_and(Raw::truthy),
+            });
+            let events = events.clone();
+            let progress: Progress = Rc::new(move |done, size| {
+                events.borrow_mut().push(format!(r#"{{"t":"progress","task":{task},"done":{done},"size":{size}}}"#));
+            });
+            Box::pin(async move { Ok(string(&read_all(cloud.open_file(&group, &id, from.as_ref(), Some(progress)).await?))) })
+        }
+        "stopFile" => Box::pin(async move { Ok(cloud.stop_file(&group, &id).await?.to_string()) }),
+        "files" => Box::pin(async move { Ok(list(cloud.files(Some(group.as_str()).filter(|g| !g.is_empty()))?, |f| file_json(&f))) }),
+        "sendFiles" => Box::pin(async move { Ok(outcome(cloud.send_files().await)) }),
+        "fileUsage" => Box::pin(async move {
+            let u = cloud.file_usage().await?;
+            Ok(format!(r#"{{"used":{},"limit":{}}}"#, u.used, u.limit))
+        }),
         "discardHeld" => Box::pin(async move { cloud.discard_held(&key).await.map(nothing) }),
         "history" => Box::pin(async move {
             let h = cloud.history(&group, &id, before).await?;
@@ -356,6 +511,26 @@ fn start(cloud: Rc<Cloud>, args: Object<'_>) -> Later<'static, Result<String>> {
         }),
         other => panic!("知らない操作 {other}"),
     }
+}
+
+fn outcome(o: Outcome) -> String {
+    string(match o {
+        Outcome::Ok => "ok",
+        Outcome::Offline => "offline",
+        Outcome::Unregistered => "unregistered",
+        Outcome::Error => "error",
+    })
+}
+fn file_json(f: &FileView) -> String {
+    let state = match f.state {
+        FileState::Waiting => "waiting",
+        FileState::Sending => "sending",
+        FileState::Receiving => "receiving",
+        FileState::Here => "here",
+    };
+    let error = f.error.map_or("null".into(), |e| string(e.as_str()));
+    let [group, id] = [&f.group, &f.id].map(|v| string(v));
+    format!(r#"{{"group":{group},"id":{id},"size":{},"error":{error},"done":{},"state":"{state}"}}"#, f.size, f.done)
 }
 
 struct Written {
@@ -479,6 +654,19 @@ fn dump(store: &Store, table: &str) -> String {
              'wroteAt', wrote_at, 'files', json((SELECT json_group_array(id ORDER BY pos) FROM held_files f WHERE f.k = t.k))"
                 .to_string(),
             "k",
+        ),
+        "files" => (
+            format!(
+                "'k', group_id || '/' || id, 'group', group_id, 'id', id, 'size', size, 'hash', hash, 'state', state, 'body', body, 'added', {},
+                 'at', at, 'sent', sent, 'resend', {}, 'ask', {}, 'denied', {}, 'lost', lost, 'gone', {}, 'check', {}, 'error', error",
+                flag("added"),
+                flag("resend"),
+                flag("ask"),
+                flag("denied"),
+                flag("gone"),
+                flag("checking")
+            ),
+            "group_id || '/' || id",
         ),
         _ => return "[]".into(),
     };

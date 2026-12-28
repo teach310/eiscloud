@@ -5,6 +5,7 @@ use rusqlite::params;
 
 use crate::cloud::{Cloud, SEND_BYTES};
 use crate::error::{Code, Result};
+use crate::files;
 use crate::protocol::{OPS_PER_REQUEST, Scope, Status};
 use crate::store::Tx;
 use crate::wire::{Account, Fields, FileRef, Json, status};
@@ -162,6 +163,7 @@ impl Cloud {
                 // 失われた時点の印を付けて、サーバーに断ってもらう。seen は受け取りの途中だと古く、失われていないことがある
                 tx.set_text("seen", from)?;
                 tx.run("UPDATE outbox SET seen = ? WHERE kind = 'share'", [from])?;
+                files::rewound(tx, &me.person, from)?;
             }
             tx.run("UPDATE groups SET seq = 0", [])?;
             tx.run("UPDATE items SET seq = 0", [])?;

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, appendFileSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { Op } from '../src/shared/protocol.ts';
 import { LIMITS } from '../src/shared/protocol.ts';
-import { Device, World } from './harness.ts';
+import { DAY, Device, World } from './harness.ts';
 import { RustStore } from './rust-client.ts';
 import { TESTKIT } from './testkit.ts';
 
@@ -15,17 +15,29 @@ import { TESTKIT } from './testkit.ts';
 const code = (c: string) => ({ code: c });
 /** 記録をディスクに置く端末 */
 async function onDisk(w: World, person: string, dir = w.file()): Promise<{ d: Device; store: RustStore; dir: string }> {
-  const store = new RustStore(dir);
+  const store = new RustStore({ dir });
   return { d: await w.device(person, { store }), store, dir };
 }
 /** アプリを終えて、ディスクに残ったものから始め直す */
 async function restart(d: Device, dir: string): Promise<{ d: Device; store: RustStore }> {
   d.cloud.close();
   d.store.close();
-  const store = new RustStore(dir);
+  const store = new RustStore({ dir });
   const next = new Device(d.world, d.person, { store });
   await next.reopen();
   return { d: next, store };
+}
+/** 書かせ続け、何か出してから ms ミリ秒後に、強制終了する。出したものを返す */
+async function killed(args: string[], ms: number): Promise<string> {
+  const child = spawn(join(TESTKIT, '../eiscloud-writes'), args, { stdio: ['ignore', 'pipe', 'inherit'] });
+  let out = '';
+  const ended = new Promise((done) => child.on('close', (...how) => done(how.join(' '))));
+  const began = new Promise<string>((done) => child.stdout.on('data', (b: Buffer) => { out += b.toString(); done('出た'); }));
+  assert.equal(await Promise.race([began, ended]), '出た', '何も出さずに終わった');
+  await new Promise((done) => setTimeout(done, ms));
+  child.kill('SIGKILL');
+  await ended;
+  return out;
 }
 const bytes = (dir: string) => readdirSync(dir).sort().map((name) => [name, readFileSync(join(dir, name)).toString('latin1')] as const);
 
@@ -43,7 +55,7 @@ test('もっと新しいアプリが作った記録は、断って、何も変�
   };
   version(2);
   const before = bytes(dir);
-  assert.throws(() => new RustStore(dir), code('newer_store'));
+  assert.throws(() => new RustStore({ dir }), code('newer_store'));
   assert.deepEqual(bytes(dir), before);
   version(1);
   const again = await restart(d, dir);
@@ -125,16 +137,10 @@ test('書いている最中に強制終了しても、書けたと返した分�
   const dir = w.file();
   let last = -1;
   for (const ms of [0, 5, 20, 40]) {
-    const child = spawn(join(TESTKIT, '../eiscloud-writes'), [dir, '1000000'], { stdio: ['ignore', 'pipe', 'inherit'] });
-    let out = '';
-    const ended = new Promise((done) => child.on('close', done));
-    await new Promise<void>((done) => child.stdout.on('data', (b: Buffer) => { out += b.toString(); done(); }));
-    await new Promise((done) => setTimeout(done, ms));
-    child.kill('SIGKILL');
-    await ended;
+    const out = await killed([dir, '1000000'], ms);
     const said = out.split('\n').slice(0, -1).map(Number);
     last = said.at(-1)!;
-    const store = new RustStore(dir);
+    const store = new RustStore({ dir });
     const ops = store.rows('outbox').map((r) => r['op'] as Op).filter((op) => op.kind === 'put');
     store.close();
     const ids = new Set(ops.map((op) => op.id));
@@ -233,5 +239,194 @@ test('件がとても多くても書けて、版の一覧に入らないまと�
   await d.share(g, 'private');
   await d.put(g, 'one-more', 1);
   await assert.rejects(d.share(g, 'family'), code('too_large'));
+  w.end();
+});
+
+// ---- ファイル ----
+
+/** ファイルを1つ使う件を書く */
+async function attach(d: Device, group: string, id: string, text: string): Promise<string> {
+  const file = await d.cloud.addFile(group, new Blob([text]));
+  await d.cloud.write((t) => t.put(group, id, id, [file]));
+  return file;
+}
+async function all<T>(list: AsyncIterable<T>): Promise<T[]> {
+  const out: T[] = [];
+  for await (const x of list) out.push(x);
+  return out;
+}
+const open = async (d: Device, group: string, id: string) => (await d.cloud.openFile(group, id)).text();
+/** 1台が足して送った、いくつかのファイル */
+async function shared(w: World, texts: string[]): Promise<{ person: string; g: string; ids: string[] }> {
+  const person = w.person('one');
+  const phone = await w.device(person);
+  const g = await phone.create('notes', 'private');
+  const ids: string[] = [];
+  for (const [i, text] of texts.entries()) ids.push(await attach(phone, g, `i${i}`, text));
+  assert.equal(await phone.cloud.sendFiles(), 'ok');
+  return { person, g, ids };
+}
+
+test('ファイルを足している最中に強制終了しても、ID を返した分は中身が全部ある。書きかけは、7日で消える', async () => {
+  const w = new World();
+  const dir = w.file();
+  const size = 3_000_000;
+  let half = 0;
+  for (const ms of [0, 3, 10, 25, 40]) {
+    const said = (await killed([dir, '1000000', String(size)], ms)).split('\n').slice(0, -1).map((line) => line.split(' ') as [string, string]);
+    const store = new RustStore({ dir });
+    const rows = new Map(store.rows('files').map((r) => [r['id'], r]));
+    for (const [id, letter] of said) {
+      const row = rows.get(id);
+      assert.deepEqual([row?.['state'], row?.['size']], ['unsent', size], `${ms} ミリ秒、${id}`);
+      const body = readFileSync(join(dir, 'bodies', String(row!['body'])));
+      assert.ok(body.length === size && body.every((b) => b === letter.charCodeAt(0)), `${ms} ミリ秒、${id}：${body.length} バイト`);
+    }
+    half += [...rows.values()].filter((r) => r['state'] === 'adding').length;
+    store.close();
+  }
+  assert.ok(half > 0, 'どれも、書いている最中ではなかった');
+  // 書く件がないまま 7 日たつと、足し終えた分も消える
+  const store = new RustStore({ dir });
+  const d = new Device(w, 'x', { store });
+  const at = Math.max(...store.rows('files').map((r) => Number(r['at'])));
+  w.now = at + 7 * DAY - 1000;
+  await d.reopen();
+  assert.ok(store.rows('files').length > 0, '7日たつ前に消えた');
+  w.now = at + 7 * DAY;
+  await d.reopen();
+  assert.deepEqual([store.rows('files'), readdirSync(join(dir, 'bodies'))], [[], []]);
+  d.cloud.close();
+  store.close();
+  w.end();
+});
+
+test('受け取っている途中で落ちたら、続きから受け取る。書き切っていない終わりは捨てる', async () => {
+  const w = new World();
+  const text = '0123456789'.repeat(5); // 8 バイトずつ、7つの部分
+  const { person, g, ids: [id] } = await shared(w, [text]);
+  const { d, dir } = await onDisk(w, person);
+  await d.sync();
+  const receive = d.files.receive;
+  d.files.receive = async (...args) => {
+    const { status, body } = await receive(...args);
+    return { status, body: (async function* () {
+      yield* (await all(body!)).slice(0, 1); // 半分だけ届いて、落ちる
+      d.cloud.close();
+    })() };
+  };
+  void open(d, g, id!);
+  await new Promise((done) => setTimeout(done, 20));
+  d.store.close();
+  const [name] = readdirSync(join(dir, 'bodies'));
+  appendFileSync(join(dir, 'bodies', name!), 'ごみ');
+  const store = new RustStore({ dir });
+  const next = new Device(w, person, { store });
+  await next.reopen();
+  assert.deepEqual(await next.cloud.files(), []); // 受け取りかけは、画面に出さない
+  const from: number[] = [];
+  const again = next.files.receive;
+  next.files.receive = (key, file, at, signal) => (from.push(at), again(key, file, at, signal));
+  assert.equal(await open(next, g, id!), text);
+  assert.deepEqual(from, [24]); // 25 バイト届いていて、終わった部分は3つ
+  next.offline = true;
+  assert.equal(await open(next, g, id!), text);
+  w.end();
+});
+
+test('記録を消して、中身を消す前に落ちても、次に開いたときに消える', async () => {
+  const w = new World();
+  const { d, store, dir } = await onDisk(w, w.person('one'));
+  const g = await d.create('notes', 'private');
+  const id = await attach(d, g, 'x', '残す');
+  writeFileSync(join(dir, 'bodies', 'f'.repeat(32)), 'どこからも指されていない');
+  store.sql(`INSERT INTO hashes VALUES ('${'f'.repeat(32)}', 0, 'x')`);
+  const { d: next, store: after } = await restart(d, dir);
+  assert.deepEqual(readdirSync(join(dir, 'bodies')).length, 1);
+  assert.deepEqual(after.sql("INSERT INTO hashes VALUES ('" + 'f'.repeat(32) + "', 0, 'x')"), true); // 前の行も消えている
+  assert.equal(await open(next, g, id), '残す');
+  const modes = ['bodies', join('bodies', readdirSync(join(dir, 'bodies'))[0]!)].map((x) => (statSync(join(dir, x)).mode & 0o777).toString(8));
+  assert.deepEqual(modes, ['700', '600']);
+  w.end();
+});
+
+test('置き場が足りない端末で、いくつも同時に開いても、どれも開ける', async () => {
+  const w = new World();
+  const texts = ['a', 'b', 'c', 'd'].map((x) => x.repeat(60));
+  const { person, g, ids } = await shared(w, texts);
+  const d = await w.device(person, { store: new RustStore({ limit: 100 }) });
+  await d.sync();
+  for (let i = 0; i < 5; i++) assert.deepEqual(await Promise.all(ids.map((id) => open(d, g, id))), texts);
+  const kept = await Promise.all((await d.store.bodies.keys()).map(async (k) => (await d.store.bodies.get(k))!.size));
+  assert.ok(kept.reduce((a, b) => a + b, 0) <= 100);
+  d.cloud.close();
+  d.store.close();
+  w.end();
+});
+
+test('同じファイルを2か所で開いて、先に開いたほうがやめても、もう片方は開ける。届いた分は受け取り直さない', async () => {
+  const w = new World();
+  const text = '0123456789'.repeat(5);
+  const { person, g, ids: [id] } = await shared(w, [text]);
+  const d = await w.device(person, { store: new RustStore() });
+  await d.sync();
+  const from: number[] = [];
+  const receive = d.files.receive;
+  const wait = Promise.withResolvers<void>();
+  d.files.receive = async (key, file, at, signal) => {
+    from.push(at);
+    const { status, body } = await receive(key, file, at, signal);
+    if (from.length > 1) return { status, body };
+    return { status, body: (async function* () {
+      yield* (await all(body!)).slice(0, 1);
+      await wait.promise; // ここで止まっている
+    })() };
+  };
+  const stop = new AbortController();
+  const first = d.cloud.openFile(g, id!, { signal: stop.signal });
+  const second = open(d, g, id!);
+  await new Promise((done) => setTimeout(done, 20));
+  stop.abort();
+  await assert.rejects(first, code('offline'));
+  assert.equal(await second, text);
+  assert.deepEqual(from, [0, 24]);
+  wait.resolve();
+  d.cloud.close();
+  d.store.close();
+  w.end();
+});
+
+test('ファイルを預けた直後に止まり、使う件を送っていなくても、次の sendFiles で送る', async () => {
+  const w = new World();
+  const { d, dir } = await onDisk(w, w.person('one'));
+  const g = await d.create('notes', 'private');
+  const id = await attach(d, g, 'x', '中身');
+  await d.sync();
+  d.afterReply = async () => {
+    if (w.app.db.get('SELECT 1 FROM files WHERE done = 1')) d.cloud.close(); // finish に 200 が返ったところ
+  };
+  void d.cloud.sendFiles();
+  await new Promise((done) => setTimeout(done, 20));
+  const { d: next, store } = await restart(d, dir);
+  assert.deepEqual([await next.cloud.pendingCount(), store.rows('files').map((f) => f['state'])], [1, ['unsent']]);
+  w.now += 16_000; // 落ちた端末が持っていた、送る役の期限が切れるまで
+  assert.equal(await next.cloud.sendFiles(), 'ok');
+  assert.equal(await next.cloud.pendingCount(), 0);
+  // 預かったと記録したあと、同期の前に止まった場合。送るファイルは、もうない
+  const second = await attach(next, g, 'y', '中身2');
+  next.onArrive = async (path) => {
+    if (path === '/v1/sync') next.cloud.close();
+    return () => undefined;
+  };
+  void next.cloud.sendFiles();
+  await new Promise((done) => setTimeout(done, 20));
+  const { d: last, store: after } = await restart(next, dir);
+  assert.deepEqual([await last.cloud.pendingCount(), after.rows('files').map((f) => f['state'])], [1, ['here', 'here']]);
+  w.now += 16_000;
+  assert.equal(await last.cloud.sendFiles(), 'ok');
+  assert.equal(await last.cloud.pendingCount(), 0);
+  const mac = await w.device(d.person);
+  await mac.sync();
+  assert.deepEqual([await open(mac, g, id), await open(mac, g, second)], ['中身', '中身2']);
   w.end();
 });

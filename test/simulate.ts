@@ -45,20 +45,6 @@ export async function simulate(seed: number, opts: SimOptions): Promise<string> 
   }
 }
 
-/** 端末の置き場に上限がある端末 */
-class SmallStore extends MemoryStore {
-  constructor(limit: number) {
-    super();
-    const { put, get, keys } = this.bodies;
-    this.bodies.put = async (k, body) => {
-      let total = body.size;
-      for (const key of await keys()) if (key !== k) total += (await get(key))!.size;
-      if (total > limit) throw new DOMException('full', 'QuotaExceededError');
-      return put(k, body);
-    };
-  }
-}
-
 const ownerOf = (group: string): string => group.split('.')[0]!;
 const flat = <T>(lists: Promise<T[]>[]): Promise<T[]> => Promise.all(lists).then((l) => l.flat());
 
@@ -154,7 +140,7 @@ class Simulation {
     if (r.chance(0.3)) this.reopenServer({ limit: 150 + r.int(300) });
     for (const p of [w.person('one'), w.person('two')]) {
       for (let i = 0; i < 2; i++) {
-        const store = r.chance(0.3) ? new SmallStore(60 + r.int(100)) : new MemoryStore();
+        const store = w.store(r.chance(0.3) ? 60 + r.int(100) : null);
         const d = await w.device(p, { mergeMs: this.mergeMs, store });
         const tab = new Device(w, p, { store: d.store, mergeMs: this.mergeMs });
         await tab.reopen();

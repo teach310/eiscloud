@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import type { CloudError } from '../src/client/index.ts';
 import { LIMITS, type Op } from '../src/shared/protocol.ts';
-import { Device, MIN, World, random, testing, withFiles } from './harness.ts';
+import { Device, MIN, World, random, testing } from './harness.ts';
 
 async function family() {
   const w = new World();
@@ -23,7 +23,7 @@ const settle = async (...ds: Device[]) => {
   for (let i = 0; i < 2; i++) for (const d of ds) await d.sync();
 };
 
-test('「自分だけ」のデータは、中身も ID もサービス名も、家族への返事に入らない', withFiles, async () => {
+test('「自分だけ」のデータは、中身も ID もサービス名も、家族への返事に入らない', async () => {
   const { w, one, two, phone, other } = await family();
   const g = await phone.create('diary', 'private');
   await phone.put(g, 'item-secret', 'SECRET1');
@@ -841,7 +841,7 @@ async function repliesWith(size: number | null, recover = false): Promise<string
   w.end();
   return out;
 }
-test('家族に見えない件があるか、どれだけ大きいかで、家族への返事は1バイトも変わらない', withFiles, async () => {
+test('家族に見えない件があるか、どれだけ大きいかで、家族への返事は1バイトも変わらない', async () => {
   for (const [recover, sizes] of [[false, [1, 4_000, 200_000]], [true, [1]]] as const) {
     const none = await repliesWith(null, recover);
     assert.ok(none.length > 50);
