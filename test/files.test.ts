@@ -1221,3 +1221,116 @@ test('記録があるのに中身がなくなっていたら、次の起動で�
     w.end();
   }
 });
+
+test('置き場が足りない端末で、いくつも同時に開いても、どれも開ける。別のタブが、受け取っている最中のものを捨てても開ける', async () => {
+  const { w, phone, mac } = await family();
+  const { put, keys, get } = mac.store.bodies;
+  mac.store.bodies.put = async (k, body) => {
+    let total = body.size;
+    for (const key of await keys()) if (key !== k) total += (await get(key))?.size ?? 0;
+    if (total > 100) throw new DOMException('full', 'QuotaExceededError');
+    return put(k, body);
+  };
+  const g = await phone.create('things', 'private');
+  const texts = ['a', 'b', 'c', 'd'].map((x) => x.repeat(60));
+  const ids: string[] = [];
+  for (const [i, text] of texts.entries()) ids.push(await attach(phone, g, `i${i}`, text));
+  await send(phone);
+  await mac.sync();
+  for (let i = 0; i < 5; i++) assert.deepEqual(await Promise.all(ids.map((id) => open(mac, g, id))), texts);
+  const tab = new Device(w, mac.person, { store: mac.store });
+  await tab.reopen();
+  for (let i = 0; i < 5; i++) assert.deepEqual(await Promise.all(ids.map((id, n) => open(n % 2 ? tab : mac, g, id))), texts);
+  w.end();
+});
+
+test('同じファイルを2か所で開いて、先に開いたほうがやめても、もう片方は開ける。みんながやめたら受け取るのも止まり、また開ける', async () => {
+  const { w, phone, mac } = await family();
+  const g = await phone.create('things', 'private');
+  const id = await attach(phone, g, 'a', TEXT);
+  await send(phone);
+  await mac.sync();
+  const { receive } = mac.files;
+  let count = 0;
+  let signal!: AbortSignal;
+  mac.files.receive = async (key, file, from, stop) => {
+    count++;
+    signal = stop;
+    await new Promise<void>((go, fail) => {
+      const timer = setTimeout(go, 20);
+      stop.addEventListener('abort', () => {
+        clearTimeout(timer);
+        fail(new Error('offline'));
+      });
+    });
+    return receive(key, file, from, stop);
+  };
+  const start = (stop: AbortController) => mac.cloud.openFile(g, id, { signal: stop.signal });
+  const begun = () => new Promise((done) => setTimeout(done, 5));
+  const [one, two, three] = [new AbortController(), new AbortController(), new AbortController()];
+  const first = start(one);
+  const second = open(mac, g, id);
+  await begun();
+  one.abort();
+  await assert.rejects(first, code('offline'));
+  assert.equal(await second, TEXT);
+  assert.equal(count, 1);
+
+  await mac.store.tx('readwrite', async (tx) => {
+    for (const f of await tx.all('files')) tx.del('files', f.k);
+    for (const h of await tx.all('hashes')) tx.del('hashes', h.k);
+  });
+  const both = [start(two), start(three)];
+  await begun();
+  two.abort();
+  assert.equal(signal.aborted, false);
+  three.abort();
+  for (const b of both) await assert.rejects(b, code('offline'));
+  assert.equal(signal.aborted, true);
+  assert.equal(await open(mac, g, id), TEXT);
+  assert.equal(count, 3);
+  w.end();
+});
+
+test('ファイルを預けた直後に止まり、使う件を送っていなくても、次の sendFiles で送る', async () => {
+  const { w, phone, mac } = await family();
+  const g = await phone.create('things', 'private');
+  await phone.sync();
+  const id = await attach(phone, g, 'a', TEXT);
+  // 預かったと記録したあと、使う件を送る前に、アプリが落ちる
+  phone.onArrive = async (path) => {
+    if (path !== '/v1/sync') return () => undefined;
+    phone.cloud.close();
+    return new Promise(() => undefined);
+  };
+  void phone.cloud.sendFiles();
+  while ((await phone.cloud.files())[0]!.state !== 'here') await new Promise((done) => setTimeout(done, 1));
+  phone.onArrive = null;
+  await phone.reopen();
+  w.now += 16_000; // 落ちたアプリが持っていた、送る役の期限が切れるまで
+  assert.deepEqual([await phone.cloud.pendingCount(), (await phone.cloud.files())[0]!.state], [1, 'here']);
+  assert.equal(await phone.cloud.sendFiles(), 'ok');
+  assert.equal(await phone.cloud.pendingCount(), 0);
+  await mac.sync();
+  assert.equal(await open(mac, g, id), TEXT);
+  w.end();
+});
+
+test('start() で動かしていて、置き場がいっぱいで送れないファイルが残っても、同期を続けて繰り返さない', async () => {
+  const { w, phone } = await family();
+  const g = await phone.create('things', 'private');
+  await phone.sync();
+  await attach(phone, g, 'a', TEXT);
+  phone.files.send = async () => ({ status: 507, body: {} });
+  let syncs = 0;
+  phone.onArrive = async (path) => {
+    if (path === '/v1/sync') syncs++;
+    return () => undefined;
+  };
+  phone.cloud.start(1_000_000);
+  await new Promise((done) => setTimeout(done, 50));
+  phone.cloud.stop();
+  assert.ok(syncs >= 1 && syncs <= 2, `${syncs} 回`);
+  assert.equal(await phone.cloud.pendingCount(), 1);
+  w.end();
+});

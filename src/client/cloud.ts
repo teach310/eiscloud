@@ -184,6 +184,7 @@ export class Cloud {
       now: this.#now, newId: this.#newId, key: () => this.#me?.key ?? null,
       call: (path, body, key) => this.#call(path, body, key),
       writeAs: (key, fn) => this.#writeAs({ key }, fn),
+      visible: async (tx, group) => (await this.#view(tx)).has(group),
       emit: () => this.#emit(),
     });
     // 同じ端末のほかのタブに、変わったことを伝える
@@ -787,12 +788,20 @@ export class Cloud {
     if (!active) await this.#call('/v1/files/cancel', { group, id }, me.key).catch(() => undefined); // 届かなくても、7日で消える
     return true;
   }
-  /** 送れるファイルを送り、それを待っていた変更も送る。start() を呼んでいれば、呼ばなくてよい。例外は投げない */
-  async sendFiles(): Promise<SyncOutcome> {
+  /**
+   * 送れるファイルを送り、送信待ちの変更も送る。送るファイルがなくても、変更があれば同期する。前に、ファイルを送り終えて、
+   * 使う件を送る前に止まっていることがあるため。start() を呼んでいれば、呼ばなくてよい。例外は投げない
+   */
+  sendFiles(): Promise<SyncOutcome> {
+    return this.#sendFiles(false);
+  }
+  /** synced: 同期し終えたところ。送るファイルがなければ、もう同期しない */
+  async #sendFiles(synced: boolean): Promise<SyncOutcome> {
     try {
-      while (await this.#files.send()) {
+      while ((await this.#files.send()) || (!synced && (await this.pendingCount()) > 0)) {
         const outcome = await this.sync();
         if (outcome !== 'ok') return outcome;
+        synced = true;
       }
       return 'ok';
     } catch (e) {
@@ -905,7 +914,7 @@ export class Cloud {
         // 端末に残さない動きでは、ファイルを送り終えるまでが「書く」のうち
         if (this.#online && (await this.#files.send())) this.#again = true;
       } while (this.#again);
-      if (this.#stop) void this.sendFiles();
+      if (this.#stop) void this.#sendFiles(true);
       return 'ok';
     } catch (e) {
       return outcomeOf(e);
