@@ -77,6 +77,11 @@ interface Truth {
    * サーバーは、2つのつながりを知らず、消したほうが後なので、前の版が残ってよい。書き直した版を、さらに書き直した版も同じ
    */
   back: Set<string>;
+  /**
+   * 「負けた版 勝った版」の組。サーバーで、勝った版がいまの版になり、負けた版が履歴に入っていたことがある。
+   * そのあと控えに戻って、負けた版だけがいまの版として残っていても、勝った版を見て消せば、戻さなかったときと同じく、件は消える
+   */
+  beaten: Set<string>;
   /** 送っていない削除の uid → 押した画面にあった中身 */
   pressed: Map<string, string>;
 }
@@ -90,7 +95,7 @@ interface State {
   stores: Tables[];
   truth: Truth;
 }
-const copy = (t: Truth): Truth => ({ before: new Map(t.before), removed: new Set(t.removed), byFamily: new Set(t.byFamily), allowed: new Set(t.allowed), back: new Set(t.back), pressed: new Map(t.pressed) });
+const copy = (t: Truth): Truth => ({ before: new Map(t.before), removed: new Set(t.removed), byFamily: new Set(t.byFamily), allowed: new Set(t.allowed), back: new Set(t.back), beaten: new Set(t.beaten), pressed: new Map(t.pressed) });
 
 interface Item { data: unknown; deleted: boolean | number; ver: string; was: string | null }
 interface Pending { op: { kind: string; uid: string; data?: unknown } }
@@ -143,7 +148,7 @@ export class Small {
     }
     w.app.db.exec('PRAGMA foreign_keys = OFF');
     this.#apps.set('', { app: w.app, boot: '', rows: {} });
-    this.#state = { app: '', turn: 0, rows: {}, backup: null, stores: this.#stores.map((s) => s.tables), truth: { before: new Map(), removed: new Set(), byFamily: new Set(), allowed: new Set(), back: new Set(), pressed: new Map() } };
+    this.#state = { app: '', turn: 0, rows: {}, backup: null, stores: this.#stores.map((s) => s.tables), truth: { before: new Map(), removed: new Set(), byFamily: new Set(), allowed: new Set(), back: new Set(), beaten: new Set(), pressed: new Map() } };
     this.#keepBase();
     // はじめは、全部の端末がそろっていて、控えがある
     await this.#settle([...this.#devices.keys()]);
@@ -252,7 +257,7 @@ export class Small {
     const known = [s.rows, ...(s.backup ? [s.backup] : [])].map((rows) => ranges(rows).map((b) => [`$${b.id}$`, b.from, b.to]));
     text += JSON.stringify(known.map((list) => list.map(([id, from, to]) => [id, n(from as number), to === null ? null : n(to as number)])));
     const alive = [...s.truth.before.keys()].filter((x) => text.includes(`$${x}$`));
-    const facts = alive.map((x) => [`$${x}$`, s.truth.before.get(x)!.filter((y) => alive.includes(y)).map((y) => `$${y}$`), s.truth.removed.has(x), s.truth.byFamily.has(x), s.truth.allowed.has(x), alive.filter((y) => s.truth.back.has(`${x} ${y}`)).map((y) => `$${y}$`)]);
+    const facts = alive.map((x) => [`$${x}$`, s.truth.before.get(x)!.filter((y) => alive.includes(y)).map((y) => `$${y}$`), s.truth.removed.has(x), s.truth.byFamily.has(x), s.truth.allowed.has(x), alive.filter((y) => s.truth.back.has(`${x} ${y}`)).map((y) => `$${y}$`), alive.filter((y) => s.truth.beaten.has(`${x} ${y}`)).map((y) => `$${y}$`)]);
     const pressed = [...s.truth.pressed].filter(([uid]) => waiting.has(uid)).map(([uid, x]) => [`$${uid}$`, `$${x}$`]);
     const ids = new Map<string, number>();
     const place = (all: Set<number>) => new Map([...all].sort((a, b) => a - b).map((v, i) => [String(v), i]));
@@ -397,6 +402,7 @@ export class Small {
     // 作り直されていたら、登録し直す
     if ((await d.cloud.sync()) === 'unregistered') await d.register();
     await d.sync();
+    this.#beat();
     if (before && !this.#w.app.db.get('SELECT 1 FROM items WHERE deleted = 0')) {
       const text = JSON.parse(before.data) as string;
       assert.ok(truth.removed.has(text), `${text} は、だれも消していないのに、送り直しで消えた`);
@@ -418,7 +424,12 @@ export class Small {
     if (seen === undefined) return;
     const old = this.#w.app.db.get<{ data: string }>('SELECT data FROM versions WHERE ver = ?', cur!.was);
     const text = old && (JSON.parse(old.data) as string);
-    if (text && truth.before.get(seen)!.includes(text)) truth.removed.add(text);
+    if (text && [seen, ...truth.before.get(seen)!].some((x) => x === text || truth.beaten.has(`${text} ${x}`))) truth.removed.add(text);
+  }
+  /** いまの版が、履歴の版に勝ったことを覚える */
+  #beat(): void {
+    const { beaten } = this.#state.truth;
+    for (const { a, b } of this.#w.app.db.all<{ a: string; b: string }>('SELECT v.data AS a, i.data AS b FROM versions v, items i WHERE i.deleted = 0')) beaten.add(`${JSON.parse(a)} ${JSON.parse(b)}`);
   }
   /** 端末の印が、いまのサーバーの世代のものでないか */
   #rewound(i: number): boolean {

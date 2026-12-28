@@ -175,3 +175,40 @@ test('作り直したサーバーと1回も同期しないまま、もう一度�
     w.end();
   }
 });
+
+test('作り直したあと、見つかった前のサーバーの控えに戻しても、見ていない版を、消したり、見て書き直したことにしたりしない', async () => {
+  for (const [what, scope] of [['消す', 'family'], ['書く', 'family'], ['先に消す', 'family'], ['消す', 'private'], ['書く', 'private'], ['先に消す', 'private']] as const) {
+    const w = new World();
+    const one = w.person('one');
+    const [phone, mac] = [await w.device(one), await w.device(one)];
+    const g = await phone.create('notes', scope);
+    for (const d of [phone, mac]) await d.sync();
+    await mac.put(g, 'a', 'mac の古い分'); // つながらないまま書いた
+    await phone.put(g, 'a', 'phone の分');
+    await phone.sync();
+    const backup = w.backup();
+
+    w.rebuild();
+    await mac.register();
+    await mac.sync();
+    if (what === '先に消す') await mac.remove(g, 'a');
+    w.now += 1000;
+    w.restore(backup);
+    await mac.register();
+    if (what === '消す') await mac.remove(g, 'a');
+    if (what === '書く') await mac.put(g, 'a', 'mac の新しい分');
+    for (let i = 0; i < 2; i++) for (const d of [mac, phone]) await d.sync();
+    const { versions } = await phone.cloud.history(g, 'a');
+    const now = (await phone.view())[`${g}/a`];
+    const kept = versions.find((v) => v.data === 'phone の分');
+    if (what === '書く') {
+      // 共有し直す前に書いた分は、家族には渡らず、「送れなかった分」に残る
+      const stuck = (await mac.cloud.held()).map((h) => h.data);
+      if (scope === 'private') assert.equal(now, 'mac の新しい分');
+      else assert.deepEqual([now, stuck.includes('mac の新しい分')], ['phone の分', true]);
+    } else if (now !== undefined) assert.equal(now, 'phone の分', what);
+    // 「自分だけ」なら、作り直したあとに番号の付いた mac の版が、決まりの表のとおりに勝つ。phone の分は履歴に残る
+    if (now !== 'phone の分') assert.ok(scope === 'private' && kept, `${what}：見ていない版が消えた`);
+    w.end();
+  }
+});

@@ -260,6 +260,7 @@ export class Cloud {
       if (this.#keys && this.#me?.person !== me.person) await this.#wipe(tx);
       tx.put('meta', { k: 'me', v: me });
       this.#keys?.save(me);
+      if (before && before.server !== me.server) await this.#moved(tx);
       return true;
     });
     if (!ok) {
@@ -270,6 +271,15 @@ export class Cloud {
     this.#rebuilt = false;
     await this.#cleanUp();
     this.#emit();
+  }
+
+  /**
+   * 別のサーバーに登録した。前のサーバーの番号を「ここまで見た」として送ると、作り直したあとに前のサーバーの控えが見つかって戻したとき、
+   * 見ていない版まで見たことになり、消した件と一緒に消える。何を見たかは、版の名前だけで伝える
+   */
+  async #moved(tx: Tx): Promise<void> {
+    for (const i of await tx.all('items')) tx.put('items', { ...i, foreign: true });
+    for (const p of await tx.all('outbox')) if ('baseVer' in p.op) tx.put('outbox', { ...p, op: { ...p.op, base: 0 } });
   }
 
   /** この端末に残っているものを全部消す。送れていない変更と、送れなかった分も消える */
@@ -493,7 +503,7 @@ export class Cloud {
       const last = outbox.findLast((p) => 'id' in p.op && p.op.group === c.group && p.op.id === c.id);
       const stored = await tx.get('items', itemKey(c.group, c.id));
       // 送れていない変更の上に書くときは、その変更を書いたときに見ていた版を引き継ぐ
-      const from = last && 'baseVer' in last.op ? last.op : { base: stored?.rev ?? 0, baseVer: stored?.ver ?? null };
+      const from = last && 'baseVer' in last.op ? last.op : { base: stored && !stored.foreign ? stored.rev : 0, baseVer: stored?.ver ?? null };
       const seen = { base: from.base, baseVer: from.baseVer };
       let op: Pending['op'];
       let since = at;
