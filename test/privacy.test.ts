@@ -800,9 +800,10 @@ async function repliesWith(size: number | null, recover = false): Promise<{ hash
   const sync = (...ops: object[]) => ask('/v1/sync', { token: null, tab: null, now: w.now, ops });
   const mine = `${two}.${'0'.repeat(32)}`;
   sync({ ...base(), kind: 'group', group: mine, service: 'notes' });
-  // 詰め物の量を変えながら、最後の1つが返事に入るかを見る
+  // 詰め物の量を変えながら、最後の1つが返事に入るかを見る。
+  // recover では詰めない。そのあとで何度も控えに戻すとき、大きなデータベースを丸ごと写すことになり、時間のほとんどがそれになる
   for (const [group, id] of [[unseen, 'a'], [unseen, 'b'], [unseen, 'new'], [unseen, 'file'], [shared, 'hidden'], [shared, 'hidden2'], [shared, 'c'], [shared, 'a']] as const) {
-    for (const pad of [1, 300, 5_000, 60_000, 150_000]) {
+    for (const pad of recover ? [LIMITS.pageBytes] : [1, 300, 5_000, 60_000, 150_000]) {
       let left = LIMITS.pageBytes - pad;
       const fill: object[] = [];
       for (; left > 0; left -= 200_000) fill.push({ ...base(), kind: 'put', group: mine, id: `fill${fill.length}`, scope: 'private', data: 'x'.repeat(Math.min(left, 200_000) - 2) });
