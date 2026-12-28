@@ -20,7 +20,8 @@ use eiscloud_client::outside::{Incoming, Later, Net, Offline, Outside, PartInfo,
 use eiscloud_client::protocol::Scope;
 use eiscloud_client::store::Store;
 use eiscloud_client::{
-    Body, Cloud, Error, FileRef, FileState, FileView, Forgot, GroupView, Held, ItemView, NewFile, Options, Outcome, Progress, Result, Version,
+    Body, Cloud, Error, FileRef, FileState, FileView, Forgot, GroupView, Held, ItemView, NewFile, Options, Outcome, Progress, Result,
+    Version,
 };
 
 use crate::{Scripted, text, whole};

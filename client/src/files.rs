@@ -318,39 +318,39 @@ impl Cloud {
             left = match then {
                 Then::End => return Ok(to.len),
                 Then::More => Vec::new(),
-                Then::Full(buf) if self.evict(name).await? => buf,
+                Then::Full(buf) if self.evict(name, true).await? => buf,
                 Then::Full(_) => return Err(Code::DeviceFull.into()),
             };
         }
     }
-    /// 端末の置き場がいっぱいなので、サーバーから取り直せるものを、古い順に1つ捨てる。なければ false
-    async fn evict(&self, keep: &str) -> Result<bool> {
+    /// 端末の置き場がいっぱいなので、サーバーから取り直せるものを、古い順に1つ捨てる。捨てるものがなければ false。
+    /// mine: 本人が足すもののため。ほかになければ、受け取っている最中のものも捨てる。捨てても、受け取っている呼び出しには中身を渡せる
+    async fn evict(&self, keep: &str, mine: bool) -> Result<bool> {
         let sql = format!(
             "SELECT group_id, id FROM files WHERE state IN ('here', 'getting') AND lost IS NULL AND body <> ? AND NOT {IN_USE}
              ORDER BY at, group_id, id"
         );
         let found = self.store.tx(|tx| {
-            let mut oldest: Option<Key> = None;
+            let (mut oldest, mut last): (Option<Key>, Option<Key>) = (None, None);
             tx.each(&sql, [keep], |r| {
                 let at = (r.get(0)?, r.get(1)?);
-                // 受け取っている最中のものは、捨てない
                 let busy = self.files.receiving.borrow().contains_key(&at);
                 if !busy {
                     oldest = Some(at);
+                } else if mine && last.is_none() {
+                    last = Some(at);
                 }
                 Ok(busy)
             })?;
-            let Some((group, id)) = oldest else { return Ok(false) };
+            let Some((group, id)) = oldest.or(last) else { return Ok(false) };
             tx.run("DELETE FROM files WHERE group_id = ? AND id = ?", [group, id])?;
             Ok(true)
         })?;
-        if found {
-            self.collect().await?;
-        }
-        Ok(found)
+        // 捨てるものがなくても、記録のない中身が残っていれば、空く
+        Ok(self.collect().await? || found)
     }
-    /// どのファイルからも指されていない中身を消す
-    pub(crate) async fn collect(&self) -> Result<()> {
+    /// どのファイルからも指されていない中身を消す。1つでも消したら true
+    pub(crate) async fn collect(&self) -> Result<bool> {
         // 先に中身の一覧を取る。逆だと、間に足されたファイルの中身を消してしまう
         let bodies = self.store.bodies.clone();
         let mut names = away(&*self.outside, move || bodies.list()).await??;
@@ -366,10 +366,11 @@ impl Cloud {
             Ok(())
         })?;
         if names.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let bodies = self.store.bodies.clone();
-        Ok(away(&*self.outside, move || bodies.remove(&names)).await??)
+        away(&*self.outside, move || bodies.remove(&names)).await??;
+        Ok(true)
     }
     /// 記録から消したファイルの中身を、置き場から消す。大きいので、記録の書き込みとは分ける。できなければ、次に開いたときに消す
     pub(crate) async fn clean_up(&self) {
@@ -389,7 +390,7 @@ impl Cloud {
                 [old],
             )
         })?;
-        self.collect().await
+        self.collect().await.map(drop)
     }
     async fn body(&self, f: &Stored) -> Result<Option<Body>> {
         let (bodies, name, size) = (self.store.bodies.clone(), f.body.clone(), f.size);
@@ -723,7 +724,7 @@ impl Cloud {
             tx.run(&format!("DELETE FROM files WHERE {SAME} AND gone = 1"), params![f.group, f.id, f.resend, f.lost])?;
             tx.run(&format!("UPDATE files SET denied = 1, sent = 0 WHERE {SAME}"), params![f.group, f.id, f.resend, f.lost])
         })?;
-        self.collect().await
+        self.collect().await.map(drop)
     }
     /// サーバーになく、使う版もない。自分が足したものは、書く前のことがあるので、まだ送っていないものとして 7 日残す。
     /// 受け取ったものは、ただの控えなので、置き場が足りなければ捨ててよい
@@ -954,21 +955,23 @@ impl Cloud {
             self.give_up(group, &r.id).await?;
             return Err(Code::Server.into());
         }
-        if sink.to.place.is_some() {
-            let there = self.write_as(&me.key, |tx| {
-                let sql = "UPDATE files SET state = 'here' WHERE group_id = ? AND id = ? AND body = ? AND state = 'getting'";
-                if tx.run(sql, [group, &r.id, &name])? > 0 {
+        let kept = self.write_as(&me.key, |tx| {
+            if sink.to.place.is_some() {
+                tx.run(
+                    "UPDATE files SET state = 'here' WHERE group_id = ? AND id = ? AND body = ? AND state = 'getting'",
+                    [group, &r.id, &name],
+                )?;
+                let here = "SELECT 1 FROM files WHERE group_id = ? AND id = ? AND body = ?";
+                if tx.get(here, [group, &r.id, &name], |_| Ok(()))?.is_some() {
                     return Ok(true);
                 }
-                let state = tx.get("SELECT 1 FROM files WHERE group_id = ? AND id = ?", [group, &r.id], |_| Ok(()))?;
-                // 置き場を空けるために捨てられただけなら、残さずに渡す。まとまりが見えなくなったのなら、渡さない
-                Ok(state.is_some() || view(tx, &me.person, group)?.is_some())
-            });
-            if !matches!(there, Ok(true)) {
-                self.collect().await?;
-                there?;
-                return Err(Code::NotFound.into());
             }
+            // 端末に残せなかった。置き場が足りないだけなら渡す。待つ間に、まとまりが見えなくなったのなら、渡さない
+            if view(tx, &me.person, group)?.is_none() { Err(Code::NotFound.into()) } else { Ok(false) }
+        });
+        if !matches!(kept, Ok(true)) {
+            self.collect().await?;
+            kept?;
         }
         Ok(sink.to.body())
     }
@@ -998,7 +1001,7 @@ impl Cloud {
             let full;
             (sink, full) = away(&*self.outside, move || sink.push(buf, part, limit)).await??;
             let Some(buf) = full else { break };
-            if !self.evict(&name).await? {
+            if !self.evict(&name, false).await? {
                 if sink.to.place.take().is_none() {
                     return Err(Code::DeviceFull.into());
                 }
@@ -1008,7 +1011,7 @@ impl Cloud {
         }
         if sink.to.place.is_some() && sink.full < sink.hashes.len() {
             let there = self.write_as(&me.key, |tx| {
-                // 置き場を空けるために捨てられていたら、記録しない
+                // 置き場を空けるために捨てられたか、まとまりが見えなくなった
                 if tx.get("SELECT 1 FROM files WHERE group_id = ? AND id = ? AND body = ?", [group, &r.id, &name], |_| Ok(()))?.is_none() {
                     return Ok(false);
                 }
@@ -1019,6 +1022,10 @@ impl Cloud {
             })?;
             if there {
                 sink.full = sink.hashes.len();
+            } else {
+                // あとは残さない
+                sink.to.place = None;
+                self.collect().await?;
             }
         }
         Ok(sink)
@@ -1026,7 +1033,7 @@ impl Cloud {
     /// 受け取りかけを捨てる
     async fn give_up(&self, group: &str, id: &str) -> Result<()> {
         self.store.tx(|tx| tx.run("DELETE FROM files WHERE group_id = ? AND id = ? AND state = 'getting'", [group, id]))?;
-        self.collect().await
+        self.collect().await.map(drop)
     }
 }
 

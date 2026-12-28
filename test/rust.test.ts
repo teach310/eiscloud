@@ -108,7 +108,7 @@ test('全部消すときに、別の接続が読んでいたら「消し切れ�
     const key = d.key!;
     const left = () => bytes(dir).some(([, body]) => body.includes('SECRET') || body.includes(key));
     // このプロセスでは開かない。中身を見るためにファイルを読んで閉じると、その接続のロックも外れる
-    const reader = new RustStore(dir);
+    const reader = new RustStore({ dir });
     assert.ok(reader.sql('BEGIN; SELECT * FROM meta'));
     await d.cloud.forget();
     assert.deepEqual([cloud.erased, left(), await d.view(), await d.cloud.pendingCount()], [false, true, {}, 0], next);
@@ -118,7 +118,7 @@ test('全部消すときに、別の接続が読んでいたら「消し切れ�
     assert.deepEqual([left(), Date.now() - from < 1000], [true, true]);
     assert.ok(reader.sql('COMMIT'));
     if (next === '開き直す') {
-      const again = new RustStore(dir);
+      const again = new RustStore({ dir });
       assert.ok(!left(), next);
       again.close();
     } else if (next === 'もう一度頼む') {
@@ -146,7 +146,7 @@ test('置き場がいっぱいでも、全部消せる', async () => {
   const run = (kb: number) => execFileSync('bash', ['-c', `trap '' XFSZ; ulimit -f ${kb}; exec "$0" "$1" forget`, join(TESTKIT, '../eiscloud-writes'), dir]).toString();
   assert.equal(run(1000).trim(), 'All');
   for (const [name, body] of bytes(dir)) assert.ok(!body.includes('SECRET') && !body.includes(key), name);
-  const again = new RustStore(dir);
+  const again = new RustStore({ dir });
   assert.deepEqual([...again.rows('meta'), ...again.rows('outbox')], []);
   again.close();
   w.end();
@@ -155,7 +155,7 @@ test('置き場がいっぱいでも、全部消せる', async () => {
 test('同じプロセスで2回開いても、はじめの接続のロックは残る', async () => {
   const w = new World();
   const { d, store, dir } = await onDisk(w, w.person('one'));
-  const again = new RustStore(dir);
+  const again = new RustStore({ dir });
   // 使っている接続があれば、ほかのプロセスは、追記して書く形をやめられない
   const other = new DatabaseSync(join(dir, 'cloud.db'));
   assert.throws(() => other.exec('PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = DELETE'), /locked/);
@@ -234,7 +234,7 @@ test('送信待ちが多いまま画面を読んでも、中身を一時ファ�
 test('送れなかった分は、1つずつ読む', async () => {
   const w = new World();
   const dir = w.file();
-  const store = new RustStore(dir);
+  const store = new RustStore({ dir });
   const data = 'x'.repeat(1_000_000);
   const row = { kind: 'put', service: 'notes', group: 'g', data, scope: 'private', reason: 'scope_changed', wroteAt: 0 };
   store.load(JSON.stringify({ held: Array.from({ length: 100 }, (_, i) => ({ k: `k${i}`, id: `i${i}`, ...row })) }));
