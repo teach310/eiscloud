@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChangedError, Cloud, CloudError, type CloudErrorCode, type CloudOptions, type SyncOutcome, type Writer } from '../src/client/index.ts';
+import type { FileRef } from '../src/shared/protocol.ts';
 import type { Reply } from '../src/client/transport.ts';
 import { type Bodies, type Store, type StoredItem, TABLES, type Table, type Tables, type Tx } from '../src/client/store.ts';
 import { askClient } from './testkit.ts';
@@ -9,6 +10,7 @@ import { askClient } from './testkit.ts';
 /** TypeScript 版の Cloud と同じ窓口 */
 export type Client = Pick<Cloud, keyof Cloud>;
 type Row = Record<string, unknown>;
+export interface Added { id: string; size: number; hash: string }
 
 let stores = 0;
 let clouds = 0;
@@ -59,6 +61,8 @@ export class RustStore implements Store {
     this.#temporary = dir === undefined;
   }
   readonly #temporary: boolean;
+  /** 受け取ったものと、送り終えたものを、置き場に残すか */
+  keepFiles = true;
   text(table: Table): string {
     return askClient('table', { id: this.id, table }).text;
   }
@@ -166,7 +170,7 @@ export class RustCloud implements Client {
     this.#o = o;
     this.#random = random;
     opened.set(this.id, this);
-    const text = askClient('open', { id: this.id, store: store.id, now: this.#now(), mergeMs: o.mergeMs ?? 60_000, partBytes: o.partBytes ?? 4 * 1024 * 1024, ...(store.limit !== null && { keepBytes: store.limit }) }).text;
+    const text = askClient('open', { id: this.id, store: store.id, now: this.#now(), mergeMs: o.mergeMs ?? 60_000, partBytes: o.partBytes ?? 4 * 1024 * 1024, keepFiles: String(store.keepFiles), ...(store.limit !== null && { keepBytes: store.limit }) }).text;
     this.#state(text);
   }
   #now(): number {
@@ -357,6 +361,17 @@ export class RustCloud implements Client {
       signal?.removeEventListener('abort', stop);
     }
   };
+  // Rust 版だけにあるもの（client/src/folder.rs）
+  staging = (): Promise<string> => this.#do('staging');
+  addPlaced = (group: string, path: string): Promise<Added> => this.#do('addPlaced', { group, path });
+  giveFile = (group: string, id: string, path: string): Promise<boolean> => this.#do('giveFile', { group, id, path });
+  saveFile = (group: string, id: string, to: string, ref?: FileRef, onProgress?: (done: number, size: number) => void): Promise<Added> => {
+    const task = tasks++;
+    if (onProgress) watching.set(task, onProgress);
+    return this.#do<Added>('saveFile', { group, id, to, ...(ref && { ref }) }, task).finally(() => watching.delete(task));
+  };
+  /** 見えている件が使うファイルの ID とハッシュ */
+  fileHashes = (service: string, group: string): Promise<[id: string, hash: string | null][]> => this.#do('fileHashes', { service, group });
   stopFile: Client['stopFile'] = (group, id) => this.#do('stopFile', { group, id });
   fileUsage: Client['fileUsage'] = () => this.#do('fileUsage');
 

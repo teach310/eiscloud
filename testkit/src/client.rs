@@ -20,8 +20,8 @@ use eiscloud_client::outside::{Incoming, Later, Net, Offline, Outside, PartInfo,
 use eiscloud_client::protocol::Scope;
 use eiscloud_client::store::Store;
 use eiscloud_client::{
-    Body, Changed, Cloud, Error, FileRef, FileState, FileView, Forgot, GroupView, Held, ItemView, NewFile, Options, Outcome, Presence,
-    Progress, Result, Unknown, Version,
+    Added, Body, Changed, Cloud, Error, FileRef, FileState, FileView, Forgot, GroupView, Held, ItemView, NewFile, Options, Outcome,
+    Presence, Progress, Result, Unknown, Version,
 };
 
 use crate::{Scripted, text, whole};
@@ -263,6 +263,7 @@ impl Clients {
                     merge_ms: whole(h, "mergeMs").unwrap_or_default(),
                     keep_bytes: whole(h, "keepBytes").map(i64::unsigned_abs),
                     part_bytes: whole(h, "partBytes").unwrap_or(1).unsigned_abs(),
+                    keep_files: text(h, "keepFiles").as_deref() != Some("false"),
                 };
                 let store = self.stores[&whole(h, "store").unwrap_or_default()].clone();
                 let mut opening = std::pin::pin!(Cloud::open(store, Rc::new(wire), Rc::new(script.clone()), options));
@@ -469,18 +470,45 @@ fn start(cloud: Rc<Cloud>, args: Object<'_>, task: i64, events: &Events) -> Late
             let bytes = from_hex(&text("hex"));
             Box::pin(async move { Ok(string(&cloud.add_file(&group, Cursor::new(bytes)).await?)) })
         }
-        "openFile" => {
+        // Rust 版だけにあるもの（client/src/folder.rs）
+        "staging" => Box::pin(async move { Ok(string(&cloud.staging().await?.to_string_lossy())) }),
+        "addPlaced" => {
+            let path = PathBuf::from(text("path"));
+            Box::pin(async move { Ok(added_json(&cloud.add_placed(&group, &path).await?)) })
+        }
+        "giveFile" => {
+            let path = PathBuf::from(text("path"));
+            Box::pin(async move { Ok(cloud.give_file(&group, &id, &path).await?.to_string()) })
+        }
+        "fileHashes" => Box::pin(async move {
+            let mut out = Vec::new();
+            for g in cloud.groups(&service.unwrap_or_default())?.into_iter().filter(|g| g.group == group) {
+                cloud.each_item(&g.group, |i| {
+                    for f in i.files {
+                        out.push(format!("[{},{}]", string(&f.id), f.hash.as_deref().map_or("null".into(), string)));
+                    }
+                })?;
+            }
+            Ok(format!("[{}]", out.join(",")))
+        }),
+        "openFile" | "saveFile" => {
             let from = args.get("ref").and_then(Raw::object).map(|r| FileRef {
                 id: crate::text(&r, "id").unwrap_or_default(),
                 size: whole(&r, "size").unwrap_or_default(),
                 hash: crate::text(&r, "hash").unwrap_or_default(),
                 missing: r.get("missing").is_some_and(Raw::truthy),
             });
+            let to = maybe("to").map(PathBuf::from);
             let events = events.clone();
             let progress: Progress = Rc::new(move |done, size| {
                 events.borrow_mut().push(format!(r#"{{"t":"progress","task":{task},"done":{done},"size":{size}}}"#));
             });
-            Box::pin(async move { Ok(string(&read_all(cloud.open_file(&group, &id, from.as_ref(), Some(progress)).await?))) })
+            Box::pin(async move {
+                Ok(match to {
+                    Some(to) => added_json(&cloud.save_file(&group, &id, from.as_ref(), &to, Some(progress)).await?),
+                    None => string(&read_all(cloud.open_file(&group, &id, from.as_ref(), Some(progress)).await?)),
+                })
+            })
         }
         "stopFile" => Box::pin(async move { Ok(cloud.stop_file(&group, &id).await?.to_string()) }),
         "files" => Box::pin(async move { Ok(list(cloud.files(Some(group.as_str()).filter(|g| !g.is_empty()))?, |f| file_json(&f))) }),
@@ -561,6 +589,9 @@ fn outcome(o: Outcome) -> String {
         Outcome::Unregistered => "unregistered",
         Outcome::Error => "error",
     })
+}
+fn added_json(a: &Added) -> String {
+    format!(r#"{{"id":{},"size":{},"hash":{}}}"#, string(&a.id), a.size, string(&a.hash))
 }
 fn file_json(f: &FileView) -> String {
     let state = match f.state {

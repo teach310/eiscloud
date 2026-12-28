@@ -306,12 +306,12 @@ fn resume(file: &File, size: u64, part: u64) -> Result<Sink> {
         parts.truncate(usize::try_from(whole).map_err(|_| Code::Local)?);
         to.cut(whole * part)?;
     }
-    Ok(Sink::outside(to, size, parts))
+    Ok(Sink::new(to, size, parts))
 }
 /// 端末にある中身を写す
 fn copy(mut sink: Sink, mut from: Body, part: u64) -> Result<Sink> {
     sink.to.cut(0)?;
-    sink = Sink::outside(sink.to, from.size(), Vec::new());
+    sink = Sink::new(sink.to, from.size(), Vec::new());
     loop {
         let mut buf = Vec::new();
         Read::by_ref(&mut from).take((CHUNK as u64).min(part - sink.to.len % part)).read_to_end(&mut buf)?;

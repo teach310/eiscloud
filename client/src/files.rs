@@ -956,14 +956,12 @@ impl Cloud {
             Ok((to, hashes))
         })
         .await??;
-        let mut sink = Sink { to, size, hash: Sha256::new(), hashes: whole, full: 0 };
-        sink.full = sink.hashes.len();
+        let mut sink = Sink::new(to, size, whole);
         self.store.tx(|tx| tx.run("DELETE FROM hashes WHERE body = ? AND n >= ?", params![name, sink.full as i64]))?;
-        let mut done = sink.to.len;
-        self.received(getting, done, size);
+        self.received(getting, sink.to.len, size);
 
         sink = self.pull(me, group, r, sink, &|done| self.received(getting, done, size)).await?;
-        if sink.to.len != size || root(&sink.hashes) != r.hash {
+        if sink.to.len != size || sink.root() != r.hash {
             self.give_up(group, &r.id).await?;
             return Err(Code::Server.into());
         }
@@ -1047,7 +1045,8 @@ impl Cloud {
             let full;
             (sink, full) = away(&*self.outside, move || sink.push(buf, part, limit)).await??;
             let Some(buf) = full else { break };
-            if !self.evict(&name, false).await? {
+            // 置き場の外に書いているなら、置き場を空けても足りるとは限らない
+            if sink.outside || !self.evict(&name, false).await? {
                 if sink.to.place.take().is_none() {
                     return Err(Code::DeviceFull.into());
                 }
@@ -1084,8 +1083,10 @@ impl Cloud {
 }
 
 /// 受け取った分を書く所
-struct Sink {
-    to: Writing,
+pub(crate) struct Sink {
+    pub to: Writing,
+    /// 使う側が指定した場所。途中のことを、記録に残さない
+    outside: bool,
     /// 全部の大きさ
     size: u64,
     /// いまの部分の、ここまでのハッシュ
@@ -1096,8 +1097,16 @@ struct Sink {
     full: usize,
 }
 impl Sink {
+    /// hashes は、to に書き終わっている部分の分
+    pub fn new(to: Writing, size: u64, hashes: Vec<String>) -> Sink {
+        Sink { outside: to.place.is_none(), to, size, hash: Sha256::new(), full: hashes.len(), hashes }
+    }
+    /// 全部のハッシュ
+    pub fn root(&self) -> String {
+        root(&self.hashes)
+    }
     /// 1つの部分に収まる分を足す。置き場が足りなければ、足さずに返す
-    fn push(mut self, buf: Vec<u8>, part: u64, limit: Option<u64>) -> std::io::Result<(Sink, Option<Vec<u8>>)> {
+    pub fn push(mut self, buf: Vec<u8>, part: u64, limit: Option<u64>) -> std::io::Result<(Sink, Option<Vec<u8>>)> {
         if !self.to.push(&buf, limit)? {
             return Ok((self, Some(buf)));
         }

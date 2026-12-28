@@ -77,6 +77,15 @@ fn hold(cloud: &Cloud) {
     cloud.each_held(None, each).expect("読む");
 }
 
+/// 写しを作る所にファイルを置いて、そのフォルダを出す。標準入力が閉じたら、まだあるかを出して終わる
+fn staging(cloud: &Cloud) {
+    let dir = now(cloud.staging()).expect("作る");
+    std::fs::write(dir.join("copy"), "SECRET").expect("書く");
+    println!("{}", dir.display());
+    let _ = std::io::stdin().read(&mut [0]);
+    println!("{}", std::fs::read(dir.join("copy")).is_ok());
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let dir = args.next().expect("フォルダ");
@@ -86,6 +95,7 @@ fn main() {
     match what.as_str() {
         "forget" => return println!("{:?}", now(cloud.forget()).expect("消す")),
         "held" => return hold(&cloud),
+        "staging" => return staging(&cloud),
         _ => {}
     }
     let count: u64 = what.parse().expect("回数");
