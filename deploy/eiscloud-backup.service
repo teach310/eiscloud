@@ -35,9 +35,8 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 
-# 置き場所をつなぐのは、差し込んだコマンドと OS がする。控えのコマンドは、ネットワークを使わない
-PrivateNetwork=yes
-IPAddressDeny=any
+# 控えのコマンドは、ネットワークを使わない。置き場所をつなぐのは、差し込んだコマンドと OS がする。
+# PrivateNetwork= や IPAddressDeny= は付けない。頭に + を付けたコマンドにも効くので、機械を起こせず、つないだ場所も見えなくなる
 RestrictAddressFamilies=AF_UNIX
 
 NoNewPrivileges=yes

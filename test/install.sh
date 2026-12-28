@@ -83,6 +83,8 @@ case \$(cat $MODE) in
   asleep) exit 1 ;;
   nothing) exit 0 ;;
 esac
+# 機械を起こしたり、つないだりするのに、ネットワークが使えること
+curl -s -m 5 -X POST $URL | grep -q unauthorized || exit 1
 mount --bind $SHARE $TO
 END
 sudo install -m 700 /dev/stdin /etc/eiscloud/after <<END

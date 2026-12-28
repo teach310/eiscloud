@@ -63,6 +63,8 @@ eis person add <名前> --admin
 eis code <人のID>
 ```
 
+**サーバーが動いている間は、よそから入れた `sqlite3` などのコマンドで `/var/lib/eiscloud/eiscloud.db` を開かない。** 見るだけのつもりでも、版が違うと、書き込んだものを失わせることがある。人や端末を見る、足すのは `eis` でする。どうしても開くなら、サーバーを止めてからにする。
+
 `relay.conf` を、Tailscale の側のユニットに付ける。`127.0.0.9:8787` への中継の作り方は、ここには書いていない。
 
 ```sh
@@ -81,7 +83,7 @@ sudo systemctl daemon-reload
 ```
 
 - つないだフォルダは、`eiscloud` の利用者が書けるようにする（Windows の共有なら、つなぐときに `uid=eiscloud,gid=eiscloud`）
-- `before` と `after` は root で動くので、root だけが書けるようにする
+- `before` と `after` は root で動くので、root だけが書けるようにする。裏で動き続けるプログラムを `before` から始めても、残らない
 - `notify` は、権限を絞って動く。ホームのフォルダ、データ、鍵は見えず、`sudo` も使えない。送るのに鍵が要るなら、`/etc/eiscloud/` に、`eiscloud` の利用者だけが読める形で置く
 - 前と後に何もしなくてよいなら、`before`、`after`、`home.conf` は要らない
 
