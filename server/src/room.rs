@@ -629,7 +629,6 @@ impl Work<'_> {
         let shown: HashSet<&str> = shown.iter().map(String::as_str).collect();
         let live: Vec<String> =
             self.db.all("SELECT ver FROM items WHERE group_id = ? AND deleted = 0 AND fam = 0", [&g.id], |r| r.get(0))?;
-        self.worked(i64::try_from(live.len()).unwrap_or(MAX_SAFE));
         Ok(live.iter().any(|ver| !shown.contains(ver.as_str())))
     }
     fn worked(&self, rows: i64) {
@@ -679,6 +678,9 @@ impl Work<'_> {
                     return Ok(Status::Unseen);
                 }
             }
+            // 切り替えるには、消した件も含めて、まとまりの全部の件を見る
+            let rows = self.db.get("SELECT count(*) FROM items WHERE group_id = ?", [&g.id], |r| r.get(0))?;
+            self.worked(rows.unwrap_or_default());
             if self.has_unseen(g, shown)? {
                 return Ok(Status::Unseen);
             }

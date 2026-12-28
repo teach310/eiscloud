@@ -87,6 +87,44 @@ test('登録済みの1人が、いくつ接続を開いたままにしても、�
   await kill(s.child, 'SIGTERM');
 });
 
+test('端末を外したら、外す前からの接続が持っていた席も、すぐに空く', async () => {
+  const s = await start();
+  const [lost, mine] = [await s.register(s.owner), await s.register(s.owner)];
+  const { id } = side(s.db).get<{ id: string }>('SELECT id FROM devices ORDER BY created_at LIMIT 1') ?? assert.fail();
+  const held = await Promise.all(Array.from({ length: 60 }, () => s.hold(request('/v1/sync', lost, '{', 1000))));
+  await until('1人の分が埋まらない', () => held.filter((c) => c.got === '' && !c.destroyed).length <= 40);
+  assert.deepEqual(await s.sync(mine), ['503']);
+  cli(s.db, 'device', 'remove', id);
+  // 相手は、何もやめていない。黙っている相手を切る 30 秒より、ずっと早く空く
+  let r = ['503'];
+  for (const end = Date.now() + 15_000; r[0] === '503' && Date.now() < end; await wait(200)) r = await s.sync(mine);
+  assert.deepEqual(r, []);
+  await until('外した端末の接続が残っている', () => held.every((c) => c.destroyed || c.readyState !== 'open'));
+  assert.deepEqual(await s.sync(lost), ['401']);
+  await kill(s.child, 'SIGTERM');
+});
+
+test('登録を始めたあとで、登録のない相手がいくら来ても、番号だけが使われることはない', async () => {
+  const s = await start();
+  const body = JSON.stringify({ code: cli(s.db, 'code', s.owner), name: 'd' });
+  // 横から書き込みの順番を取り、登録の仕事を、始まったところで止めておく
+  const lock = new DatabaseSync(s.db);
+  lock.exec('BEGIN IMMEDIATE');
+  const mine = await s.hold(request('/v1/register', null, body));
+  for (let i = 0; i < 5; i++) {
+    await wait(100);
+    assert.equal((await s.post('/v1/sync', null, {})).status, 401);
+  }
+  const strangers = await Promise.all(Array.from({ length: 200 }, () => s.hold('')));
+  await until('あふれた分が切られない', () => strangers.filter((c) => c.readyState === 'open').length <= 80);
+  lock.exec('ROLLBACK');
+  lock.close();
+  await until('登録の返事が来ない', () => mine.got !== '' || mine.readyState !== 'open');
+  assert.match(mine.got, /^HTTP\/1.1 200 [^]*"key":"/);
+  for (const c of [mine, ...strangers]) c.destroy();
+  await kill(s.child, 'SIGTERM');
+});
+
 test('1人が大きなまとまりの共有を何度も切り替えても、ほかの人の同期は、その間に割り込める', async () => {
   const s = await start();
   const [mine, theirs] = [await s.register(s.owner), await s.register(s.member)];
@@ -101,6 +139,14 @@ test('1人が大きなまとまりの共有を何度も切り替えても、ほ�
   assert.deepEqual(await s.sync(theirs, ...ops), ['ok', 'ok']);
   assert.deepEqual(await s.sync(theirs, ...ops.slice(2)), ['ok', 'ok']);
   assert.deepEqual(await s.sync(theirs, ...ops.slice(4)), ['ok']);
+  // 消した件ばかりのまとまりでも同じ。切り替えのたびに、消した件も全部見る
+  const dead = `${s.member}.${'b'.repeat(32)}`;
+  assert.deepEqual(await s.sync(theirs, { uid: 'd', kind: 'group', group: dead, service: 'notes' }), ['ok']);
+  side(s.db).run(`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 20000)
+    INSERT INTO items SELECT ?, 'i' || i, NULL, 1, 'v', 1, i, i, NULL, ?, 1, 0, i, 'w', 0, NULL FROM c`, dead, s.member);
+  const more = ['family', 'private', 'family', 'private', 'family'].map((scope) => ({ ...flip(scope), group: dead }));
+  assert.deepEqual(await s.sync(theirs, ...more), ['ok']);
+  assert.deepEqual(await s.sync(theirs, ...more), ['ok', 'ok', 'ok']);
   // 全部同時に頼む
   let finished = 0;
   const heavy = Array.from({ length: 24 }, async () => {

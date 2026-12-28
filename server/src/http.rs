@@ -1,5 +1,6 @@
 //! HTTP の窓口。ファイルの本文は、届いた分ずつディスクへ渡し、メモリに丸ごと載せない
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::fs::File;
 use std::future::pending;
@@ -22,7 +23,7 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::{spawn_blocking, yield_now};
 use tokio::time::{interval, sleep, timeout};
 
-use crate::accounts::Caller;
+use crate::accounts::{self, Caller};
 use crate::app::{App, FILE_FINISH, FILE_GET, FILE_PART, Next, REGISTER, ROUTES, Reply, caller, file_key, tidy};
 use crate::db::{Db, Error, Real};
 use crate::disk::{Disk, Stopped, alone, alone_now, read_at};
@@ -34,6 +35,8 @@ use crate::seats::{Seat, Seats};
 use crate::worker::{Failed, Lane, Worker};
 
 const SWEEP: Duration = Duration::from_secs(60 * 60);
+/// 席にいる端末が、外されていないかを見る間隔
+const PRESENT: Duration = Duration::from_secs(1);
 const REGISTER_BYTES: usize = 4096;
 /// 見出しが届くのを待つ長さ
 const HEADERS: Duration = Duration::from_secs(10);
@@ -205,7 +208,19 @@ async fn respond(server: &Arc<Server>, seat: &Arc<Seat>, req: &mut Request<Incom
             Ok(Err(_)) => return Ok(Reply::unauthorized().into()),
         };
         *read = true;
-        return Ok(server.worker.run(Lane::New, move |app| app.respond(&route, None, &body)).await?.into());
+        let seat = seat.clone();
+        let register = move |app: &mut App| {
+            // 切られていたら、番号を使わない
+            if !seat.register() {
+                return Ok(Reply::unauthorized());
+            }
+            let reply = app.respond(&route, None, &body);
+            if !reply.as_ref().is_ok_and(|r| r.status == 200) {
+                seat.unknown();
+            }
+            reply
+        };
+        return Ok(server.worker.run(Lane::New, register).await?.into());
     }
 
     let key = authorization.clone();
@@ -213,7 +228,7 @@ async fn respond(server: &Arc<Server>, seat: &Arc<Seat>, req: &mut Request<Incom
         seat.unknown();
         return Ok(Reply::unauthorized().into());
     };
-    if !seat.known(&me.person) {
+    if !seat.known(&me) {
         return Ok(Reply::error(503, "busy").into());
     }
     if req.method() == Method::GET && route == FILE_GET {
@@ -680,8 +695,26 @@ pub async fn run(db: String, files: Files, host: &str, port: u16, stop: impl Fut
             }
         }
     };
+    // 外した端末は、外す前からの接続で席とメモリを持ち続けられる。コマンドで外すこともあるので、データベースを見る。
+    // 2回続けてなければ切る。自分を外した端末に、その返事が届く間を置く
+    let leave = async {
+        let mut before = BTreeSet::new();
+        loop {
+            sleep(PRESENT).await;
+            let devices = seats.devices();
+            if devices.is_empty() {
+                before.clear();
+                continue;
+            }
+            // 読めなければ、次の回に見る
+            let Ok(gone) = server.keys.run(Lane::Own, |db| accounts::removed(db, devices)).await else { continue };
+            seats.leave(&gone.intersection(&before).cloned().collect());
+            before = gone;
+        }
+    };
     tokio::select! {
         () = stop => {}
+        () = leave => {}
         () = accept => {}
         () = sweep => {}
     }
