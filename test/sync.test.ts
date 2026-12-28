@@ -304,3 +304,38 @@ test('オンラインだけの動き：書けたら届いている。つなが�
   assert.equal((await phone.cloud.history(g, 'x')).versions.length, 1);
   w.end();
 });
+
+test('サーバーが重い切り替えの途中で区切り、そこまでの結果だけを返しても、残りを送り直して、書いた順に全部届く', async () => {
+  const w = new World();
+  const owner = w.person('one');
+  const [phone, mac, other] = [await w.device(owner), await w.device(owner), await w.device(w.person('two'))];
+  const groups: string[] = [];
+  for (let n = 0; n < 3; n++) groups.push(await phone.create('notes', 'private'));
+  await phone.sync();
+  // 消した件も、切り替えのときに全部見る。3つのまとまりで、合わせて3万件
+  for (const g of groups) {
+    w.app.db.run(`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 10000)
+      INSERT INTO items SELECT ?, 'gone' || i, NULL, 1, 'v', 1, i, i, NULL, ?, 1, 0, i, 'w', 0, NULL FROM c`, g, owner);
+  }
+  for (const [n, g] of groups.entries()) {
+    await phone.put(g, 'x', `first ${n}`);
+    await phone.share(g, 'family');
+    await phone.put(g, 'y', `after ${n}`);
+  }
+  const answered: [ops: number, results: number][] = [];
+  const call = w.call.bind(w);
+  w.call = (path, key, body) => {
+    const res = call(path, key, body);
+    if (path === '/v1/sync') answered.push([(body as { ops: unknown[] }).ops.length, (res.body as { results: unknown[] }).results.length]);
+    return res;
+  };
+  await phone.sync();
+  const [first, second] = answered;
+  assert.ok(first![1] > 0 && first![1] < first![0], `${answered}`); // 区切られた
+  assert.deepEqual(second, [first![0] - first![1], first![0] - first![1]]);
+  assert.deepEqual([await phone.cloud.pendingCount(), await phone.cloud.held()], [0, []]);
+  await settle(mac, other);
+  await same(Object.fromEntries(groups.flatMap((g, n) => [[`${g}/x`, `first ${n}`], [`${g}/y`, `after ${n}`]])), phone, mac, other);
+  for (const g of groups) assert.deepEqual((await history(phone, g, 'x')).length, 0);
+  w.end();
+});
