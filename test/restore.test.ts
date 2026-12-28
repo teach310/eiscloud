@@ -1302,3 +1302,46 @@ test('控えのあとに「家族」にして番号だけが進んだ件を送�
     w.end();
   }
 });
+
+test('忘れられて生き返った「消した件」は、消した記録のある控えに戻すと、控えのとおり消した件に戻り、ゴミ箱から戻せる', async () => {
+  for (const scope of ['private', 'family'] as const) {
+    const w = new World();
+    const one = w.person('one');
+    const [phone, mac] = [await w.device(one), await w.device(one)];
+    const g = await phone.create('notes', scope);
+    await settle(phone, mac);
+    const empty = w.backup();
+    await phone.put(g, 'x', '消した分');
+    await settle(phone, mac);
+    mac.offline = true;
+    await phone.remove(g, 'x');
+    await phone.sync();
+    // 控えに中身がないので、消した記録だけが戻る
+    w.restore(empty);
+    w.now += MIN;
+    await phone.sync();
+    const saved = w.backup();
+    // 同じ件を作り直してまた消すと、記録は新しい版のものに替わる。前の版を消したことは、もう分からない
+    await phone.put(g, 'x', '作り直した分');
+    await phone.sync();
+    await phone.remove(g, 'x');
+    await phone.sync();
+    mac.offline = false;
+    await settle(mac, phone);
+    for (const d of [phone, mac]) assert.deepEqual(await d.view(), { [`${g}/x`]: '消した分' });
+
+    w.restore(saved);
+    w.now += MIN;
+    await settle(phone, mac);
+    for (const d of [phone, mac]) {
+      assert.deepEqual(await d.view(), {});
+      assert.deepEqual(await d.cloud.held(), []);
+    }
+    const { items } = await mac.cloud.trash();
+    assert.deepEqual(items.map((v) => v.data), ['消した分']);
+    await mac.cloud.restore(items[0]!, scope);
+    await settle(mac, phone);
+    assert.deepEqual(await phone.view(), { [`${g}/x`]: '消した分' });
+    w.end();
+  }
+});

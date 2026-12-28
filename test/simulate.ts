@@ -255,6 +255,7 @@ class Simulation {
     this.checkReplies();
     const kept = await this.onScreens();
     const [before, groups] = [this.live(), this.scopes()];
+    const vers = new Map(w.app.db.all<{ at: string; ver: string }>("SELECT group_id || '/' || id AS at, ver FROM items WHERE deleted = 0").map((i) => [i.at, i.ver]));
     if (r.chance(0.2)) {
       // 次の機械の時計は遅れている。端末の時計は、そのまま
       const late = r.int(r.pick([MIN, DAY, 20 * DAY]));
@@ -280,6 +281,7 @@ class Simulation {
     if (still) {
       const now = this.scopes();
       const over = new Set(w.app.db.all<{ at: string }>("SELECT group_id || '/' || id || ' ' || data AS at FROM versions WHERE lost = 0").map((v) => v.at));
+      const removed = new Map(w.app.db.all<{ at: string; was: string | null; known: string | null }>("SELECT group_id || '/' || id AS at, was, known FROM items WHERE deleted = 1").map((i) => [i.at, i]));
       for (let i = 0; i < 20; i++) await this.sync(r.pick(this.screens));
       await this.settle();
       const after = this.live();
@@ -293,6 +295,12 @@ class Simulation {
         // 控えの履歴には「見て書き直された版」として残っているので、控えのとおりになる
         if (over.has(`${at} ${data}`)) {
           assert.ok(w.app.db.get('SELECT 1 FROM versions WHERE group_id = ? AND id = ? AND data = ?', g, at.split('/')[1]!, data), `${at} が履歴にない`);
+          continue;
+        }
+        // 消したことが忘れられて生き返っていた版。控えに、ちょうどこの版を消した記録があれば、控えのとおり消した件になり、ゴミ箱に入る
+        const [ver, mark] = [vers.get(at)!, removed.get(at)];
+        if (after.get(at) === undefined && mark && (mark.was === ver || mark.known === ver)) {
+          assert.ok(w.app.db.get('SELECT 1 FROM versions WHERE group_id = ? AND id = ? AND ver = ? AND trash > 0', g, at.split('/')[1]!, ver), `${at} がゴミ箱にない`);
           continue;
         }
         assert.equal(after.get(at), data, `${at} は、だれも書いていないのに、戻すと変わった`);
