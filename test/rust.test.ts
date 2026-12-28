@@ -152,6 +152,67 @@ test('置き場がいっぱいでも、全部消せる', async () => {
   w.end();
 });
 
+test('ディスクが本当にいっぱいでも、いっぱいになり方によらず、全部消せて、登録し直せる', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'eiscloud-full-'));
+  const writes = join(TESTKIT, '../eiscloud-writes');
+  const run = (cmd: string, ...args: string[]) => execFileSync(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] }).toString();
+  let out: string;
+  try {
+    if (process.platform === 'darwin') {
+      const disk = run('hdiutil', 'attach', '-nomount', 'ram://40960').trim();
+      try {
+        run('newfs_hfs', disk);
+        run('mount', '-t', 'hfs', '-o', 'nobrowse', disk, dir);
+        try {
+          out = run(writes, dir, 'full');
+        } finally {
+          run('umount', dir);
+        }
+      } finally {
+        run('hdiutil', 'detach', disk);
+      }
+    } else {
+      // このプロセスだけに見えるディスク。終われば消える
+      const own = process.env['CI'] ? ['sudo', '-n', 'unshare', '-m'] : ['unshare', '-Urm'];
+      const mount = (then: string) => run('env', ...own, 'bash', '-c', `mount -t tmpfs -o size=20m none "$1" && ${then}`, writes, dir);
+      try {
+        mount('true');
+      } catch (e) {
+        if (process.env['CI']) throw e;
+        return t.skip('小さなディスクを作れない');
+      }
+      out = mount('exec "$0" "$1" full');
+    }
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+  const lines = out.trim().split('\n');
+  assert.equal(lines.length, 24);
+  assert.deepEqual(lines.filter((l) => !l.endsWith('：All、書ける')), []);
+});
+
+test('別の接続が書いていて全部消せなかったら、取っておく場所は残り、書き終わったあとで消せる', async () => {
+  const w = new World();
+  const { d, store, dir } = await onDisk(w, w.person('one'));
+  const g = await d.create('notes', 'private');
+  await d.put(g, 'x', 'SECRET');
+  const writer = new RustStore({ dir });
+  assert.ok(writer.sql('BEGIN IMMEDIATE'));
+  const from = Date.now();
+  await assert.rejects(d.cloud.forget());
+  const waited = Date.now() - from;
+  assert.equal(statSync(join(dir, 'cloud.spare')).size, 1 << 20);
+  assert.ok(waited < 8000, '待つのは1度だけ');
+  assert.deepEqual(await d.view(), { [`${g}/x`]: 'SECRET' });
+  assert.ok(writer.sql('ROLLBACK'));
+  writer.close();
+  await d.cloud.forget();
+  assert.ok((d.cloud as unknown as RustCloud).erased);
+  for (const [name, body] of bytes(dir)) assert.ok(!body.includes('SECRET'), name);
+  store.close();
+  w.end();
+});
+
 test('同じプロセスで2回開いても、はじめの接続のロックは残る', async () => {
   const w = new World();
   const { d, store, dir } = await onDisk(w, w.person('one'));
