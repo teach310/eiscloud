@@ -218,17 +218,23 @@ export interface RecoverResponse {
   token: string;
 }
 
-/** person は、前に登録していたときの ID、servers は、これまでに登録したサーバーの目印（新しいほうから8つまで）。person は、作り直し用の番号のときだけ使われる */
+/**
+ * person と secret は、前に登録していたときの、人の ID と秘密。servers は、これまでに登録したサーバーの目印（新しいほうから8つまで）。
+ * 作り直し用の番号では、秘密が ID と合うときだけ、その人になる。ふつうの番号では、同じ人なのに秘密が違えば断られる
+ */
 export interface RegisterRequest {
   code: string;
   name: string;
   person: string | null;
+  secret: string | null;
   servers: string[];
 }
 export interface RegisterResponse {
   key: string;
   device: string;
   person: string;
+  /** 本人の端末だけに渡す。person は、これのハッシュ。画面やログに出さない */
+  secret: string;
   /** サーバーの目印。作り直すと変わり、控えから戻しても変わらない。401 の返事の見出し（x-eiscloud）にも入っている */
   server: string;
 }

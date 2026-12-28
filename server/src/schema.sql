@@ -1,5 +1,6 @@
 CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
 INSERT INTO meta VALUES ('seq', 0);
+-- 'moved' があれば、作り直したか、控えから戻したサーバー
 
 -- 印の署名に使う。控えにも入るので、戻したあとも前の印を確かめられる
 CREATE TABLE secret (value TEXT NOT NULL);
@@ -9,7 +10,9 @@ CREATE TABLE boots (id TEXT PRIMARY KEY, from_seq INTEGER NOT NULL, to_seq INTEG
 
 CREATE TABLE people (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, admin INTEGER NOT NULL, created_at INTEGER NOT NULL,
-  waiting INTEGER NOT NULL    -- 作り直したサーバーで、家族の端末が持ち主として知っていただけの、まだつないでいない人
+  waiting INTEGER NOT NULL,   -- 作り直したサーバーで、家族の端末が持ち主として知っていただけの、まだつないでいない人
+  -- 本人の端末だけに渡す。id は、これのハッシュ。--id で足した人は、はじめの端末がつなぐまで NULL で、id のハッシュとも合わない
+  secret TEXT
 ) WITHOUT ROWID;
 CREATE TABLE devices (
   id TEXT PRIMARY KEY, person TEXT NOT NULL REFERENCES people(id), name TEXT NOT NULL,

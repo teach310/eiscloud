@@ -88,6 +88,8 @@ export class World implements Outside {
   restore(from: string): void {
     this.app.close();
     this.app = this.#open(from);
+    // 戻すコマンド（server の room::restored）と同じく、ほかのサーバーのデータを持つ端末も受け入れる
+    this.app.db.run("INSERT OR IGNORE INTO meta VALUES ('moved', 1)");
   }
   /** 控えのコマンドに渡す場所。to は、控えの置き場所 */
   places(to: string): { path: string; files: string; to: string; now: number } {

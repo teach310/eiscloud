@@ -4,12 +4,12 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use crate::accounts::{self, Caller, Claim, Desk, Registered};
-use crate::db::{Db, Outside, Result};
+use crate::db::{Db, Error, Outside, Result};
 use crate::disk::Disk;
 use crate::files::{self, Begin, Files, Finish, Found, Key, Plan, Start};
 use crate::json::{Object, Raw, is_js_space, length, push_string};
 use crate::protocol::{
-    KEEP_MS, MAX_SAFE, NAME_CHARS, OPS_PER_REQUEST, SERVERS, is_file_id, is_group_id, is_hash, is_item_id, is_person_id,
+    KEEP_MS, MAX_SAFE, NAME_CHARS, OPS_PER_REQUEST, SERVERS, is_file_id, is_group_id, is_hash, is_item_id, is_person_id, is_secret,
 };
 use crate::room::{self, Op, Room};
 
@@ -195,6 +195,7 @@ impl App {
             let code = b.get("code")?.string().filter(|c| length(c) <= 32)?.into_owned();
             let claim = Claim {
                 person: id(b.get("person"), is_person_id),
+                secret: id(b.get("secret"), is_secret),
                 servers: b
                     .get("servers")
                     .and_then(|v| v.array(SERVERS))
@@ -207,9 +208,9 @@ impl App {
         };
         let Some((code, name, claim)) = read() else { return Ok(Reply::unauthorized()) };
         Ok(match self.desk.register(&self.db, &*self.outside, self.room.id(), &code, &name, &claim)? {
-            Registered::Done { key, device, person } => {
+            Registered::Done { key, device, person, secret } => {
                 let server = self.room.id();
-                Reply::ok(format!(r#"{{"key":"{key}","device":"{device}","person":"{person}","server":"{server}"}}"#))
+                Reply::ok(format!(r#"{{"key":"{key}","device":"{device}","person":"{person}","secret":"{secret}","server":"{server}"}}"#))
             }
             Registered::BadCode => Reply::unauthorized(),
             Registered::Refused(why) => Reply::error(409, why),
@@ -284,7 +285,7 @@ impl App {
             "/v1/people/add" | "/v1/codes" if !me.admin => return Ok(Reply::forbidden()),
             "/v1/people/add" => match b.get("name").and_then(|v| Some((id(Some(v), is_name)?, v.rewrite(0)?))) {
                 Some((name, shown)) => {
-                    let id = accounts::add_person(db, &**outside, &name, false, None)?;
+                    let id = accounts::add_person(db, &**outside, &name, false, None)?.ok_or(Error::Version)?;
                     Some(format!(r#"{{"id":"{id}","name":{shown}}}"#))
                 }
                 None => None,

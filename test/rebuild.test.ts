@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { CloudError } from '../src/client/index.ts';
-import { World } from './harness.ts';
+import { DAY, type Device, World } from './harness.ts';
 
+const YEAR = 365 * DAY * 1000;
+/** 端末が覚えている登録 */
+const me = (d: Device) => d.store.tx('readonly', async (tx) => (await tx.get('meta', 'me'))!.v as { person: string; secret: string });
 const code = (want: string) => (e: unknown) => e instanceof CloudError && e.code === want;
 
 test('控えなしで作り直しても、端末をつなぎ直せば、件、共有していた件、ファイルが戻る。つなぐ順番によらない', async () => {
@@ -123,32 +126,198 @@ test('持ち主が端末を全部なくしていても、家族の端末から�
   w.end();
 });
 
-test('別のサーバーの印は、そのデータを持つと言って登録した端末からだけ受け取り、番号は大きすぎれば断る', async () => {
+test('別のサーバーの印は、作り直したか戻したサーバーで、秘密で本人と確認できた端末からだけ受け取る', async () => {
   const w = new World();
-  const one = w.person('one');
+  const [one, two] = [w.person('one'), w.person('two')];
   const phone = await w.device(one);
   await phone.sync();
-  const sync = (token: string) => w.call('/v1/sync', phone.key, { token, tab: null, now: w.now, ops: [] });
+  const sync = (token: string, key = phone.key) => w.call('/v1/sync', key, { token, tab: null, now: w.now, ops: [] });
   const forged = (high: number) => `boot:1:${high}:0:device:${one}:${'x'.repeat(43)}`;
+  const secret = (await me(phone)).secret;
+  const join = (person: string | null, mine: string | null, servers = ['another']): string => {
+    const reply = w.call('/v1/register', null, { code: w.app.accounts.issueCode(one)!.code, name: 'd', person, secret: mine, servers });
+    assert.equal(reply.status, 200);
+    return (reply.body as { key: string }).key;
+  };
   assert.equal(sync(forged(5)).status, 400);
   assert.equal(w.call('/v1/recover', phone.key, { token: forged(5), tab: null, groups: [], items: [] }).status, 409);
+  // 作り直していないサーバーでは、本人でも
+  assert.equal(sync(forged(5), join(one, secret)).status, 400);
 
-  const { code } = w.app.accounts.issueCode(one)!;
-  const { key } = w.call('/v1/register', null, { code, name: 'd', person: null, servers: ['another'] }).body as { key: string };
-  phone.key = key;
-  assert.deepEqual(sync(forged(5)).body, { status: 'rewound' });
-  assert.equal(sync(forged(2 ** 52)).status, 200);
-  assert.equal(sync(forged(2 ** 52 + 1)).status, 400);
-  assert.equal(sync(forged(5).replace(one, 'somebody-else')).status, 400);
-  // 印が合っていても、名乗った番号より先の版は受け取らない
+  w.rebuild();
+  await phone.register();
+  assert.equal(sync(forged(5), join(null, null)).status, 400, '秘密を言わない');
+  assert.equal(sync(forged(5), join(two, secret)).status, 400, 'ほかの人のデータ');
+  assert.equal(sync(forged(5), join(one, secret, [])).status, 400, '前のサーバーがない');
+  const key = join(one, secret);
+  assert.deepEqual(sync(forged(5), key).body, { status: 'rewound' });
+  assert.equal(sync(forged(5).replace(one, two), key).status, 400);
+  assert.equal(sync(forged(2 ** 53 - 1), key).status, 200);
+  assert.equal(sync(forged(2 ** 53), key).status, 400);
+  w.end();
+});
+
+test('別のサーバーの印の番号が、ありえないほど先なら、サーバーの番号は進めない。正しい端末は断らない', async () => {
+  const w = new World();
+  const one = w.person('one');
+  const [phone, mac] = [await w.device(one), await w.device(one)];
+  const g = await phone.create('notes', 'private');
+  await phone.put(g, 'a', 'x');
+  for (const d of [phone, mac]) await d.sync();
   const seq = () => w.app.db.get<{ value: number }>("SELECT value FROM meta WHERE key = 'seq'")!.value;
-  const group = `${one}.${'g'.repeat(20)}`;
-  const item = { group, id: 'a', deleted: false, data: 1, ver: 'v', was: null, stamp: 1, rev: 1, scope: 'private' };
-  const send = (born: number) => (w.call('/v1/recover', key, {
-    token: forged(5), tab: null, groups: [{ group, service: 'notes', scope: 'private', stamp: 1, rev: 1 }], items: [{ ...item, born }],
+  const send = (high: number, born: number, ver = `v${born}`) => (w.call('/v1/recover', phone.key, {
+    token: `boot:1:${high}:0:device:${one}:${'x'.repeat(43)}`, tab: null, groups: [{ group: g, service: 'notes', scope: 'private', stamp: 1, rev: 1 }],
+    items: [{ group: g, id: ver, deleted: false, data: 1, ver, was: null, stamp: 1, rev: 1, scope: 'private', born }],
   }).body as { items: string[] }).items[0];
-  assert.equal(send(seq() + 100), 'invalid');
-  assert.equal(send(3), 'ok');
+  w.rebuild();
+  await phone.register();
+  await phone.sync();
+  // 印が合っていても、名乗った番号より先の版は受け取らない
+  assert.equal(send(5, seq() + 100), 'invalid');
+  assert.equal(send(5, 3), 'ok');
+  // 数年先までは、時計が遅れた機械で作り直したのかもしれないので、進める
+  const before = seq();
+  send(before + 5 * YEAR, 4);
+  assert.ok(seq() > before + 5 * YEAR && seq() < before + 8 * YEAR);
+  const next = seq();
+  for (const high of [next + 9 * YEAR, 2 ** 52, 2 ** 53 - 1]) assert.equal(send(high, high), 'ok');
+  assert.ok(seq() < next + 1000, '番号を使い切らされる');
+  // そのあと控えなしで作り直しても、正しい端末は断られない
+  await phone.sync();
+  w.rebuild();
+  for (const d of [mac, phone]) {
+    await d.register();
+    await d.sync();
+  }
+  await mac.sync();
+  assert.equal((await mac.view())[`${g}/a`], 'x');
+
+  // 時計が 60 年遅れた機械
+  w.rebuild();
+  w.now -= 60 * 365 * DAY;
+  for (const d of [phone, mac]) {
+    await d.register();
+    await d.sync();
+  }
+  await phone.sync();
+  assert.equal((await phone.view())[`${g}/a`], 'x');
+  // 上で作った偽の版（中身は 1）は、番号が印と合わないので断られてよい
+  for (const d of [phone, mac]) assert.deepEqual((await d.cloud.held()).filter((h) => h.data !== 1), []);
+  await mac.put(g, 'a', 'y');
+  for (const d of [mac, phone]) await d.sync();
+  assert.equal((await phone.view())[`${g}/a`], 'y');
+  w.end();
+});
+
+test('作り直しで、ほかの人の ID は名乗れない。ID を知っていても、秘密がなければ断る', async () => {
+  for (const first of ['家族が先につないだ', '名乗る人が先', '控えから戻したあと'] as const) {
+    const w = new World();
+    const [a, b] = [w.person('a'), w.person('b')];
+    const [ours, theirs] = [await w.device(a), await w.device(b)];
+    const hidden = await theirs.create('notes', 'private');
+    await theirs.put(hidden, 'x', 'bの秘密');
+    const shared = await theirs.create('notes', 'family');
+    await theirs.put(shared, 'y', '家族のもの');
+    for (let i = 0; i < 2; i++) for (const d of [theirs, ours]) await d.sync();
+    if (first === '控えから戻したあと') w.restore(w.backup());
+    w.rebuild();
+    const { accounts, db } = w.app;
+    if (first === '家族が先につないだ') {
+      await ours.register();
+      await ours.sync();
+    }
+    const { secret } = await me(ours);
+    const { code: again } = accounts.issueRebuild('a');
+    for (const mine of [null, '', secret, 'x'.repeat(43), b]) {
+      const reply = w.call('/v1/register', null, { code: again, name: 'd', person: b, secret: mine, servers: ['x'.repeat(32)] });
+      assert.deepEqual([reply.status, reply.body], [409, { error: 'no_person' }]);
+    }
+    assert.equal(accounts.has(b), false);
+    // 番号は使ったことにならず、本人はつなげる
+    await theirs.cloud.register(again, 'd');
+    await theirs.sync();
+    assert.equal((await theirs.view())[`${hidden}/x`], 'bの秘密');
+    if (first !== '家族が先につないだ') await ours.register();
+    await ours.sync();
+    assert.ok(!JSON.stringify(await ours.view()).includes('bの秘密'));
+    assert.equal(db.all('SELECT 1 FROM people').length, 2);
+    w.end();
+  }
+});
+
+test('--id で引き継がれたあとに本物の端末が出てきても、「自分だけ」は渡らない。どの番号でつないでも断り、端末の中身は残る', async () => {
+  for (const [how, waited] of [['ふつう', true], ['作り直し', true], ['ふつう', false], ['作り直し', false]] as const) {
+    const w = new World();
+    const [a, b] = [w.person('a'), w.person('b')];
+    const [ours, theirs] = [await w.device(a), await w.device(b)];
+    const hidden = await theirs.create('notes', 'private');
+    await theirs.put(hidden, 'x', 'bの秘密');
+    const shared = await theirs.create('notes', 'family');
+    await theirs.put(shared, 'y', '家族のもの');
+    for (let i = 0; i < 2; i++) for (const d of [theirs, ours]) await d.sync();
+    w.rebuild();
+    const from = w.replies.length;
+    const { accounts, db } = w.app;
+    await ours.register();
+    if (waited) await ours.sync();
+    accounts.addPerson('b', false, b);
+    // a が、b の ID を受け取る
+    const taken = await w.device(b);
+    await taken.sync();
+    if (waited) assert.deepEqual(await taken.view(), { [`${shared}/y`]: '家族のもの' });
+
+    const view = await theirs.view();
+    const devices = db.all('SELECT 1 FROM devices').length;
+    const number = how === 'ふつう' ? accounts.issueCode(b)! : accounts.issueRebuild('b');
+    await assert.rejects(theirs.cloud.register(number.code, 'd'), code(how === 'ふつう' ? 'person_taken' : 'person_exists'));
+    assert.equal(await theirs.cloud.sync(), 'unregistered');
+    assert.deepEqual(await theirs.view(), view);
+    assert.equal(db.all('SELECT 1 FROM devices').length, devices);
+    await taken.sync();
+    assert.ok(!JSON.stringify(db.all('SELECT data FROM items')).includes('bの秘密'));
+    assert.ok(!w.replies.slice(from).some((r) => r.text.includes('bの秘密')));
+    // すでにいる人の ID では足せない
+    assert.throws(() => accounts.addPerson('c', false, b));
+    assert.throws(() => accounts.addPerson('c', false, a));
+
+    // サーバーが言わなくても、端末は、受け取った秘密が違えば何も送らない
+    const reply = w.app.accounts.issueCode(b)!;
+    const { transport } = { transport: w.call.bind(w) };
+    w.call = (path, key, body) => transport(path, key, path === '/v1/register' ? { ...(body as object), person: null, secret: null } : body);
+    await assert.rejects(theirs.cloud.register(reply.code, 'd'), code('person_taken'));
+    w.call = transport;
+    assert.equal(await theirs.cloud.sync(), 'unregistered');
+    assert.equal(db.all('SELECT 1 FROM devices').length, devices);
+    w.end();
+  }
+});
+
+test('--id で引き継いだ人も、もう一度作り直したときは、管理する人が --id で認めれば、端末の中身が戻る', async () => {
+  const w = new World();
+  const [one, two] = [w.person('one'), w.person('two')];
+  const [phone, other] = [await w.device(one), await w.device(two)];
+  const g = await phone.create('notes', 'family');
+  await phone.put(g, 'a', 'x');
+  for (const d of [phone, other]) await d.sync();
+  w.rebuild();
+  await other.register();
+  await other.sync();
+  w.app.accounts.addPerson('one', false, one);
+  const [fresh, mac] = [await w.device(one), await w.device(one)];
+  await fresh.sync();
+  await fresh.put(g, 'b', '引き継いだあと');
+  for (const d of [fresh, mac]) await d.sync();
+
+  w.rebuild();
+  // 引き継いだ人の秘密は ID と合わないので、作り直し用の番号では戻せない
+  await assert.rejects(fresh.cloud.register(w.app.accounts.issueRebuild('one').code, 'd'), code('no_person'));
+  w.app.accounts.addPerson('one', false, one);
+  for (const d of [fresh, mac]) {
+    await d.cloud.register(w.app.accounts.issueCode(one)!.code, 'd');
+    await d.sync();
+  }
+  assert.deepEqual(await mac.view(), { [`${g}/a`]: 'x', [`${g}/b`]: '引き継いだあと' });
+  await assert.rejects(phone.cloud.register(w.app.accounts.issueCode(one)!.code, 'd'), code('person_taken'));
   w.end();
 });
 

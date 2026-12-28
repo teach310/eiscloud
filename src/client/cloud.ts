@@ -56,6 +56,8 @@ interface Me {
   key: string;
   device: string;
   person: string;
+  /** 作り直したサーバーに、本人だと示すのに使う */
+  secret: string;
   /** 登録したサーバーの目印 */
   server: string;
   /** 前に登録していたサーバー。作り直したサーバーと1回も同期しないまま登録し直しても、残っているデータの元が分かるように */
@@ -245,27 +247,29 @@ export class Cloud {
   async register(code: string, deviceName: string): Promise<void> {
     const last = await this.#store.tx('readonly', (tx) => this.#registered(tx));
     const servers = last ? [last.server, ...(last.past ?? [])] : [];
-    const body: RegisterRequest = { code, name: deviceName, person: last?.person ?? null, servers };
+    const body: RegisterRequest = { code, name: deviceName, person: last?.person ?? null, secret: last?.secret ?? null, servers };
     const reply = await this.#call('/v1/register', body, null);
     if (reply.status === 401) throw new CloudError('bad_code');
     if (reply.status === 429) throw new CloudError('try_later');
-    if (reply.status === 409) throw new CloudError((reply.body as { error: 'no_person' | 'person_exists' }).error);
+    if (reply.status === 409) throw new CloudError((reply.body as { error: 'no_person' | 'person_exists' | 'person_taken' }).error);
     if (reply.status !== 200) throw new CloudError('server');
     const got = reply.body as RegisterResponse;
     const me: Me = { ...got, past: servers.filter((s) => s !== got.server).slice(0, LIMITS.servers - 1) };
-    const ok = await this.#store.tx('readwrite', async (tx) => {
+    const bad = await this.#store.tx('readwrite', async (tx) => {
       const before = await this.#registered(tx);
-      if (before && before.person !== me.person) return false;
+      if (before && before.person !== me.person) return 'wrong_person';
+      // 同じ ID でも、秘密が違えば、別の人が引き継いだもの。つなぐと、この端末の「自分だけ」が渡ってしまう
+      if (before && before.secret !== me.secret) return 'person_taken';
       // 端末に残さない動きでは、別のタブが消したあとも、このタブの中に前の人のデータが残っている
       if (this.#keys && this.#me?.person !== me.person) await this.#wipe(tx);
       tx.put('meta', { k: 'me', v: me });
       this.#keys?.save(me);
       if (before && before.server !== me.server) await this.#moved(tx);
-      return true;
+      return null;
     });
-    if (!ok) {
+    if (bad) {
       await this.#call('/v1/devices/remove', { device: me.device }, me.key).catch(() => undefined);
-      throw new CloudError('wrong_person');
+      throw new CloudError(bad);
     }
     this.#me = me;
     this.#rebuilt = false;

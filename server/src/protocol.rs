@@ -28,14 +28,16 @@ pub const SERVERS: usize = 8;
 pub const UPLOAD_KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// JavaScript の `Number.MAX_SAFE_INTEGER`
 pub const MAX_SAFE: i64 = (1 << 53) - 1;
-/// 番号は、時刻（マイクロ秒）から始まる。これは 2112 年で、これを超える番号は、だれも配っていない
-pub const MAX_SEQ: i64 = 1 << 52;
 
 fn is_id(s: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 pub fn is_person_id(s: &str) -> bool {
     is_id(s, 8, 40)
+}
+/// 人の秘密。32 バイトの乱数を base64url で書いたもの
+pub fn is_secret(s: &str) -> bool {
+    is_id(s, 43, 43)
 }
 pub fn is_item_id(s: &str) -> bool {
     is_id(s, 1, 64)

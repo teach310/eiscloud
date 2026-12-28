@@ -147,6 +147,8 @@ export class Small {
       this.#columns[name] = w.app.db.all<{ name: string }>(`SELECT name FROM pragma_table_info('${name}')`).map((c) => c.name);
     }
     w.app.db.exec('PRAGMA foreign_keys = OFF');
+    // 控えから戻したサーバーは、ほかのサーバーのデータを持つ端末も受け入れる。起動の写しを簡単にするため、はじめから入れておく
+    w.app.db.exec("INSERT INTO meta VALUES ('moved', 1)");
     this.#apps.set('', { app: w.app, boot: '', rows: {} });
     this.#state = { app: '', turn: 0, rows: {}, backup: null, stores: this.#stores.map((s) => s.tables), truth: { before: new Map(), removed: new Set(), byFamily: new Set(), allowed: new Set(), back: new Set(), beaten: new Set(), pressed: new Map() } };
     this.#keepBase();
@@ -292,6 +294,7 @@ export class Small {
       const base = id === null ? null : this.#bases.get(id)!;
       if (base) copyFileSync(base.file, file);
       const app = new Server(file, w, { files: `${w.dir}/files` });
+      if (!base) app.db.exec("INSERT INTO meta VALUES ('moved', 1)");
       app.db.exec('PRAGMA synchronous = OFF; PRAGMA foreign_keys = OFF');
       w.app = app;
       const rows = this.#dump();
@@ -303,7 +306,7 @@ export class Small {
     }
     const { app, boot } = this.#apps.get(key)!;
     const from = w.now * 1000;
-    const rows = backup ? this.#reborn(backup, boot, from) : { ...this.#bases.get(app.id)!.rows, meta: [['seq', from]], boots: [[boot, from, null]] };
+    const rows = backup ? this.#reborn(backup, boot, from) : { ...this.#bases.get(app.id)!.rows, meta: [['moved', 1], ['seq', from]], boots: [[boot, from, null]] };
     this.#load({ ...this.#state, app: key, turn, rows, stores: this.#stores.map((s) => s.tables) });
     return this.#state;
   }

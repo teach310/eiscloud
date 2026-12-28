@@ -35,6 +35,11 @@ pub fn server_id(secret: &str) -> String {
     sha256(&format!("eiscloud server {secret}"))[..32].into()
 }
 
+/// 人の ID。知っていても、秘密には戻せない。128 ビット
+pub fn person_id(secret: &str) -> String {
+    sha256(&format!("eiscloud person {secret}"))[..32].into()
+}
+
 /// どこまで同じかが、かかる時間に出ない比べ方
 pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && std::hint::black_box(a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y))) == 0

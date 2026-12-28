@@ -6,14 +6,14 @@ use std::fmt::Write;
 
 use rusqlite::{Row, ToSql, params};
 
-use crate::accounts::{Caller, expect_person};
+use crate::accounts::{Caller, expect_person, take_over};
 use crate::crypto::{base64url, same, server_id, sign};
 use crate::db::{Db, Error, Outside, Result};
 use crate::files::{Desk, Key, Use, save_uses, write_uses};
 use crate::json::{Object, Raw, length};
 use crate::protocol::{
-    CANCELS, DATA_BYTES, DATA_DEPTH, FILES, KEEP_MS, MAX_SAFE, MAX_SEQ, PAGE_BYTES, PAGE_ROWS, SHOWN, Scope, Status, is_file_id,
-    is_group_id, is_hash, is_item_id, is_service, owner_of,
+    CANCELS, DATA_BYTES, DATA_DEPTH, FILES, KEEP_MS, MAX_SAFE, PAGE_BYTES, PAGE_ROWS, SHOWN, Scope, Status, is_file_id, is_group_id,
+    is_hash, is_item_id, is_service, owner_of,
 };
 
 /// 受け取り済みの印を残す長さ。端末の最後の送信分は、これを過ぎても消さない
@@ -458,6 +458,9 @@ fn seq(db: &Db) -> Result<i64> {
 /// 1年分の番号
 const YEAR: i64 = 365 * 24 * 60 * 60 * 1_000_000;
 
+/// 署名のない印の番号を、いまの時刻からここまで先なら信じる
+const FAR: i64 = 10 * YEAR;
+
 /// 時計が遅れているときに、配ったかもしれない番号 n より、十分に先の番号。同じ控えに何度戻しても重ならないように、時刻でずらす
 fn ahead(n: i64, now: i64) -> i64 {
     n + YEAR + (now * 1000).rem_euclid(YEAR)
@@ -503,9 +506,7 @@ impl Work<'_> {
         }
         let [boot, seq, high, floor, device, person] = body.split(':').collect::<Vec<_>>().try_into().ok()?;
         (person == self.me.person).then_some(())?;
-        // 署名のない印の番号は、小さいうちだけ信じる。大きいものまで受け取ると、このサーバーの番号を使い切らされる
-        let max = if foreign { MAX_SEQ } else { MAX_SAFE };
-        let number = |s: &str| s.parse().ok().filter(|n| (0..=max).contains(n));
+        let number = |s: &str| s.parse().ok().filter(|n| (0..=MAX_SAFE).contains(n));
         Some(Token { boot: boot.into(), seq: number(seq)?, high: number(high)?, floor: number(floor)?, device: device.into(), foreign })
     }
     /// 印を渡したあとの変更が、このサーバーから失われていないか
@@ -999,7 +1000,10 @@ impl Work<'_> {
         }
         // 時計が遅れていると、いまの番号が、前に配った番号より小さいことがある。失われた番号を「知っている番号」と
         // 取り違えないように、進める。ほかの端末は、この端末より先の番号を持っているかもしれないので、すぐ次からにはしない
-        if from.high > self.seq()? {
+        // 署名のない印の、ありえないほど先の番号には合わせない。合わせると、このサーバーの番号を使い切らされる。
+        // 時計がひどく遅れているだけで、印は正しいのかもしれないので、断りはしない
+        let far = from.foreign && from.high > self.now * 1000 + FAR;
+        if from.high > self.seq()? && !far {
             new_boot(self.db, self.files.outside, ahead(from.high, self.now))?;
         }
         let mut out = String::from(r#"{"groups":["#);
@@ -1011,7 +1015,7 @@ impl Work<'_> {
         }
         out.push_str(r#"],"items":["#);
         for (n, r) in items.iter().enumerate() {
-            push(&mut out, n, self.recover_item(r)?);
+            push(&mut out, n, self.recover_item(r, far)?);
         }
         let _ = write!(out, r#"],"token":"{}"}}"#, self.token(0, self.seq()?)?);
         Ok(Some(out))
@@ -1061,8 +1065,8 @@ impl Work<'_> {
         Ok(self.now.max(self.seq()? / 1000))
     }
 
-    /// 決まりは docs/design.md の「巻き戻り」の表のとおり
-    fn recover_item(&self, r: &Object<'_>) -> Result<Status> {
+    /// 決まりは docs/design.md の「巻き戻り」の表のとおり。far なら、印の番号が、いまの時刻からは信じられない
+    fn recover_item(&self, r: &Object<'_>, far: bool) -> Result<Status> {
         let read = || {
             let group = id_like(r.get("group"), is_group_id)?;
             let id = id_like(r.get("id"), is_item_id)?;
@@ -1099,8 +1103,9 @@ impl Work<'_> {
         };
         let Some((mut next, rev, scope, mut files)) = read() else { return Ok(Status::Invalid) };
         next.stamp = next.stamp.min(self.latest()?);
-        // まだ配っていない番号を名乗る版は、ずっと勝ち続けてしまう。正しい端末の番号は、印の high より大きくない
-        if next.born > self.seq()? {
+        // まだ配っていない番号を名乗る版は、ずっと勝ち続けてしまう。正しい端末の番号は、印の high より大きくない。
+        // high に合わせていないときは、正しい端末の版まで断ってしまうので、そのまま受け取る
+        if next.born > self.seq()? && !far {
             return Ok(Status::Invalid);
         }
         let Some(g) = self.group(&next.group)? else { return Ok(Status::NotFound) };
@@ -1288,6 +1293,8 @@ pub fn restored(db: &Db, now: i64) -> Result<()> {
         db.run("UPDATE ops SET at = ?", [now])?;
         // 送りかけは、控えに入れていない。ディスクに同じ名前のものがあっても、どの部分が書けているかは分からないので、はじめから送ってもらう
         db.run("DELETE FROM parts", [])?;
+        // 作り直したあとで控えが見つかったのなら、端末は、作り直したサーバーの印を持っている
+        take_over(db)?;
         // 控えのあとに使った番号が、また使えるようにならないように
         db.run("DELETE FROM codes", [])?;
         // 時計が遅れていると、控えのあとに配った番号を、もう一度配ってしまう

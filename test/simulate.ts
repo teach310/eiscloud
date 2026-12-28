@@ -11,7 +11,7 @@ import { tool } from './testkit.ts';
 const SERVICES = ['notes', 'things'] as const;
 const TOKEN = /tok\d+x/g;
 const ITEM = /itm\d+x/g;
-const GROUP = /[0-9a-f]{24}\.[0-9a-f]{32}/g;
+const GROUP = /[0-9a-f]{32}\.[0-9a-f]{32}/g;
 /** 同期の印。最後の署名は乱数と同じなので、たまたま tok1x などの並びが出る。署名だけを除き、ほかの部分は調べる */
 const SIGNATURE = /([\w-]{1,40}:\d{1,16}:\d{1,16}:\d{1,16}:[\w-]{1,40}:[\w-]{1,40}:)[\w-]{43}/g;
 
@@ -728,7 +728,9 @@ class Simulation {
     assert.deepEqual(this.tooStrict, [], '押した画面にある中身だけなのに、共有を断った');
     this.checkDisk();
     if (probe) this.probe();
+    const secrets = this.w.app.db.all<{ secret: string }>('SELECT secret FROM people WHERE secret IS NOT NULL').map((p) => p.secret);
     for (const { person, path, text: raw } of this.w.replies.splice(0)) {
+      for (const s of secrets) assert.ok(!raw.includes(s), `人の秘密が ${path} の返事に出た`);
       this.summary.update(raw);
       const text = raw.replace(SIGNATURE, '$1');
       const made = (v: string) => this.inGroups.has(v);

@@ -3,6 +3,7 @@ import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_pr
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
 import { Cloud } from '../src/client/index.ts';
 import { MemoryStore } from '../src/client/store.ts';
@@ -129,10 +130,13 @@ test('動いているサーバーの控えを、強制終了をはさみなが�
     assert.equal(await (await fresh.openFile(g, item.files![0]!.id)).text(), texts.get(item.files![0]!.id));
   }
   assert.ok(Number(items.get('same')!.data) >= acknowledged - 1);
-  // 名前、中身、ID、鍵は、どこにも出さない
+  // 名前、中身、ID、鍵、人の秘密は、どこにも出さない
+  const kept = new DatabaseSync(other, { readOnly: true });
+  const { secret } = kept.prepare('SELECT secret FROM people').get() as { secret: string };
+  kept.close();
   for (const out of outputs) {
     assert.doesNotMatch(out, /ひみつ|panic/);
-    for (const id of [person, g, ...texts.keys()]) assert.ok(!out.includes(id));
+    for (const id of [person, secret, g, ...texts.keys()]) assert.ok(!out.includes(id));
   }
   await kill(s.child, 'SIGTERM');
 });

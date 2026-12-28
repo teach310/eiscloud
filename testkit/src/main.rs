@@ -405,7 +405,8 @@ impl Kit {
             "sql" => return done(sql(app, h)?),
             "addPerson" => {
                 let admin = h.get("admin").is_some_and(Raw::truthy);
-                let id = accounts::add_person(&app.db, outside, &text(h, "name").unwrap_or_default(), admin, text(h, "id").as_deref())?;
+                let id = accounts::add_person(&app.db, outside, &text(h, "name").unwrap_or_default(), admin, text(h, "id").as_deref())?
+                    .ok_or(Error::Version)?;
                 return done(format!(r#"{{"id":"{id}"}}"#));
             }
             "issueCode" => {

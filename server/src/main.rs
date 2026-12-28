@@ -22,6 +22,7 @@ const USAGE: &str = "使い方: eiscloud <コマンド>
 
   serve                                サーバーを動かす
   person add <名前> [--admin] [--id ID] 人を足す（--admin は、番号の発行と端末の管理ができる持ち主）
+                                       （--id は、作り直したサーバーで、端末を全部なくした人を引き継ぐときだけ）
   person list                          人の一覧
   code <人のID>                        端末の登録番号を発行する（10分間、1回だけ使える）
   rebuild <名前> [--admin]             控えなしで作り直したサーバーに、前の端末から人を戻す番号を発行する（1人に1回）
@@ -280,7 +281,8 @@ fn run() -> Result<(), String> {
             if args.id.as_ref().is_some_and(|id| !is_person_id(id)) {
                 return Err("ID の形が正しくありません".into());
             }
-            println!("{}", accounts::add_person(&open()?, &Real, name, args.admin, args.id.as_deref()).map_err(failed)?);
+            let id = accounts::add_person(&open()?, &Real, name, args.admin, args.id.as_deref()).map_err(failed)?;
+            println!("{}", id.ok_or("その ID の人は、もういます。2台目からの端末なら、code で番号を出してください")?);
         }
         ["person", "list", ..] => {
             for p in accounts::people(&open()?).map_err(failed)? {

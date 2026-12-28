@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { copyFileSync } from 'node:fs';
 import { test } from 'node:test';
 import type { CloudError } from '../src/client/index.ts';
@@ -1000,4 +1001,39 @@ test('「自分だけ」の間に、どの件で同時の書き込みが負け�
     return out;
   };
   assert.deepEqual(await replies('b'), await replies('a'));
+});
+
+test('人の秘密は、本人の端末の登録の返事にだけ入る。ほかの返事、断る返事、家族の端末には出ない', async () => {
+  const w = new World();
+  const [one, two] = [w.person('one', true), w.person('two', true)];
+  const [phone, other] = [await w.device(one), await w.device(two)];
+  const g = await phone.create('notes', 'family');
+  await phone.put(g, 'a', 'x');
+  await phone.remove(g, 'a');
+  await phone.put(g, 'b', 'y');
+  for (let i = 0; i < 2; i++) for (const d of [phone, other]) await d.sync();
+  const secrets = w.app.db.all<{ id: string; secret: string }>('SELECT id, secret FROM people');
+  assert.equal(new Set(secrets.map((p) => p.secret)).size, 2);
+  for (const { id, secret } of secrets) assert.equal(createHash('sha256').update(`eiscloud person ${secret}`).digest('hex').slice(0, 32), id);
+  const texts: string[] = [];
+  const ask = (path: string, key: string | null, body: object) => void texts.push(w.app.call(path, key && `Bearer ${key}`, Buffer.from(JSON.stringify(body))).text);
+  const theirs = secrets.find((p) => p.id === one)!.secret;
+  for (const key of [phone.key, other.key]) {
+    for (const path of ['/v1/me', '/v1/devices', '/v1/files/usage', '/v1/nothing']) ask(path, key, {});
+    ask('/v1/trash', key, { before: null });
+    ask('/v1/history', key, { group: g, id: 'b', before: null });
+    ask('/v1/people/add', key, { name: 'three' });
+    ask('/v1/codes', key, { person: one });
+    ask('/v1/sync', key, { token: null, tab: null, now: w.now, ops: [] });
+  }
+  // 断るときに、正しい秘密を教えない
+  const { code } = w.app.accounts.issueCode(one)!;
+  ask('/v1/register', null, { code, name: 'd', person: one, secret: 'x'.repeat(43), servers: [] });
+  ask('/v1/register', null, { code: w.app.accounts.issueRebuild('one').code, name: 'd', person: one, secret: theirs, servers: [] });
+  assert.deepEqual(texts.slice(-2).map((t) => JSON.parse(t)), [{ error: 'person_taken' }, { error: 'person_exists' }]);
+  // 家族が、自分の番号で登録しながら本人だと言っても、自分の秘密しか受け取らない
+  ask('/v1/register', null, { code: w.app.accounts.issueCode(two)!.code, name: 'd', person: one, secret: null, servers: [] });
+  const everyone = w.app.db.all<{ secret: string }>('SELECT secret FROM people').map((p) => p.secret).filter((s) => s !== secrets.find((p) => p.id === two)!.secret);
+  for (const text of [...texts, ...w.replies.map((r) => r.text)]) for (const s of everyone) assert.ok(!text.includes(s), text);
+  w.end();
 });
