@@ -17,7 +17,7 @@ mod mac {
             _ => return "agent | login".into(),
         };
         let none: [&str; 0] = [];
-        let auto = AutoLaunch::new(LABEL, &exe.to_string_lossy(), mode, &none, &["dev.eisdrive.trial"], "");
+        let auto = AutoLaunch::new(LABEL, &exe.to_string_lossy(), mode, &none, &["dev.eisdrive.trial.web", "dev.eisdrive.trial.slint"], "");
         let done = match what {
             "on" => auto.enable(),
             "off" => auto.disable(),

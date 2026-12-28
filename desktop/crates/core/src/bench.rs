@@ -295,3 +295,40 @@ pub fn large(mb: usize) -> io::Result<()> {
     }
     fs::remove_file(path)
 }
+
+/// スリープをまたいで見張りが続くかを見る。5秒ごとにファイルを1つ作り、気づいたかを記録し続ける。
+/// 時計が大きく飛んだところを、スリープとみなす
+pub fn soak(seconds: u64) -> io::Result<()> {
+    use std::time::SystemTime;
+    place::ready()?;
+    let dir = place::watched().join("soak");
+    clean(&dir)?;
+    let mut log = fs::File::create(place::state().join("soak.txt"))?;
+    let ear = Ear::new(&dir)?;
+    ear.wait(&[], Duration::ZERO);
+    let begin = SystemTime::now();
+    let (mut last, mut slept, mut heard, mut missed, mut after) = (begin, 0u32, 0u32, 0u32, 0u32);
+    for i in 0.. {
+        let now = SystemTime::now();
+        if now.duration_since(begin).unwrap_or_default().as_secs() >= seconds {
+            break;
+        }
+        let gap = now.duration_since(last).unwrap_or_default().as_secs();
+        if gap > 20 {
+            slept += 1;
+            writeln!(log, "{gap} 秒あいた（スリープ）")?;
+        }
+        last = now;
+        let path = dir.join(format!("{i:05}"));
+        fs::write(&path, "1")?;
+        if ear.wait(&[path], Duration::from_secs(2)).seen.len() == 1 {
+            heard += 1;
+            after += u32::from(slept > 0);
+        } else {
+            missed += 1;
+        }
+        writeln!(log, "スリープ {slept} 回。気づいた {heard}、気づかなかった {missed}（スリープのあとに気づいた {after}）")?;
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    Ok(())
+}

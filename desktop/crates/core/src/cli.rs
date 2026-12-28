@@ -22,6 +22,7 @@ pub fn run() -> bool {
         ["bench", times] => report(bench::run(times.parse().unwrap_or(10))),
         ["bench-many", files] => report(bench::many(files.parse().unwrap_or(10_000))),
         ["bench-large", mb] => report(bench::large(mb.parse().unwrap_or(1024))),
+        ["soak", seconds] => report(bench::soak(seconds.parse().unwrap_or(3600))),
         ["names"] => report(names::run()),
         ["keep"] => report(keep()),
         ["compare"] => report(compare()),
