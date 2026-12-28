@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
 import { Cloud } from '../src/client/index.ts';
 import { MemoryStore } from '../src/client/store.ts';
-import { BIN, children, cli, kill, serve } from './process.ts';
+import { BIN, children, cli, kill, serve, side } from './process.ts';
 import type { BackupReport } from './testkit.ts';
 
 // 控えの下位コマンドを、本番の実行ファイルで動かす。中の決まりは test/backup.test.ts で見る
@@ -141,7 +141,7 @@ test('動いているサーバーの控えを、強制終了をはさみなが�
   await kill(s.child, 'SIGTERM');
 });
 
-test('書く先が止まったら、待ち続けずに失敗として終わる。同時には1つしか控えを取らない', async () => {
+test('読み書きが止まったら、待ち続けずに失敗として終わる。同時には1つしか控えを取らない', async () => {
   const [db, to] = [join(dir, 'c.db'), join(dir, 'c-backup')];
   cli(db, 'person', 'add', 'one');
   mkdirSync(to);
@@ -150,9 +150,10 @@ test('書く先が止まったら、待ち続けずに失敗として終わる�
   await begin(db);
   const first = report(await run(db, ['backup', to, '--new']));
   assert.equal(first.lastOk, first.at);
-  // 読んでも書いても返ってこないファイル
-  rmSync(join(to, 'eiscloud-backup'));
-  execFileSync('mkfifo', [join(to, 'eiscloud-backup')]);
+  // 読んでも返ってこないファイル。控えの側のパイプは、待たずに断る（guarded.test.ts）ので、同じ見張りを、サーバーの側で見る
+  const name = 'ab'.repeat(16);
+  execFileSync('mkfifo', [join(dir, 'c.files/whole', name)]);
+  side(db).run('INSERT INTO strays VALUES (?, 1, 1, ?, 0)', name, Date.now() + 1e9);
   const from = performance.now();
   const stuck = run(db, ['backup', to], { EISCLOUD_BACKUP_STALL: '2' });
   await wait(700);

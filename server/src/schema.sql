@@ -1,6 +1,7 @@
 CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
 INSERT INTO meta VALUES ('seq', 0);
 -- 'moved' があれば、作り直したか、控えから戻したサーバー
+-- 'uncounted' があれば、控えから戻したあと、まだ起動していない
 
 -- 印の署名に使う。控えにも入るので、戻したあとも前の印を確かめられる
 CREATE TABLE secret (value TEXT NOT NULL);

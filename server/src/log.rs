@@ -28,6 +28,10 @@ fn line(rest: &str) {
 pub fn listening(port: u16) {
     line(&format!(r#"{{"event":"listening","port":{port}}}"#));
 }
+/// `waiting drop` が消し終わるのを、起動の途中で待っている
+pub fn waiting() {
+    line(&format!(r#"{{"at":"{}","event":"waiting","for":"drop"}}"#, iso(Real.now())));
+}
 pub fn request(route: &str, status: u16, ms: u128) {
     line(&format!(r#"{{"at":"{}","event":"request","route":"{route}","status":{status},"ms":{ms}}}"#, iso(Real.now())));
 }

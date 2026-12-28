@@ -1288,7 +1288,8 @@ fn close_page(out: &mut String, next: Option<i64>) {
 pub fn restored(db: &Db, now: i64) -> Result<()> {
     db.tx(|| {
         db.run("UPDATE versions SET kept_at = ?", [now])?;
-        db.run("UPDATE files SET at = ?", [now])?;
+        // 待っていたものを先に尋ねられて記録に戻したファイルは、先の時刻になっている。縮めない
+        db.run("UPDATE files SET at = max(?1, min(at, ?2))", [now, now + WAIT_MS - KEEP_MS])?;
         // 「すぐ消す」の途中だったものも、控えのあとで使われていたかもしれない
         db.run("UPDATE strays SET till = ?, due = 0 WHERE whole = 1", [now + WAIT_MS])?;
         db.run("UPDATE ops SET at = ?", [now])?;
@@ -1296,6 +1297,8 @@ pub fn restored(db: &Db, now: i64) -> Result<()> {
         db.run("DELETE FROM parts", [])?;
         // 作り直したあとで控えが見つかったのなら、端末は、作り直したサーバーの印を持っている
         take_over(db)?;
+        // 記録のないファイルは、起動のときに数える
+        db.run("INSERT OR IGNORE INTO meta VALUES ('uncounted', 1)", [])?;
         // 控えのあとに使った番号が、また使えるようにならないように
         db.run("DELETE FROM codes", [])?;
         // 時計が遅れていると、控えのあとに配った番号を、もう一度配ってしまう

@@ -12,7 +12,7 @@ use std::time::Duration;
 use eiscloud::accounts;
 use eiscloud::backup::{self, Failed, Home, Report, Rules, Vault};
 use eiscloud::db::{Db, Error, Outside, Real};
-use eiscloud::disk::Disk;
+use eiscloud::disk::{Disk, alone};
 use eiscloud::files::{self, Files};
 use eiscloud::http;
 use eiscloud::json::length;
@@ -20,7 +20,7 @@ use eiscloud::key;
 use eiscloud::log::iso;
 use eiscloud::protocol::{NAME_CHARS, PART_BYTES, is_person_id};
 use eiscloud::seal::{Key, Keys};
-use eiscloud::shelf::Folder;
+use eiscloud::shelf::{Folder, Guarded};
 
 const USAGE: &str = "使い方: eiscloud <コマンド>
 
@@ -167,8 +167,16 @@ fn lacking(count: usize) -> String {
 fn newer(count: usize) -> String {
     format!("これは、一番新しい控えではないかもしれません。ほかに、壊れているか、読めなかったものが {count} 個あります")
 }
+fn later(name: &str, later: &str) -> String {
+    format!(
+        "{name} は、取った順で一番新しい控えですが、日時は {later} のほうがあとです。時計がずれていたか、控えのフォルダを、だれかが変えたのかもしれません。{later} のほうを使うなら、時点に指定してください"
+    )
+}
 fn trouble(Failed(kind): Failed) -> String {
     let why = match kind.as_str() {
+        "strange" => {
+            "控えのフォルダに、見慣れないもの（リンクや名前付きパイプなど）があります。控えが作るのは、ふつうのファイルとフォルダだけです。リンクの先は読み書きせず、控えも消していません。中を見て、覚えのないものを取り除いてください"
+        }
         "no_backup" => "その控えはありません",
         "damaged_database" => "控えのデータベースが壊れています。別の時点を選んでください",
         "damaged_files" => "控えのファイルに壊れたものがあります。別の時点を選ぶか、--lacking を付けて、その中身なしで戻してください",
@@ -218,7 +226,7 @@ fn take(db: String, to: PathBuf, new: bool) -> Result<bool, String> {
             let (done, wait) = channel();
             let (path, at) = (db.clone(), moved.clone());
             let work = move || {
-                let to = Folder::new(&to, at.clone());
+                let to = Guarded::new(&to, at.clone());
                 let report = at_home(&path, &at, |home| {
                     let vault = Vault { shelf: &to, keys: &keys, part: home.part };
                     backup::backup(home, &vault, &Rules { limit, days, weeks, new }, &Real)
@@ -255,7 +263,7 @@ fn check_key(db: &str, to: &str, args: &Args) -> Result<(), String> {
     }
     .map_err(trouble)?;
     let keys = Keys::new(&key);
-    let shelf = Folder::new(Path::new(to), Arc::default());
+    let shelf = Guarded::new(Path::new(to), Arc::default());
     let c = backup::check(&Vault { shelf: &shelf, keys: &keys, part: PART_BYTES.unsigned_abs() }, None, false).map_err(trouble)?;
     if c.unread > 0 {
         return Err(trouble(Failed("unread".into())));
@@ -294,7 +302,7 @@ fn run() -> Result<(), String> {
     let args = parse(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())).ok_or(USAGE)?;
     let db = env("EISCLOUD_DB", "data/eiscloud.db");
     let words: Vec<&str> = args.words.iter().map(String::as_str).filter(|w| !w.is_empty()).collect();
-    let shelf = |to: &str| Folder::new(Path::new(to), Arc::default());
+    let shelf = |to: &str| Guarded::new(Path::new(to), Arc::default());
     // 控えを開ける鍵。人が渡したものか、この機械に置いてあるもの
     let opening = |to: &str| -> Result<Keys, String> {
         let key = match &args.key_file {
@@ -314,9 +322,16 @@ fn run() -> Result<(), String> {
         ["backups", to, ..] => {
             let keys = opening(to)?;
             let list = backup::list(&Vault { shelf: &shelf(to), keys: &keys, part: PART }).map_err(trouble)?;
+            let names: Vec<String> = list.all.iter().map(|e| e.name.clone()).collect();
             for e in list.all {
                 let note = if e.lacking == 0 { String::new() } else { format!("\t{}", lacking(e.lacking)) };
                 println!("{}\tファイル {} 個\t{}{note}", e.name, e.files, size(e.bytes));
+            }
+            // 名前は日時なので、取った順なら、新しいものから並ぶ
+            if !names.is_sorted_by(|a, b| a > b) {
+                println!(
+                    "取った順（上ほど新しい）と、日時の順が合いません。時計がずれていたか、控えのフォルダを、だれかが変えたのかもしれません"
+                );
             }
             return match (list.damaged, list.unread) {
                 (0, 0) if list.bad_mark => bad_mark(),
@@ -341,6 +356,9 @@ fn run() -> Result<(), String> {
             println!("{} は、全部読めて、中身も合っています（ファイル {} 個）", c.name, c.files);
             if c.lacking > 0 {
                 println!("{}", lacking(c.lacking));
+            }
+            if let Some(name) = &c.later {
+                println!("{}", later(&c.name, name));
             }
             return if c.newer > 0 {
                 Err(newer(c.newer))
@@ -390,6 +408,9 @@ fn run() -> Result<(), String> {
         if done.newer > 0 {
             println!("{}", newer(done.newer));
         }
+        if let Some(name) = &done.later {
+            println!("{}", later(&done.name, name));
+        }
         if let Some(before) = done.before {
             println!(
                 "前のデータは、データベースの横の *{before} と、ファイルのフォルダの {} にあります。要らなくなったら消してください",
@@ -435,7 +456,12 @@ fn run() -> Result<(), String> {
             println!("{}", accounts::issue_rebuild(&open()?, &Real, name, args.admin).map_err(failed)?.code);
         }
         ["waiting", ref rest @ ..] => {
+            let busy = || println!("サーバーが起動しているところなので、終わるのを待っています");
+            let _alone = if rest.is_empty() { None } else { Some(alone(&db, busy).map_err(|e| failed(e.into()))?) };
             let base = open()?;
+            if files::uncounted(&base).map_err(failed)? {
+                return Err("控えから戻したあと、まだサーバーを動かしていないので、待っているファイルを数えていません。サーバーを1度動かしてから、もう一度見てください".into());
+            }
             let found = files::waiting(&base).map_err(failed)?;
             let Some(until) = found.until else {
                 println!("待っているファイルはありません");

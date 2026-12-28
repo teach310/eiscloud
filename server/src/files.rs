@@ -362,7 +362,8 @@ impl Desk<'_> {
         }
         Ok(None)
     }
-    /// ディスクにだけ残っていた、その人が送ったファイルを、記録に戻す
+    /// ディスクにだけ残っていた、その人が送ったファイルを、記録に戻す。使う件より先に、ファイルだけを尋ねられることもあるので、
+    /// どの版も使わないままでも、待っていたときの期限までは残るようにする
     fn adopt(&self, key: &Key, person: &str, size: i64, hash: &str) -> Result<Option<i64>> {
         let name = whole_name(key, person, size, hash);
         let old: Option<(i64, bool)> =
@@ -373,9 +374,12 @@ impl Desk<'_> {
         if old.is_some_and(|(_, done)| done) {
             return Ok(None);
         }
-        if self.db.run("DELETE FROM strays WHERE name = ? AND whole = 1 AND size = ? AND due = 0", params![name, size])? == 0 {
-            return Ok(None);
-        }
+        let till: Option<i64> = self.db.get(
+            "DELETE FROM strays WHERE name = ? AND whole = 1 AND size = ? AND due = 0 RETURNING till",
+            params![name, size],
+            |r| r.get(0),
+        )?;
+        let Some(till) = till else { return Ok(None) };
         // 途中まで送り直していた分は、もう要らない
         if let Some((old, _)) = old {
             self.drop_upload(old)?;
@@ -384,7 +388,7 @@ impl Desk<'_> {
             .db
             .get(
                 "INSERT INTO files (group_id, id, person, size, hash, name, done, at) VALUES (?, ?, ?, ?, ?, ?, 1, ?) RETURNING n",
-                params![key.group, key.id, person, size, hash, name, self.outside.now()],
+                params![key.group, key.id, person, size, hash, name, self.outside.now().max(till - KEEP_MS)],
                 |r| r.get(0),
             )?
             .ok_or(Error::Version)?;
@@ -431,7 +435,7 @@ impl Desk<'_> {
                 }
             }
             // 「すぐ消す」の途中だったものも、少し前のデータベースに戻ったのなら、そのあとで使われていたかもしれない
-            self.db.run("UPDATE strays SET due = 0, till = ? WHERE due > 0 AND whole = 1", [now + KEEP_MS])?;
+            self.db.run("UPDATE strays SET due = 0, till = max(till, ?) WHERE due > 0 AND whole = 1", [now + KEEP_MS])?;
             for (n, name, size, done) in self.db.all("SELECT n, name, size, done FROM files", [], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?))
             })? {
@@ -464,6 +468,7 @@ impl Desk<'_> {
                     }
                 }
             }
+            self.db.run("DELETE FROM meta WHERE key = 'uncounted'", [])?;
             // 置き場所を間違えて起動したあとなどに、正しい場所で起動し直したら、元に戻す
             for (group, id, size, hash) in self.db.all(
                 "SELECT DISTINCT group_id, id, size, hash FROM uses WHERE file IS NULL ORDER BY group_id, id, size, hash",
@@ -523,6 +528,10 @@ pub struct Waiting {
     /// 一番早い期限
     pub until: Option<i64>,
 }
+/// 控えから戻したあと、まだ起動していないか。記録のないファイルは起動のときに数えるので、それまでは、待っているものが分からない
+pub fn uncounted(db: &Db) -> Result<bool> {
+    db.has("SELECT 1 FROM meta WHERE key = 'uncounted'", [])
+}
 pub fn waiting(db: &Db) -> Result<Waiting> {
     let row = db.get("SELECT count(*), coalesce(sum(size), 0), min(till) FROM strays WHERE whole = 1 AND due = 0", [], |r| {
         Ok(Waiting { files: r.get(0)?, bytes: r.get(1)?, until: r.get(2)? })
@@ -530,6 +539,7 @@ pub fn waiting(db: &Db) -> Result<Waiting> {
     Ok(row.unwrap_or(Waiting { files: 0, bytes: 0, until: None }))
 }
 /// 待っているファイルを、期限より前に、人が決めて消す。サーバーが動いていてもよい。返すのは、消した数と量。
+/// 起動の突き合わせとは重ならないように、呼ぶ側が disk::alone で順番を取っておく。
 /// 1つずつ、端末にもサーバーの片づけにも取られない形（due = 2）にしてから消すので、途中で止まっても、消したものを「ある」とは言わない
 pub fn drop_waiting(db: &Db, disk: &Disk) -> Result<(i64, i64)> {
     let (mut files, mut bytes) = (0, 0);

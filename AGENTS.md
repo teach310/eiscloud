@@ -11,6 +11,7 @@
 - サーバーの JSON の読み書きは JavaScript と同じにする（`server/src/json.rs`、`test/json.test.ts`）。上限や ID の形を変えたら、`src/shared/protocol.ts` と `server/src/protocol.rs` の両方を直す
 - ファイルは、ディスクへ書き切ってから「預かった」と記録する。本文をメモリに丸ごと載せない。ディスクの読み書きを、データベースと HTTP のスレッドでしない
 - できている控えには、上書きしない。`server/src/backup.rs` を変えたら、`npm run test:long -- --backup` も回す
+- 控えの置き場所の読み書きは、`server/src/shelf.rs` の `Guarded` だけでする。道の文字で開く関数（`std::fs` など）を使わない。リンクをたどると、サーバーの原本を消す
 - 控えの鍵は `backup-key show` のほかに出さない。暗号にせずに控えを書く道を作らない。控えの形（`server/src/seal.rs`、`docs/design.md` の「控えの暗号」）を変えると、前の控えが開けなくなる。`test/backup-v1/` は作り直さない
 - リクエストの処理で panic しない。`unsafe` は使わない
 - 試験のための入口は `testkit/` にだけ足す。`server/` に、試験のときだけ動く道を作らない

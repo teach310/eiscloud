@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -49,6 +50,7 @@ const begin = async (name: string): Promise<{ db: string; to: string }> => {
   await kill(s.child, 'SIGTERM');
   return { db, to };
 };
+const wait = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 const PROMPT = 'そのまま Enter）';
 
 test('鍵がないか、正しく置かれていなければ、控えを失敗にして、何も書かない', async () => {
@@ -199,6 +201,12 @@ test('控えから戻したあと、待っているファイルの量と期限�
   const { port } = s;
   await kill(s.child, 'SIGTERM');
   assert.equal(run(db, KEY_FILE, ['restore', to]).code, 0);
+  // 数えるのは起動のとき。それまでは、「ない」とは言わず、消しもしない
+  for (const args of [['waiting'], ['waiting', 'drop', '--yes']]) {
+    const early = run(db, KEY_FILE, args);
+    assert.deepEqual([early.code, /数えていません/.test(early.out)], [1, true], early.out);
+  }
+  assert.equal(readdirSync(join(dir, 'e/x.files/whole')).length, 1);
 
   s = await serve(db, port, { EISCLOUD_FREE_GB: '0', EISCLOUD_FILES_GB: '0.000006' });
   const seen = run(db, KEY_FILE, ['waiting']);
@@ -228,4 +236,50 @@ test('控えから戻したあと、待っているファイルの量と期限�
   const after = new DatabaseSync(db, { readOnly: true });
   assert.equal(after.prepare('SELECT count(*) AS n FROM strays').get()!['n'], 0);
   after.close();
+});
+
+test('待っているファイルを消している間に起動したサーバーは、終わるのを待つ。消したファイルの記録は残らず、消す途中で強制終了しても起動できる', { timeout: 60_000 }, async () => {
+  for (const killed of ['しない', '消す前', '消す途中']) {
+    const { db } = await begin(`drop-${killed}`);
+    const whole = join(dir, `drop-${killed}`, 'x.files/whole');
+    for (let i = 0; i < 300; i++) writeFileSync(join(whole, randomBytes(16).toString('hex')), 'x');
+    await kill((await serve(db)).child, 'SIGTERM'); // 記録のないファイルとして数える
+    // データベースを横から止めて、消し始める所で待たせる
+    rmSync(`${db}.waiting.lock`);
+    const side = new DatabaseSync(db, { timeout: 5000 });
+    side.exec('BEGIN IMMEDIATE');
+    const drop = spawn(BIN, ['waiting', 'drop', '--yes'], { env: env(db, undefined) });
+    const ended = new Promise((done) => drop.once('close', done));
+    while (!existsSync(`${db}.waiting.lock`)) await wait(1);
+    await wait(100);
+    const server = spawn(BIN, ['serve'], { env: { ...env(db, undefined), EISCLOUD_PORT: '0' } });
+    children.add(server);
+    let log = '';
+    const saw = (text: string) => new Promise<void>((go, fail) => {
+      const look = () => log.includes(text) && go();
+      server.stdout.on('data', look);
+      server.once('exit', () => fail(new Error(log)));
+      look();
+    });
+    for (const from of [server.stdout, server.stderr]) from.prependListener('data', (d) => (log += d));
+    await saw('"event":"waiting","for":"drop"');
+    assert.ok(!log.includes('listening'), log);
+    if (killed === '消す前') drop.kill('SIGKILL');
+    side.exec('ROLLBACK');
+    side.close();
+    if (killed === '消す途中') {
+      while (readdirSync(whole).length > 290) await wait(1);
+      drop.kill('SIGKILL');
+    }
+    await ended;
+    await saw('"event":"listening"');
+    const look = new DatabaseSync(db, { readOnly: true });
+    const names = (look.prepare('SELECT name FROM strays').all() as { name: string }[]).map((r) => r.name).sort();
+    look.close();
+    assert.deepEqual(names, readdirSync(whole).sort());
+    if (killed !== '消す途中') assert.equal(names.length, killed === 'しない' ? 0 : 300);
+    server.removeAllListeners('exit');
+    await kill(server, 'SIGTERM');
+    children.delete(server);
+  }
 });

@@ -25,7 +25,7 @@ use tokio::time::{interval, sleep, timeout};
 use crate::accounts::Caller;
 use crate::app::{App, FILE_FINISH, FILE_GET, FILE_PART, REGISTER, ROUTES, Reply, file_key, tidy};
 use crate::db::{Error, Real};
-use crate::disk::{Disk, Stopped, read_at};
+use crate::disk::{Disk, Stopped, alone, read_at};
 use crate::files::{Files, Key};
 use crate::log;
 use crate::net::{Budget, Claim, Patient, counted};
@@ -588,7 +588,11 @@ async fn listen(host: &str, port: u16) -> io::Result<TcpListener> {
 pub async fn run(db: String, files: Files, host: &str, port: u16, stop: impl Future<Output = ()>) -> Result<(), String> {
     let listener = listen(host, port).await.map_err(|e| format!("待ち受けられません（{:?}）", e.kind()))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let (worker, thread) = Worker::start(move || App::open(&db, files, Box::new(Real))).map_err(|e| e.to_string())?;
+    let (worker, thread) = Worker::start(move || {
+        let _alone = alone(&db, log::waiting)?;
+        App::open(&db, files, Box::new(Real))
+    })
+    .map_err(|e| e.to_string())?;
     let worker = worker.map_err(|e| format!("データベースを開けません（{}）", e.kind()))?;
     let failed = |Failed(kind)| format!("データベースを使えません（{kind}）");
     let (disk, id) = worker.run(|app| Ok((app.disk.clone(), app.room.id().to_owned()))).await.map_err(failed)?;

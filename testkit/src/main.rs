@@ -23,7 +23,7 @@ use eiscloud::disk::{Stopped, read_at};
 use eiscloud::files::Files;
 use eiscloud::json::{Object, Raw, push_string};
 use eiscloud::seal::{Key, Keys};
-use eiscloud::shelf::{Folder, Shelf};
+use eiscloud::shelf::{Folder, Guarded, Shelf};
 use rusqlite::types::{Value, ValueRef};
 
 /// 試験の側が決める、時刻、乱数の状態（なければ本物の乱数）、ディスクの空き
@@ -155,7 +155,7 @@ struct Lie {
     blind: bool,
 }
 struct Faulty<'a, 'b> {
-    folder: Folder,
+    folder: Box<dyn Shelf>,
     to: bool,
     trouble: &'a RefCell<Trouble<'b>>,
 }
@@ -286,7 +286,11 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
     });
     let path = text(h, "path").unwrap_or_default();
     let db = Path::new(&path);
-    let folder = |at: &Path, to: bool| Faulty { folder: Folder::new(at, Arc::default()), to, trouble: &trouble };
+    let folder = |at: &Path, to: bool| {
+        let folder: Box<dyn Shelf> =
+            if to { Box::new(Guarded::new(at, Arc::default())) } else { Box::new(Folder::new(at, Arc::default())) };
+        Faulty { folder, to, trouble: &trouble }
+    };
     let dir = folder(db.parent().unwrap_or(db), false);
     let files = folder(Path::new(&text(h, "files").unwrap_or_default()), false);
     let to = folder(Path::new(&text(h, "to").unwrap_or_default()), true);
@@ -295,6 +299,7 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
     let keys = Keys::new(&Key::parse(&text(h, "key").unwrap_or_default()).expect("鍵"));
     let to = Vault { shelf: &to, keys: &keys, part };
     let name = text(h, "name");
+    let named = |name: Option<String>| name.map_or("null".into(), |name| format!("\"{name}\""));
     let count = |key, or: usize| whole(h, key).and_then(|n| usize::try_from(n).ok()).unwrap_or(or);
     let out = match op {
         "backup" => {
@@ -303,7 +308,14 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
             backup::backup(&home, &to, &Rules { limit, days: count("days", 7), weeks: count("weeks", 4), new }, &outside).json()
         }
         "restore" => match backup::restore(&home, &to, name.as_deref(), h.get("lacking").is_some_and(Raw::truthy), &outside) {
-            Ok(r) => format!(r#"{{"error":null,"name":"{}","newer":{},"files":{},"lacking":{}}}"#, r.name, r.newer, r.files, r.lacking),
+            Ok(r) => format!(
+                r#"{{"error":null,"name":"{}","newer":{},"later":{},"files":{},"lacking":{}}}"#,
+                r.name,
+                r.newer,
+                named(r.later),
+                r.files,
+                r.lacking
+            ),
             Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
         },
         "finish" => match backup::finish(&home) {
@@ -312,8 +324,16 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
         },
         "check" => match backup::check(&to, name.as_deref(), true) {
             Ok(c) => format!(
-                r#"{{"error":null,"name":"{}","newer":{},"files":{},"lacking":{},"badDb":{},"bad":{},"unread":{},"badMark":{}}}"#,
-                c.name, c.newer, c.files, c.lacking, c.bad_db, c.bad, c.unread, c.bad_mark
+                r#"{{"error":null,"name":"{}","newer":{},"later":{},"files":{},"lacking":{},"badDb":{},"bad":{},"unread":{},"badMark":{}}}"#,
+                c.name,
+                c.newer,
+                named(c.later),
+                c.files,
+                c.lacking,
+                c.bad_db,
+                c.bad,
+                c.unread,
+                c.bad_mark
             ),
             Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
         },
@@ -342,6 +362,14 @@ impl Kit {
             let random = whole(h, "random").and_then(|n| u32::try_from(n).ok());
             outside.with(|s| *s = (whole(h, "now").unwrap_or_default(), random, whole(h, "free").unwrap_or(i64::MAX)));
         };
+        // 控えの途中で、置き場所に書けるほかの人が、path を to へのリンクに替える。前のものは away によける
+        if op == "swap" {
+            let [path, to, away] = ["path", "to", "away"].map(|key| text(h, key).unwrap_or_default());
+            if std::fs::rename(&path, away).is_ok() {
+                std::os::unix::fs::symlink(to, path).expect("リンク");
+            }
+            return done("null".into());
+        }
         if op == "open" {
             let outside = Scripted::default();
             set(&outside);

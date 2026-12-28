@@ -124,7 +124,7 @@ test('2回目からは、増えた分だけを写す。日ごとと週ごとに�
   // 期限で消えたファイルは、使う世代がなくなったら、控えからも消える
   assert.equal(readdirSync(join(to, 'files')).length, 3);
   assert.ok(ids.length === 3);
-  for (const name of tool.list(w.places(to)).names) assert.deepEqual({ ...tool.check(w.places(to), { name }), steps: 0 }, { error: null, name, newer: 0, files: 3, lacking: 0, badDb: false, bad: 0, unread: 0, badMark: false, steps: 0 });
+  for (const name of tool.list(w.places(to)).names) assert.deepEqual({ ...tool.check(w.places(to), { name }), steps: 0 }, { error: null, name, newer: 0, later: null, files: 3, lacking: 0, badDb: false, bad: 0, unread: 0, badMark: false, steps: 0 });
   w.end();
 });
 

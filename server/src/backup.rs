@@ -15,7 +15,7 @@ use crate::disk::is_name;
 use crate::log::iso;
 use crate::room;
 use crate::seal::{self, EXTRA, Keys, Kind, Label};
-use crate::shelf::Shelf;
+use crate::shelf::{Shelf, is_strange};
 
 const MARK: &str = "eiscloud-backup";
 const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -49,10 +49,18 @@ fn failed<T>(kind: &str) -> Result<T> {
 }
 /// 控えの置き場所での失敗
 fn there(e: io::Error) -> Failed {
-    Failed(format!("backup:{:?}", e.kind()))
+    if is_strange(&e) { Failed("strange".into()) } else { Failed(format!("backup:{:?}", e.kind())) }
+}
+/// 控えの置き場所を読めなかったとき。リンクなどがあったのなら、読めなかった数に入れて進まずに、そこでやめる
+fn unread(e: io::Error) -> Result<()> {
+    if is_strange(&e) { Err(there(e)) } else { Ok(()) }
 }
 /// サーバーの側での失敗
 fn here(e: io::Error) -> Failed {
+    // 戻すときは、読む側の控えで見つけたもの
+    if is_strange(&e) {
+        return there(e);
+    }
     Failed(format!("server:{:?}", e.kind()))
 }
 
@@ -230,7 +238,7 @@ enum Copied {
     Unread,
 }
 /// 書きかけの名前に写し、読み直して確認してから、名前を変える。前の書きかけがあれば、続きから。
-/// 良いものがもうある所へ、壊れたものを上書きすることはない。返す失敗は、書く側のもの
+/// 良いものがもうある所へ、壊れたものを上書きすることはない。返す失敗は、書く側のものと、読む側にあったリンクなど
 fn copy(from: &Place<'_>, to: &Place<'_>) -> io::Result<Copied> {
     let half = to.half();
     let (whole, _) = to.at(1, 0);
@@ -261,9 +269,13 @@ fn copy(from: &Place<'_>, to: &Place<'_>) -> io::Result<Copied> {
                     return Ok(Copied::Broken);
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Copied::Gone),
-                Err(_) => {
+                Err(e) if is_strange(&e) => return Err(e),
+                Err(e) => {
+                    // 本当に短く切れているのなら、何度読んでも同じ。読めなかっただけのものとは分ける
+                    let short = e.kind() == ErrorKind::UnexpectedEof
+                        && matches!(from.shelf.size(&from.path), Ok(Some(size)) if size < from.stored());
                     to.shelf.remove(&half.path)?;
-                    return Ok(Copied::Unread);
+                    return Ok(if short { Copied::Broken } else { Copied::Unread });
                 }
             }
         }
@@ -423,7 +435,10 @@ fn read_store(to: &Vault<'_>, server: Option<&str>) -> Result<Store> {
         match read_generation(to, &out.top, name, ".list", &mut out.bodies) {
             Ok(Some(g)) if server.is_none_or(|s| s == g.server) => out.generations.push(g),
             Ok(_) => out.damaged.push(name.into()),
-            Err(_) => out.unread.push(name.into()),
+            Err(e) => {
+                unread(e)?;
+                out.unread.push(name.into());
+            }
         }
     }
     out.generations.sort_by_key(|g| (g.n, g.at));
@@ -469,6 +484,9 @@ fn read_mark(to: &Vault<'_>) -> io::Result<Mark> {
 /// 印が壊れていても、どれかの一覧が開ければ、鍵は合っている
 fn open_store(to: &Vault<'_>) -> Result<(Store, bool)> {
     let mark = read_mark(to);
+    if mark.as_ref().is_err_and(is_strange) {
+        return failed("strange");
+    }
     let server = if let Ok(Mark::Ours(server)) = &mark { Some(server.as_str()) } else { None };
     let store = read_store(to, server)?;
     let found = !store.generations.is_empty();
@@ -721,7 +739,10 @@ fn take(home: &Home<'_>, vault: &Vault<'_>, rules: &Rules, r: &mut Report) -> Re
                 back = true;
             }
             Ok(false) => {}
-            Err(_) => hidden += 1,
+            Err(e) => {
+                unread(e)?;
+                hidden += 1;
+            }
         }
     }
     if back {
@@ -796,7 +817,10 @@ fn take(home: &Home<'_>, vault: &Vault<'_>, rules: &Rules, r: &mut Report) -> Re
         }
         match target.is_whole() {
             Ok(true) => {}
-            Err(_) => r.unread += 1,
+            Err(e) => {
+                unread(e)?;
+                r.unread += 1;
+            }
             Ok(false) if matches!(copy(&source, &target).map_err(there)?, Copied::Done) => r.repaired += 1,
             Ok(false) => {
                 r.damaged += 1;
@@ -819,7 +843,8 @@ fn take(home: &Home<'_>, vault: &Vault<'_>, rules: &Rules, r: &mut Report) -> Re
                 r.damaged += 1;
                 careful = true;
             }
-            Err(_) => {
+            Err(e) => {
+                unread(e)?;
                 r.unread += 1;
                 careful = true;
             }
@@ -855,8 +880,13 @@ fn take(home: &Home<'_>, vault: &Vault<'_>, rules: &Rules, r: &mut Report) -> Re
 
     // 新しい世代ができたので、壊れた世代を外す。1度の読み違えでは外さない。消すのは次の回で、もう一度読んでから
     for name in store.damaged.iter().chain(&bad) {
-        if is_whole(vault, &store.top, name, ".list").unwrap_or(true) {
-            continue;
+        match is_whole(vault, &store.top, name, ".list") {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(e) => {
+                unread(e)?;
+                continue;
+            }
         }
         to.rename(&format!("{name}.list"), &format!("{name}.bad")).map_err(there)?;
     }
@@ -956,7 +986,10 @@ fn make_room(
         match vault.is_db(&g.name, &g.db) {
             Ok(true) => continue,
             Ok(false) => r.damaged += 1,
-            Err(_) => r.unread += 1,
+            Err(e) => {
+                unread(e)?;
+                r.unread += 1;
+            }
         }
         return failed("full");
     }
@@ -1065,9 +1098,18 @@ pub fn list(to: &Vault<'_>) -> Result<List> {
         bad_mark: !mark,
     })
 }
-/// name を省くと、一番新しいもの。2つ目は、それより新しいかもしれないのに、壊れているか読めなくて選べなかった世代の数。
-/// 何番目の世代かは一覧の中にしかなく、名前の日時は、時計がずれていたときのものかもしれないので、どれも数える
-fn pick(store: Store, name: Option<&str>) -> Result<(Generation, usize, HashMap<Id, Body>)> {
+/// 選んだ世代と、選ばなかったもののこと
+struct Picked {
+    g: Generation,
+    /// 選んだものより新しいかもしれないのに、壊れているか読めなくて選べなかった世代の数。
+    /// 何番目の世代かは一覧の中にしかなく、名前の日時は、時計がずれていたときのものかもしれないので、どれも数える
+    newer: usize,
+    /// 取った順では前なのに、日時は選んだものよりあとの世代。いくつかあれば、日時が一番あとのもの
+    later: Option<String>,
+    bodies: HashMap<Id, Body>,
+}
+/// name を省くと、取った順で一番新しいもの
+fn pick(store: Store, name: Option<&str>) -> Result<Picked> {
     let Store { generations, damaged, unread, bodies, .. } = store;
     if name.is_some_and(|n| unread.iter().any(|u| u == n)) || (generations.is_empty() && !unread.is_empty()) {
         return failed("unread");
@@ -1075,19 +1117,18 @@ fn pick(store: Store, name: Option<&str>) -> Result<(Generation, usize, HashMap<
     if generations.is_empty() && !damaged.is_empty() || name.is_some_and(|n| damaged.iter().any(|d| d == n)) {
         return failed("damaged_list");
     }
-    let found = generations.into_iter().rfind(|g| name.is_none_or(|n| n == g.name));
-    found.map_or_else(
-        || failed("no_backup"),
-        |g| {
-            let newer = if name.is_some() { 0 } else { damaged.len() + unread.len() };
-            Ok((g, newer, bodies))
-        },
-    )
+    let last = generations.iter().max_by_key(|g| g.at).map(|g| (g.at, g.name.clone()));
+    let Some(g) = generations.into_iter().rfind(|g| name.is_none_or(|n| n == g.name)) else { return failed("no_backup") };
+    let newer = if name.is_some() { 0 } else { damaged.len() + unread.len() };
+    let later = last.filter(|(at, _)| name.is_none() && *at > g.at).map(|(_, name)| name);
+    Ok(Picked { g, newer, later, bodies })
 }
 /// 確認の結果
 pub struct Checked {
     pub name: String,
     pub newer: usize,
+    /// 日時は選んだものよりあとの、別の世代
+    pub later: Option<String>,
     pub files: usize,
     pub lacking: usize,
     pub bad_db: bool,
@@ -1101,17 +1142,23 @@ pub struct Checked {
 /// 1回分を、読んで確認する。何も書かない。files でなければ、一覧とデータベースの写しだけを見る
 pub fn check(to: &Vault<'_>, name: Option<&str>, files: bool) -> Result<Checked> {
     let (store, mark) = open_store(to)?;
-    let (g, newer, bodies) = pick(store, name)?;
+    let Picked { g, newer, later, bodies } = pick(store, name)?;
     let mut out =
-        Checked { newer, files: g.files.len(), lacking: g.lacking, bad_db: false, bad: 0, unread: 0, bad_mark: !mark, name: g.name };
+        Checked { newer, later, files: g.files.len(), lacking: g.lacking, bad_db: false, bad: 0, unread: 0, bad_mark: !mark, name: g.name };
     match to.is_db(&out.name, &g.db) {
         Ok(same) => out.bad_db = !same,
-        Err(_) => out.unread += 1,
+        Err(e) => {
+            unread(e)?;
+            out.unread += 1;
+        }
     }
     for id in g.files.iter().filter(|_| files) {
         match bodies.get(id).map_or(Ok(false), |b| to.file(id, b).is_whole()) {
             Ok(same) => out.bad += usize::from(!same),
-            Err(_) => out.unread += 1,
+            Err(e) => {
+                unread(e)?;
+                out.unread += 1;
+            }
         }
     }
     Ok(out)
@@ -1125,6 +1172,8 @@ pub struct Restored {
     pub name: String,
     /// これより新しいかもしれないのに、壊れているか読めなくて使えなかった世代の数
     pub newer: usize,
+    /// 日時は選んだものよりあとの、別の世代
+    pub later: Option<String>,
     pub files: usize,
     /// 控えになかったので、中身がないまま戻したファイルの数。控えを取ったときに、もうなかったものも数える
     pub lacking: usize,
@@ -1135,7 +1184,7 @@ pub struct Restored {
 /// lacking なら、控えで壊れているファイルがあっても、中身がないまま戻す
 pub fn restore(home: &Home<'_>, to: &Vault<'_>, name: Option<&str>, lacking: bool, outside: &dyn Outside) -> Result<Restored> {
     finish(home)?;
-    let (g, newer, bodies) = pick(open_store(to)?.0, name)?;
+    let Picked { g, newer, later, bodies } = pick(open_store(to)?.0, name)?;
     let stamp = {
         let mut at = outside.now();
         while home.dir.size(&home.name(&format!(".before-{}", name_of(at)))).map_err(here)?.is_some() {
@@ -1217,6 +1266,7 @@ pub fn restore(home: &Home<'_>, to: &Vault<'_>, name: Option<&str>, lacking: boo
     Ok(Restored {
         name: g.name,
         newer,
+        later,
         files: g.files.len() + g.lacking,
         lacking: bad + g.lacking,
         before: before.then(|| format!(".before-{stamp}")),
