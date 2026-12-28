@@ -130,6 +130,27 @@ test('run で動かしていると、書いたらすぐ、ファイルも一緒�
   assert.equal(await one.ask('pending'), '1');
 });
 
+test('途中の機械が、JSON でない返事や、とちゅうで切れた返事をしたら、つながらないのと同じ。書いたものは残る', async (t) => {
+  const s = await site(t);
+  const one = await s.device('one');
+  const g = await one.ask('group');
+  assert.equal(await one.ask('sync'), 'ok');
+  await one.ask('many', g, 1, 10);
+  await one.kill();
+  const replies: [number, string][] = [[502, '<html>bad gateway</html>'], [200, '<html>please sign in</html>'], [200, ''], [200, '{"status":"ok",']];
+  let next = 0;
+  const middle = createServer((_, res) => void res.writeHead(replies[next]![0]).end(replies[next]![1]));
+  await new Promise<void>((done) => middle.listen(0, '127.0.0.1', done));
+  t.after(() => middle.close());
+  const there = await Program.start(join(s.dir, 'one'), `http://127.0.0.1:${(middle.address() as AddressInfo).port}`);
+  t.after(() => there.kill());
+  for (; next < replies.length; next++) assert.equal(await there.ask('sync'), 'offline', replies[next]![1]);
+  assert.equal(await there.ask('pending'), '1');
+  await there.kill();
+  const back = await s.start('one');
+  assert.deepEqual([await back.ask('sync'), await back.ask('pending')], ['ok', '0']);
+});
+
 test('登録した端末でも、暗号にならない道でほかの機械につなぐ設定なら、何も送らずに断る', async (t) => {
   const s = await site(t);
   const one = await s.device('one');

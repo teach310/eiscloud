@@ -504,7 +504,9 @@ impl Cloud {
 
     pub(crate) async fn call(&self, path: &str, body: String, key: Option<&str>) -> Result<Reply> {
         let reply = self.net.call(path, key, body).await.map_err(|_| Code::Offline)?;
-        if !Raw::parse(&reply.body).is_some_and(|v| v.is_object() || v.is_array()) {
+        // JSON でないのは、途中の機械が代わりに答えたとき。サーバーには届いていない
+        let body = Raw::parse(&reply.body).ok_or(Code::Offline)?;
+        if !body.is_object() && !body.is_array() {
             return Err(Code::Server.into());
         }
         // 待つ間に登録が変わっていたら、いまの登録のことではない

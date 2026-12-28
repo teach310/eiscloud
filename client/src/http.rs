@@ -142,7 +142,7 @@ impl Http {
             }
             all.extend_from_slice(&chunk);
         }
-        // 読めない返事は、JSON でないものとして、呼び出し元が断る
+        // 文字として読めない返事は、JSON でないものとして、呼び出し元が「つながらない」にする
         Ok(Reply { status, body: String::from_utf8(all).unwrap_or_default(), server })
     }
 }
