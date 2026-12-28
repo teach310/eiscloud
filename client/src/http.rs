@@ -386,8 +386,8 @@ mod tests {
     fn file(size: usize) -> Body {
         let dir = std::env::temp_dir().join(format!("eiscloud-http-{}-{size}", std::process::id()));
         let bodies = crate::bodies::Bodies::new(dir.clone());
-        assert!(bodies.open("x").unwrap().push(&vec![7; size], None).unwrap());
-        let body = bodies.read("x", size as u64).unwrap();
+        assert!(bodies.create("x").unwrap().unwrap().push(&vec![7; size], None).unwrap());
+        let body = bodies.read("x", size as u64).unwrap().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         body
     }
