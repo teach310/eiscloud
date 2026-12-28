@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
 import { DEVICE, Program } from './device.ts';
 import { cli, kill, serve, side } from './process.ts';
+import { Authority, front } from './tls.ts';
 
 // Rust 版の端末を、本物の通信で、本物のサーバーにつなぐ
 
@@ -31,7 +32,8 @@ async function site(t: TestContext) {
     return p;
   };
   return {
-    dir, start, db: side(db),
+    dir, port, start, db: side(db),
+    code: () => cli(db, 'code', person),
     /** 登録した端末 */
     device: async (name: string): Promise<Program> => {
       const p = await start(name);
@@ -165,4 +167,61 @@ test('登録した端末でも、暗号にならない道でほかの機械に�
     assert.equal(execFileSync(DEVICE, [join(s.dir, 'one'), url], { encoding: 'utf8', input: 'sync\n' }), 'Insecure\n', url);
   }
   assert.equal(came, 0);
+});
+
+test('https でつなぐと、同じように同期とファイルのやりとりができる', async (t) => {
+  const s = await site(t);
+  const authority = new Authority(join(s.dir, 'ca.der'));
+  const f = await front(s.port, { ...authority.server('localhost'), minVersion: 'TLSv1.3' });
+  t.after(f.close);
+  const programs: Program[] = [];
+  t.after(async () => void (await Promise.all(programs.map((p) => p.kill()))));
+  const device = async (name: string) => {
+    const p = await Program.start(join(s.dir, name), `https://localhost:${f.port}`, [], [authority.ca]);
+    programs.push(p);
+    assert.equal(await p.ask('register', s.code()), 'ok');
+    return p;
+  };
+  const [one, two] = [await device('one'), await device('two')];
+  const g = await one.ask('group');
+  assert.equal(await one.ask('many', g, 300, 5000), 'ok');
+  const file = s.file('a', 9 * MB + 5);
+  const id = await one.ask('attach', g, 'f', file.path);
+  assert.deepEqual([await one.ask('send'), await one.ask('pending')], ['ok', '0']);
+  assert.equal(await two.ask('sync'), 'ok');
+  assert.equal(await two.ask('items', g), await one.ask('items', g));
+  mkdirSync(join(s.dir, 'got'));
+  assert.equal(await two.ask('open', g, join(s.dir, 'got'), id), String(9 * MB + 5));
+  assert.ok(readFileSync(join(s.dir, 'got', id)).equals(file.bytes));
+});
+
+test('相手の証明書を確かめられなければ、鍵も中身も送らず、つながらないことにする', async (t) => {
+  const s = await site(t);
+  const one = await s.device('one');
+  const g = await one.ask('group');
+  await one.ask('many', g, 1, 10);
+  await one.kill();
+  const [mine, other] = [new Authority(join(s.dir, 'ca.der')), new Authority(join(s.dir, 'other.der'))];
+  const good = mine.server('localhost');
+  const cases: [string, Parameters<typeof front>[1], string[]][] = [
+    ['知らない認証局', other.server('localhost'), [mine.ca]],
+    ['別の名前', mine.server('example.com'), [mine.ca]],
+    ['期限切れ', mine.server('localhost', -60_000), [mine.ca]],
+    ['ブラウザが信じていない認証局', good, []],
+    ['古い版だけを話す相手', { ...good, maxVersion: 'TLSv1.2' }, [mine.ca]],
+  ];
+  for (const [name, options, ca] of cases) {
+    const f = await front(s.port, options);
+    const p = await Program.start(join(s.dir, 'one'), `https://localhost:${f.port}`, [], ca);
+    const got = [await p.ask('sync'), await p.ask('pending')];
+    await p.kill();
+    const { connections, bytes } = f.seen();
+    f.close();
+    assert.deepEqual([got, connections > 0, bytes], [['offline', '2'], true, 0], name);
+  }
+  const f = await front(s.port, good);
+  t.after(f.close);
+  const p = await Program.start(join(s.dir, 'one'), `https://localhost:${f.port}`, [], [mine.ca]);
+  t.after(() => p.kill());
+  assert.deepEqual([await p.ask('sync'), await p.ask('pending')], ['ok', '0']);
 });

@@ -23,7 +23,12 @@ use tokio::task::{JoinHandle, LocalSet, spawn_blocking, spawn_local};
 fn main() {
     let mut args = std::env::args().skip(1);
     let (Some(dir), Some(url)) = (args.next(), args.next()) else { panic!("フォルダと、サーバー") };
-    let net = match Http::new(&url) {
+    // 3つ目は、試験のための認証局の証明書
+    let net = match args.next() {
+        Some(ca) => Http::with_ca(&url, std::fs::read(ca).expect("証明書")),
+        None => Http::new(&url),
+    };
+    let net = match net {
         Ok(net) => net,
         Err(e) => return println!("{e:?}"),
     };
