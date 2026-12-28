@@ -63,7 +63,7 @@ async fn answer(cloud: &Rc<Cloud>, line: &str, running: &mut Option<JoinHandle<(
         ["many", group, count, bytes] => {
             let (count, data) = (number(count), format!("\"{}\"", "x".repeat(number(bytes))));
             for from in (0..count).step_by(200) {
-                cloud.write(|w| (from..count.min(from + 200)).for_each(|n| w.put(group, &format!("i{n}"), &data, &[]))).await?;
+                cloud.write(|w| (from..count.min(from + 200)).for_each(|n| drop(w.put(group, &format!("i{n}"), &data, &[])))).await?;
             }
             "ok".into()
         }

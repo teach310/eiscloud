@@ -1,10 +1,10 @@
 import {
-  type CodeResponse, type DeviceInfo, type FileRef, type GroupRow, type HistoryResponse, type ItemRow, LIMITS,
+  type CodeResponse, type DeleteOp, type DeviceInfo, type FileRef, type GroupRow, type HistoryResponse, type ItemRow, LIMITS,
   type MeResponse,
   type Op, type Person, type PutOp, type RecoverGroup, type RecoverItem, type RecoverRequest, type RecoverResponse, type RegisterRequest, type RegisterResponse, type Scope, type SyncResponse,
   type TrashResponse, type UsageResponse, type VersionRow, byteLength, encodeData, isFileId, isGroupId, isItemId, isScope, isService, ownerOf,
 } from '../shared/protocol.ts';
-import { CloudError, type CloudErrorCode, NotSavedError } from './errors.ts';
+import { ChangedError, CloudError, type CloudErrorCode, NotSavedError } from './errors.ts';
 import { FileRoom, type FileView, type OpenOptions, filesInUse, onlyHere, unlinked } from './files.ts';
 import { IdbStore } from './idb.ts';
 import {
@@ -24,6 +24,8 @@ export interface ItemView {
   group: string;
   id: string;
   data: unknown;
+  /** いま見えている版。書き直すたびに変わる。まだ送れていない変更なら、その書き込みの版で、サーバーに入っても変わらない */
+  ver: string;
   service: string;
   owner: string;
   scope: Scope;
@@ -34,6 +36,15 @@ export interface ItemView {
   /** 使っているファイル。なければ、ない */
   files?: ItemFile[];
 }
+/**
+ * 件があるか。消した印を見たときだけ removed になる。pending は、この端末で消し、まだ送れていない。
+ * unknown は、消えたのか、見えないだけなのかが分からない。why は、
+ * hidden: まとまりが見えない、receiving: まだ受け取り終えていない、missing: 受け取り終えたが、件も、消した印もない
+ */
+export type Presence =
+  | { state: 'here'; item: ItemView }
+  | { state: 'removed'; pending: boolean }
+  | { state: 'unknown'; why: 'hidden' | 'receiving' | 'missing' };
 export interface ItemFile {
   id: string;
   /** まだ送っていないファイルが端末にもなければ、分からない */
@@ -45,9 +56,17 @@ export type SyncOutcome = 'ok' | 'offline' | 'unregistered' | 'error';
 
 export interface Writer {
   createGroup(service: string, scope: Scope): string;
-  /** files は、この版が使うファイル（addFile の返り値）を全部。書き直すときも、使い続けるものは毎回渡す */
-  put(group: string, id: string, data: unknown, files?: readonly string[]): void;
+  /** files は、この版が使うファイル（addFile の返り値）を全部。書き直すときも、使い続けるものは毎回渡す。書いた版を返す */
+  put(group: string, id: string, data: unknown, files?: readonly string[]): string;
   remove(group: string, id: string): void;
+  /**
+   * 画面にある版が seen（ItemView の ver）のままなら書く。null なら、件がないときだけ書く。
+   * 1つでも違えば、write で頼んだものは1つも書かず、ChangedError を投げる。
+   * 比べるのは、この端末に届いている版。まだ届いていない版があれば、put や remove と同じ決まりになる
+   */
+  putIf(group: string, id: string, data: unknown, seen: string | null, files?: readonly string[]): string;
+  /** 画面にある版が seen のままなら消す */
+  removeIf(group: string, id: string, seen: string): void;
   /** 共有を切り替える。持ち主だけができる */
   share(group: string, scope: Scope): void;
 }
@@ -87,10 +106,11 @@ export interface CloudOptions {
   newId?: () => string;
 }
 
+/** uid は、先に決めた版の ID。seen は、画面にあるはずの版（null なら、ないはず） */
 type Change =
   | { kind: 'group'; group: string; service: string }
-  | { kind: 'put'; group: string; id: string; data: unknown; approved?: Scope; files?: readonly string[] }
-  | { kind: 'delete'; group: string; id: string }
+  | { kind: 'put'; group: string; id: string; data: unknown; approved?: Scope; files?: readonly string[]; uid?: string; seen?: string | null }
+  | { kind: 'delete'; group: string; id: string; seen?: string }
   | { kind: 'share'; group: string; scope: Scope };
 
 /** crypto.randomUUID は http のページでは使えないので、自分で作る */
@@ -127,6 +147,27 @@ async function sendable(tx: Tx, outbox: Pending[]): Promise<Pending[]> {
     waiting.add(k).add(op.group);
     return false;
   });
+}
+
+/** 画面にある版。last は、その件の送信待ちの最後の変更。見えていなければ null */
+function currentVer(last: Pending | undefined, stored: StoredItem | undefined): string | null {
+  if (last) return last.op.kind === 'put' ? last.op.uid : null;
+  return stored && !stored.deleted ? stored.ver : null;
+}
+
+const about = ({ group, service, owner, scope }: GroupView) => ({ group, service, owner, scope });
+function storedView(g: GroupView, i: StoredItem): ItemView {
+  const files = i.files?.map(({ id, size, missing }): ItemFile => ({ id, size, missing }));
+  return { ...about(g), id: i.id, data: i.data, ver: i.ver, updatedAt: i.stamp, pending: false, ...(files && { files }) };
+}
+/** before は、その前に見えていた版のファイル */
+async function pendingView(tx: Tx, g: GroupView, op: PutOp, before: ItemFile[] | undefined): Promise<ItemView> {
+  const files: ItemFile[] = [];
+  for (const id of op.files ?? []) {
+    const size = (await tx.get('files', fileKey(op.group, id)))?.size;
+    files.push(size !== undefined ? { id, size, missing: false } : (before?.find((f) => f.id === id) ?? { id, size: null, missing: false }));
+  }
+  return { ...about(g), id: op.id, data: op.data, ver: op.uid, updatedAt: op.at, pending: true, ...(files.length > 0 && { files }) };
 }
 
 async function meta<T>(tx: Tx, k: MetaValue['k'], or: T): Promise<T> {
@@ -314,28 +355,33 @@ export class Cloud {
       for (const g of (await this.#view(tx, pending)).values()) {
         if (g.service !== service || (group !== undefined && g.group !== group)) continue;
         const live = new Map<string, ItemView>();
-        const base = { group: g.group, service, owner: g.owner, scope: g.scope };
-        for (const i of await tx.itemsOf(g.group)) {
-          if (i.deleted) continue;
-          const files = i.files?.map(({ id, size, missing }): ItemFile => ({ id, size, missing }));
-          live.set(i.id, { ...base, id: i.id, data: i.data, updatedAt: i.stamp, pending: false, ...(files && { files }) });
-        }
+        for (const i of await tx.itemsOf(g.group)) if (!i.deleted) live.set(i.id, storedView(g, i));
         for (const { op } of pending) {
           if (op.group !== g.group) continue;
-          if (op.kind === 'put') {
-            const before = live.get(op.id)?.files;
-            const files: ItemFile[] = [];
-            for (const id of op.files ?? []) {
-              const size = (await tx.get('files', fileKey(op.group, id)))?.size;
-              files.push(size !== undefined ? { id, size, missing: false } : (before?.find((f) => f.id === id) ?? { id, size: null, missing: false }));
-            }
-            live.set(op.id, { ...base, id: op.id, data: op.data, updatedAt: op.at, pending: true, ...(files.length > 0 && { files }) });
-          }
+          if (op.kind === 'put') live.set(op.id, await pendingView(tx, g, op, live.get(op.id)?.files));
           if (op.kind === 'delete') live.delete(op.id);
         }
         out.push(...live.values());
       }
       return out;
+    });
+  }
+
+  /** 1つの件。ないときは、消されたのか、分からないのかを分けて返す。分からないものを、消えたとみなさないこと */
+  async item(group: string, id: string): Promise<Presence> {
+    return this.#store.tx('readonly', async (tx): Promise<Presence> => {
+      const pending = await tx.all('outbox');
+      const token = await meta<string | null>(tx, 'token', null);
+      const whole = token !== null && token === (await meta<string | null>(tx, 'seen', null));
+      const g = (await this.#view(tx, pending)).get(group);
+      if (!g) return { state: 'unknown', why: whole && !(await tx.get('groups', group)) ? 'hidden' : 'receiving' };
+      const stored = await tx.get('items', itemKey(group, id));
+      const ops = pending.map((p) => p.op).filter((op): op is PutOp | DeleteOp => 'id' in op && op.group === group && op.id === id);
+      let item = stored && !stored.deleted ? storedView(g, stored) : null;
+      for (const op of ops) item = op.kind === 'put' ? await pendingView(tx, g, op, item?.files) : null;
+      if (item) return { state: 'here', item };
+      if (ops.length > 0 || stored) return { state: 'removed', pending: ops.length > 0 };
+      return { state: 'unknown', why: whole ? 'missing' : 'receiving' };
     });
   }
 
@@ -380,6 +426,11 @@ export class Cloud {
     if (!this.#me) throw new CloudError('unregistered');
     const me = this.#me;
     const changes: Change[] = [];
+    const put = (group: string, id: string, data: unknown, files?: readonly string[], seen?: string | null): string => {
+      const uid = this.#newId();
+      changes.push({ kind: 'put', group, id, data, uid, ...(files && { files }), ...(seen !== undefined && { seen }) });
+      return uid;
+    };
     const out = fn({
       createGroup: (service, scope) => {
         const group = `${me.person}.${this.#newId()}`;
@@ -387,8 +438,10 @@ export class Cloud {
         if (scope !== 'private') changes.push({ kind: 'share', group, scope });
         return group;
       },
-      put: (group, id, data, files) => void changes.push({ kind: 'put', group, id, data, ...(files && { files }) }),
+      put,
       remove: (group, id) => void changes.push({ kind: 'delete', group, id }),
+      putIf: (group, id, data, seen, files) => put(group, id, data, files, seen),
+      removeIf: (group, id, seen) => void changes.push({ kind: 'delete', group, id, seen }),
       share: (group, scope) => void changes.push({ kind: 'share', group, scope }),
     });
     await this.#commit(me, async () => changes);
@@ -455,10 +508,12 @@ export class Cloud {
     const lastShare = (group: string) => outbox.findLast((p) => p.op.kind === 'share' && p.op.group === group);
     /** まだ送れていない「家族にする」に付ける、押した画面の版（件の ID → 版）。この書き込みで変わる分だけ */
     const shown = new Map<string, Map<string, string>>();
+    /** 見ていた版と違った件 */
+    const changed = new Map<string, { group: string; id: string }>();
 
     for (const c of changes) {
       if (!isGroupId(c.group)) throw new CloudError('invalid');
-      const common = { uid: this.#newId(), group: c.group, at };
+      const common = { uid: ('uid' in c && c.uid) || this.#newId(), group: c.group, at };
       if (c.kind === 'group') {
         if (!isService(c.service)) throw new CloudError('invalid');
         append({ service: c.service, op: { ...common, kind: 'group', service: c.service }, tried: false, since: at });
@@ -507,6 +562,10 @@ export class Cloud {
       if (!isItemId(c.id)) throw new CloudError('invalid');
       const last = outbox.findLast((p) => 'id' in p.op && p.op.group === c.group && p.op.id === c.id);
       const stored = await tx.get('items', itemKey(c.group, c.id));
+      if (c.seen !== undefined && c.seen !== currentVer(last, stored)) {
+        changed.set(itemKey(c.group, c.id), { group: c.group, id: c.id });
+        continue;
+      }
       // 送れていない変更の上に書くときは、その変更を書いたときに見ていた版を引き継ぐ
       const from = last && 'baseVer' in last.op ? last.op : { base: stored && !stored.foreign ? stored.rev : 0, baseVer: stored?.ver ?? null };
       const seen = { base: from.base, baseVer: from.baseVer };
@@ -547,6 +606,7 @@ export class Cloud {
         shown.set(c.group, now);
       }
     }
+    if (changed.size > 0) throw new ChangedError([...changed.values()]);
     // 「家族にする」は、いつもまとまりの変更の最後に送る。届いたときの画面にない中身を、家族に見せないため。
     // 一度送ろうとしたものも動かしてよい（先に届いていれば、uid で見分けて2回目は無視される）
     for (const [group, now] of shown) {

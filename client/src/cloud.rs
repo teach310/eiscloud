@@ -6,8 +6,8 @@ use std::rc::Rc;
 use rusqlite::{Row, params};
 use tokio::sync::Notify;
 
-use crate::enqueue::{Change, Queue, view};
-use crate::error::{Code, Error, Result};
+use crate::enqueue::{Change, Queue, Seen, view};
+use crate::error::{Code, Error, Result, WriteError};
 use crate::files::{self, Files};
 use crate::json::Raw;
 use crate::once::{First, Once, first};
@@ -68,11 +68,32 @@ pub struct ItemView {
     pub id: String,
     /// JSON
     pub data: String,
+    /// いま見えている版。書き直すたびに変わる。まだ送れていない変更なら、その書き込みの版で、サーバーに入っても変わらない
+    pub ver: String,
     /// 書いた時刻
     pub updated_at: i64,
     /// まだ送れていない変更がある
     pub pending: bool,
     pub files: Vec<ItemFile>,
+}
+/// 件があるか
+pub enum Presence {
+    Here(ItemView),
+    /// 消した印を見た。pending は、この端末で消し、まだ送れていない
+    Removed {
+        pending: bool,
+    },
+    /// 消えたのか、見えないだけなのかが分からない
+    Unknown(Unknown),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unknown {
+    /// まとまりが見えない
+    Hidden,
+    /// まだ受け取り終えていない
+    Receiving,
+    /// 受け取り終えたが、件も、消した印もない
+    Missing,
 }
 pub struct ItemFile {
     pub id: String,
@@ -117,13 +138,28 @@ impl Writer<'_> {
         }
         group
     }
-    /// data は JSON。files は、この版が使うファイルを全部。書き直すときも、使い続けるものは毎回渡す
-    pub fn put(&mut self, group: &str, id: &str, data: &str, files: &[String]) {
-        let (group, id, data) = (group.into(), id.into(), data.into());
-        self.changes.push(Change::Put { group, id, data, approved: None, files: files.to_vec() });
+    /// data は JSON。files は、この版が使うファイルを全部。書き直すときも、使い続けるものは毎回渡す。書いた版を返す
+    pub fn put(&mut self, group: &str, id: &str, data: &str, files: &[String]) -> String {
+        self.push(group, id, data, files, Seen::Any)
     }
     pub fn remove(&mut self, group: &str, id: &str) {
-        self.changes.push(Change::Delete { group: group.into(), id: id.into() });
+        self.changes.push(Change::Delete { group: group.into(), id: id.into(), seen: Seen::Any });
+    }
+    /// 画面にある版が seen（[`ItemView`] の ver）のままなら書く。None なら、件がないときだけ書く。
+    /// 1つでも違えば、[`Cloud::write`] で頼んだものは1つも書かず、`Changed` で断る。
+    /// 比べるのは、この端末に届いている版。まだ届いていない版があれば、put や remove と同じ決まりになる
+    pub fn put_if(&mut self, group: &str, id: &str, data: &str, files: &[String], seen: Option<&str>) -> String {
+        self.push(group, id, data, files, Seen::Only(seen.map(str::to_owned)))
+    }
+    /// 画面にある版が seen のままなら消す
+    pub fn remove_if(&mut self, group: &str, id: &str, seen: &str) {
+        self.changes.push(Change::Delete { group: group.into(), id: id.into(), seen: Seen::Only(Some(seen.into())) });
+    }
+    fn push(&mut self, group: &str, id: &str, data: &str, files: &[String], seen: Seen) -> String {
+        let ver = (self.new_id)();
+        let (group, id, data) = (group.into(), id.into(), data.into());
+        self.changes.push(Change::Put { group, id, data, approved: None, files: files.to_vec(), ver: Some(ver.clone()), seen });
+        ver
     }
     /// 共有を切り替える。持ち主だけができる
     pub fn share(&mut self, group: &str, scope: Scope) {
@@ -291,14 +327,13 @@ impl Cloud {
             let last = "SELECT max(k) FROM outbox o WHERE o.group_id = ?1 AND o.id = i.id";
             tx.each(
                 &format!(
-                    "SELECT i.id, c.data, i.stamp FROM items i JOIN contents c USING (n) WHERE i.group_id = ?1 AND i.deleted = 0 AND ({last}) IS NULL ORDER BY i.id"
+                    "SELECT i.id, c.data, i.ver, i.stamp FROM items i JOIN contents c USING (n) WHERE i.group_id = ?1 AND i.deleted = 0 AND ({last}) IS NULL ORDER BY i.id"
                 ),
                 [group],
                 |r| {
                     let id: String = r.get(0)?;
-                    let files = refs(tx, group, &id)?.into_iter();
-                    let files = files.map(|FileRef { id, size, missing, .. }| ItemFile { id, size: Some(size), missing }).collect();
-                    each(ItemView { id, data: r.get(1)?, updated_at: r.get(2)?, pending: false, files });
+                    let files = stored_files(tx, group, &id)?;
+                    each(ItemView { id, data: r.get(1)?, ver: r.get(2)?, updated_at: r.get(3)?, pending: false, files });
                     Ok(true)
                 },
             )?;
@@ -310,12 +345,61 @@ impl Cloud {
                 |r| r.get(0),
             )?;
             for k in waiting {
-                let read = |r: &Row<'_>| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?));
-                let (id, data, updated_at) = tx.get("SELECT id, data, at FROM outbox WHERE k = ?", [k], read)?.ok_or(Code::Local)?;
-                let files = pending_files(tx, group, &id, k)?;
-                each(ItemView { id, data, updated_at, pending: true, files });
+                each(pending_item(tx, group, k)?);
             }
             Ok(())
+        })
+    }
+    /// 1つの件。ないときは、消されたのか、分からないのかを分けて返す。分からないものを、消えたとみなさないこと
+    pub fn item(&self, group: &str, id: &str) -> Result<Presence> {
+        let person = self.person().unwrap_or_default();
+        self.store.read(|tx| {
+            let token = tx.text("token")?;
+            let whole = token.is_some() && token == tx.text("seen")?;
+            if view(tx, &person, group)?.is_none() {
+                let there = tx.get("SELECT 1 FROM groups WHERE k = ?", [group], |_| Ok(()))?.is_some();
+                return Ok(Presence::Unknown(if whole && !there { Unknown::Hidden } else { Unknown::Receiving }));
+            }
+            let last = "SELECT k, kind = 'put' FROM outbox WHERE group_id = ? AND id = ? ORDER BY k DESC LIMIT 1";
+            match tx.get(last, [group, id], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                Some((k, true)) => return Ok(Presence::Here(pending_item(tx, group, k)?)),
+                Some((_, false)) => return Ok(Presence::Removed { pending: true }),
+                None => {}
+            }
+            let sql =
+                "SELECT i.deleted, c.data, i.ver, i.stamp FROM items i LEFT JOIN contents c USING (n) WHERE i.group_id = ? AND i.id = ?";
+            let stored = tx.get(sql, [group, id], |r| Ok(if r.get(0)? { None } else { Some((r.get(1)?, r.get(2)?, r.get(3)?)) }))?;
+            Ok(match stored {
+                Some(Some((data, ver, updated_at))) => {
+                    let files = stored_files(tx, group, id)?;
+                    Presence::Here(ItemView { id: id.into(), data, ver, updated_at, pending: false, files })
+                }
+                Some(None) => Presence::Removed { pending: false },
+                None => Presence::Unknown(if whole { Unknown::Missing } else { Unknown::Receiving }),
+            })
+        })
+    }
+    /// まとまりの中の、件の版と、消した印（版が None）を、1つずつ渡す。中身は読まない。each の中から、この [`Cloud`] を呼ばないこと。
+    /// ここに出ないものは、[`Cloud::item`] では Unknown になる
+    pub fn each_state(&self, group: &str, mut each: impl FnMut(&str, Option<&str>)) -> Result<()> {
+        let person = self.person().unwrap_or_default();
+        self.store.read(|tx| {
+            if view(tx, &person, group)?.is_none() {
+                return Ok(());
+            }
+            // max(k) と一緒に選んだ列は、その行のものになる（SQLite の決まり）
+            tx.each(
+                "SELECT id, iif(deleted, NULL, ver) FROM items i WHERE group_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.group_id = ?1 AND o.id = i.id)
+                 UNION ALL SELECT id, iif(kind = 'put', uid, NULL) FROM (SELECT id, kind, uid, max(k) FROM outbox
+                   WHERE group_id = ?1 AND id IS NOT NULL GROUP BY id)",
+                [group],
+                |r| {
+                    let (id, ver): (String, Option<String>) = (r.get(0)?, r.get(1)?);
+                    each(&id, ver.as_deref());
+                    Ok(true)
+                },
+            )
         })
     }
 
@@ -339,7 +423,7 @@ impl Cloud {
     // ---- 書く ----
 
     /// まとめて書く。fill の中で頼んだことは、端末の中では全部入るか、全部入らないかのどちらか。つながっていなくても書ける
-    pub async fn write<T>(&self, fill: impl FnOnce(&mut Writer<'_>) -> T) -> Result<T> {
+    pub async fn write<T>(&self, fill: impl FnOnce(&mut Writer<'_>) -> T) -> std::result::Result<T, WriteError> {
         let me = self.me_now()?;
         let new_id = || new_id(&*self.outside);
         let mut writer = Writer { person: &me.person, new_id: &new_id, changes: Vec::new() };
@@ -349,8 +433,14 @@ impl Cloud {
         Ok(out)
     }
     /// make は、書くものを、書くのと同じトランザクションの中で作る。used は、この書き込みで用が済む「送れなかった分」
-    async fn commit(&self, me: &Account, used: Option<&str>, make: impl FnOnce(&Tx<'_>) -> Result<Vec<Change>>) -> Result<()> {
-        self.store.tx(|tx| {
+    async fn commit(
+        &self,
+        me: &Account,
+        used: Option<&str>,
+        make: impl FnOnce(&Tx<'_>) -> Result<Vec<Change>>,
+    ) -> std::result::Result<(), WriteError> {
+        let mut changed = Vec::new();
+        let wrote = self.store.tx(|tx| {
             // 同じ人が別の Cloud で登録し直しただけなら、続けて書ける
             if tx.account()?.is_none_or(|now| now.person != me.person) {
                 return Err(Code::Unregistered.into());
@@ -358,12 +448,16 @@ impl Cloud {
             let changes = make(tx)?;
             let new_id = || new_id(&*self.outside);
             let queue = Queue { tx, person: &me.person, at: self.outside.now(), merge_ms: self.options.merge_ms, new_id: &new_id };
-            queue.add(&changes)?;
+            queue.add(&changes).map_err(|e| {
+                changed = e.changed;
+                Error(e.code)
+            })?;
             if let Some(used) = used {
                 files::release(tx, used, false, self.outside.now(), self.dropped())?;
             }
             Ok(())
-        })?;
+        });
+        wrote.map_err(|e| WriteError { code: e.0, changed })?;
         self.changed();
         self.clean_up().await;
         self.wake();
@@ -435,7 +529,7 @@ impl Cloud {
             let files = files.into_iter().filter_map(|f| f.new).collect();
             Ok(vec![
                 Change::Group { group: group.clone(), service: h.service },
-                Change::Put { group: group.clone(), id: h.id, data, approved: None, files },
+                Change::Put { group: group.clone(), id: h.id, data, approved: None, files, ver: None, seen: Seen::Any },
             ])
         };
         self.commit(&me, Some(key), make).await?;
@@ -461,9 +555,10 @@ impl Cloud {
             if view(tx, &me.person, &group)?.ok_or(Code::NotFound)?.scope != scope {
                 return Err(Code::Scope.into());
             }
-            Ok(vec![Change::Put { group, id, data, approved: Some(scope), files }])
+            Ok(vec![Change::Put { group, id, data, approved: Some(scope), files, ver: None, seen: Seen::Any }])
         })
         .await
+        .map_err(Error::from)
     }
 
     // ---- 履歴とゴミ箱（つながっているときだけ） ----
@@ -634,6 +729,17 @@ fn number(json: Json, key: &str, v: Option<i64>) -> Json {
 }
 
 /// 送信待ちの変更が使うファイル。大きさは、端末にあるか、前の版と同じものなら分かる
+fn stored_files(tx: &Tx<'_>, group: &str, item: &str) -> Result<Vec<ItemFile>> {
+    let files = refs(tx, group, item)?.into_iter();
+    Ok(files.map(|FileRef { id, size, missing, .. }| ItemFile { id, size: Some(size), missing }).collect())
+}
+/// まだ送れていない書き込み
+fn pending_item(tx: &Tx<'_>, group: &str, k: i64) -> Result<ItemView> {
+    let read = |r: &Row<'_>| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+    let (id, data, ver, updated_at) = tx.get("SELECT id, data, uid, at FROM outbox WHERE k = ?", [k], read)?.ok_or(Code::Local)?;
+    let files = pending_files(tx, group, &id, k)?;
+    Ok(ItemView { id, data, ver, updated_at, pending: true, files })
+}
 fn pending_files(tx: &Tx<'_>, group: &str, item: &str, k: i64) -> Result<Vec<ItemFile>> {
     tx.all(
         "SELECT u.id, coalesce(f.size, r.size), f.size IS NULL AND coalesce(r.missing, 0) FROM outbox_files u

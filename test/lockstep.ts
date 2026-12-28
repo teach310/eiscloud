@@ -30,6 +30,7 @@ async function screen(d: Device): Promise<unknown> {
   return canon({
     tables,
     items: (await c.items('notes')).sort(by((i) => `${i.group}/${i.id}`)),
+    states: await Promise.all((await c.groups('notes')).map((g) => g.group).sort().concat('x').flatMap((g) => [0, 1, 2, 3].map((n) => c.item(g, `i${n}`)))),
     groups: (await c.groups('notes')).sort(by((g) => g.group)),
     held: await c.held(),
     blocked: (await c.blockedShares()).sort(),
@@ -65,7 +66,7 @@ async function run(seed: number, steps: number, engine: Engine): Promise<Log> {
     return res;
   };
   const go = async (what: string, f: () => Promise<unknown>) => {
-    const out = await f().catch((e: { code?: string }) => `!${e.code ?? String(e)}`);
+    const out = await f().catch((e: { code?: string; items?: unknown }) => `!${e.code ?? String(e)}${e.items ? JSON.stringify(canon(e.items)) : ''}`);
     log.push([what, out ?? null]);
   };
   const id = () => `i${r.int(4)}`;
@@ -75,13 +76,17 @@ async function run(seed: number, steps: number, engine: Engine): Promise<Log> {
   const write = async (d: Device) => {
     const mine = (await d.cloud.groups('notes')).map((g) => g.group).sort();
     const ops = Array.from({ length: 1 + r.int(4) }, () => ({
-      what: r.pick(['put', 'put', 'put', 'remove', 'share', 'create'] as const),
+      what: r.pick(['put', 'put', 'put', 'remove', 'share', 'create', 'putIf', 'removeIf'] as const),
+      seen: r.pick(['now', 'now', 'now', 'none', 'old'] as const),
       group: r.chance(0.05) && groups.length ? r.pick(groups) : mine.length ? r.pick(mine) : '',
       files: r.chance(0.08) ? ['nofile0123456789', 'nofile9876543210'].slice(r.int(2)) : undefined,
       id: id(),
       scope: r.pick(SCOPES),
       data: r.pick([`t${n++}`, { b: n, a: [n, -0, 1e21], 10: 'x' }, null, '\ud800', '"\\\n']),
     }));
+    // 前に見た版。たまに、古いままのものや、ないはずと言う
+    const vers = new Map((await d.cloud.items('notes')).map((i) => [`${i.group}/${i.id}`, i.ver]));
+    const seen = (o: (typeof ops)[number], group: string) => (o.seen === 'none' ? null : o.seen === 'old' ? '0'.repeat(32) : (vers.get(`${group}/${o.id}`) ?? null));
     await go('書く', async () => {
       const made = await d.cloud.write((t) => {
         let made = '';
@@ -94,6 +99,8 @@ async function run(seed: number, steps: number, engine: Engine): Promise<Log> {
           }
           if (o.what === 'put') t.put(group, o.id, o.data, o.files);
           if (o.what === 'remove') t.remove(group, o.id);
+          if (o.what === 'putIf') t.putIf(group, o.id, o.data, seen(o, group), o.files);
+          if (o.what === 'removeIf') t.removeIf(group, o.id, seen(o, group) ?? '');
           if (o.what === 'share') t.share(group, o.scope);
         }
         return made;

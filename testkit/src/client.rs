@@ -20,8 +20,8 @@ use eiscloud_client::outside::{Incoming, Later, Net, Offline, Outside, PartInfo,
 use eiscloud_client::protocol::Scope;
 use eiscloud_client::store::Store;
 use eiscloud_client::{
-    Body, Cloud, Error, FileRef, FileState, FileView, Forgot, GroupView, Held, ItemView, NewFile, Options, Outcome, Progress, Result,
-    Version,
+    Body, Changed, Cloud, Error, FileRef, FileState, FileView, Forgot, GroupView, Held, ItemView, NewFile, Options, Outcome, Presence,
+    Progress, Result, Unknown, Version,
 };
 
 use crate::{Scripted, text, whole};
@@ -391,29 +391,61 @@ fn start(cloud: Rc<Cloud>, args: Object<'_>, task: i64, events: &Events) -> Late
             }
             Ok(format!("[{}]", out.join(",")))
         }),
+        "item" => Box::pin(async move {
+            Ok(match cloud.item(&group, &id)? {
+                Presence::Here(i) => {
+                    // まとまりのことも付けて、TypeScript 版と同じ形にする
+                    let g = cloud.groups(&service.unwrap_or_default())?.into_iter().find(|g| g.group == group).expect("見えている");
+                    format!(r#"{{"state":"here","item":{}}}"#, item_json(&g, &i))
+                }
+                Presence::Removed { pending } => format!(r#"{{"state":"removed","pending":{pending}}}"#),
+                Presence::Unknown(why) => {
+                    let why = match why {
+                        Unknown::Hidden => "hidden",
+                        Unknown::Receiving => "receiving",
+                        Unknown::Missing => "missing",
+                    };
+                    format!(r#"{{"state":"unknown","why":"{why}"}}"#)
+                }
+            })
+        }),
+        "states" => Box::pin(async move {
+            let mut out = Vec::new();
+            cloud.each_state(&group, |id, ver| out.push(format!("[{},{}]", string(id), ver.map_or("null".into(), string))))?;
+            Ok(format!("[{}]", out.join(",")))
+        }),
         "pendingCount" => Box::pin(async move { Ok(cloud.pending_count()?.to_string()) }),
         "write" => {
             let changes: Vec<Written> =
                 args.get("changes").and_then(|v| v.array(usize::MAX)).unwrap_or_default().into_iter().map(written).collect();
             Box::pin(async move {
-                let made = cloud
+                let wrote = cloud
                     .write(|w| {
                         let mut made: Vec<String> = Vec::new();
                         for c in changes {
-                            // 「#0」は、この書き込みの中で作ったまとまり
-                            let group =
-                                c.group.strip_prefix('#').map_or(c.group.clone(), |n| made[n.parse::<usize>().expect("番号")].clone());
+                            // 「#0」は、この書き込みの中で作った、まとまりか版
+                            let known =
+                                |s: String| s.strip_prefix('#').map(|n| made[n.parse::<usize>().expect("番号")].clone()).unwrap_or(s);
+                            let (group, seen) = (known(c.group), c.seen.map(known));
                             match c.kind.as_str() {
                                 "createGroup" => made.push(w.create_group(&c.service, c.scope)),
-                                "put" => w.put(&group, &c.id, &c.data, &c.files),
+                                "put" => made.push(w.put(&group, &c.id, &c.data, &c.files)),
+                                "putIf" => made.push(w.put_if(&group, &c.id, &c.data, &c.files, seen.as_deref())),
+                                "removeIf" => w.remove_if(&group, &c.id, &seen.expect("版")),
                                 "remove" => w.remove(&group, &c.id),
                                 _ => w.share(&group, c.scope),
                             }
                         }
                         made
                     })
-                    .await?;
-                Ok(list(made, |g| string(&g)))
+                    .await;
+                match wrote {
+                    Err(e) if !e.changed.is_empty() => {
+                        let one = |c: &Changed| format!(r#"{{"group":{},"id":{}}}"#, string(&c.group), string(&c.id));
+                        Ok(format!(r#"{{"changed":{}}}"#, list(&e.changed, one)))
+                    }
+                    wrote => Ok(list(wrote?, |g| string(&g))),
+                }
             })
         }
         "held" => Box::pin(async move {
@@ -550,6 +582,7 @@ struct Written {
     data: String,
     scope: Scope,
     files: Vec<String>,
+    seen: Option<String>,
 }
 fn written(v: Raw<'_>) -> Written {
     let o = v.object().expect("JSON");
@@ -563,6 +596,7 @@ fn written(v: Raw<'_>) -> Written {
         data: get("data"),
         scope: Scope::parse(&get("scope")).unwrap_or(Scope::Private),
         files: texts(&o, "files"),
+        seen: text(&o, "seen"),
     }
 }
 fn texts(o: &Object<'_>, key: &str) -> Vec<String> {
@@ -577,8 +611,9 @@ fn group_json(g: &GroupView) -> String {
 fn item_json(g: &GroupView, i: &ItemView) -> String {
     let [group, service, owner, id] = [&g.group, &g.service, &g.owner, &i.id].map(|v| string(v));
     let mut out = format!(
-        r#"{{"group":{group},"id":{id},"data":{},"service":{service},"owner":{owner},"scope":"{}","updatedAt":{},"pending":{}"#,
+        r#"{{"group":{group},"id":{id},"data":{},"ver":{},"service":{service},"owner":{owner},"scope":"{}","updatedAt":{},"pending":{}"#,
         i.data,
+        string(&i.ver),
         g.scope.as_str(),
         i.updated_at,
         i.pending

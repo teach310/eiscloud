@@ -19,6 +19,8 @@ pub enum Code {
     PersonExists,
     /// 同じ ID を、別の人が引き継いでいるか、引き継ぐことになっている
     PersonTaken,
+    /// 見ていた版から変わっていたので、書かなかった。[`WriteError`] に、どの件かがある
+    Changed,
     /// 確認した共有の状態と、いまの状態が違う
     Scope,
     TooLarge,
@@ -51,6 +53,7 @@ impl Code {
             Code::NoPerson => "no_person",
             Code::PersonExists => "person_exists",
             Code::PersonTaken => "person_taken",
+            Code::Changed => "changed",
             Code::Scope => "scope",
             Code::TooLarge => "too_large",
             Code::Server => "server",
@@ -87,6 +90,51 @@ impl From<Status> for Code {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error(pub Code);
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// 書けなかった。頼んだものは、1つも書いていない
+pub struct WriteError {
+    pub code: Code,
+    /// `Changed` のとき、変わっていた件の全部
+    pub changed: Vec<Changed>,
+}
+/// 見ていた版から変わっていた件
+#[derive(Clone, PartialEq, Eq)]
+pub struct Changed {
+    pub group: String,
+    pub id: String,
+}
+impl From<Error> for WriteError {
+    fn from(e: Error) -> WriteError {
+        WriteError { code: e.0, changed: Vec::new() }
+    }
+}
+impl From<Code> for WriteError {
+    fn from(code: Code) -> WriteError {
+        Error(code).into()
+    }
+}
+impl From<rusqlite::Error> for WriteError {
+    fn from(e: rusqlite::Error) -> WriteError {
+        Error::from(e).into()
+    }
+}
+impl From<WriteError> for Error {
+    fn from(e: WriteError) -> Error {
+        Error(e.code)
+    }
+}
+// ID がログに出ないように、理由だけを見せる
+impl std::fmt::Debug for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.code.fmt(f)
+    }
+}
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code.as_str())
+    }
+}
+impl std::error::Error for WriteError {}
 
 impl From<Code> for Error {
     fn from(code: Code) -> Error {

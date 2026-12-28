@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Cloud, CloudError, type CloudErrorCode, type CloudOptions, type SyncOutcome, type Writer } from '../src/client/index.ts';
+import { ChangedError, Cloud, CloudError, type CloudErrorCode, type CloudOptions, type SyncOutcome, type Writer } from '../src/client/index.ts';
 import type { Reply } from '../src/client/transport.ts';
 import { type Bodies, type Store, type StoredItem, TABLES, type Table, type Tables, type Tx } from '../src/client/store.ts';
 import { askClient } from './testkit.ts';
@@ -275,6 +275,12 @@ export class RustCloud implements Client {
   }
   groups: Client['groups'] = (service) => this.#do('groups', { service });
   items: Client['items'] = (service, group) => this.#do('items', { service, ...(group !== undefined && { group }) });
+  item: Client['item'] = (group, id) => {
+    const [stored, made] = [this.store.rows('groups').find((g) => g['k'] === group), this.store.rows('outbox').find((p) => (p['op'] as Row)['group'] === group)];
+    return this.#do('item', { group, id, service: (stored ?? made)?.['service'] ?? '' });
+  };
+  /** Rust 版だけにある（each_state）。件の ID と、版か、消した印なら null */
+  states = (group: string): Promise<[id: string, ver: string | null][]> => this.#do('states', { group });
   pendingCount: Client['pendingCount'] = () => this.#do('pendingCount');
   onChange(fn: () => void): () => void {
     this.#listeners.add(fn);
@@ -287,11 +293,15 @@ export class RustCloud implements Client {
     const out = fn({
       // ID は Rust 版が作る。分かるまでは、何番目に作ったものかで指す
       createGroup: (service, scope) => (changes.push({ kind: 'createGroup', service, scope }), `#${made++}`),
-      put: (group, id, data, files) => void changes.push({ kind: 'put', group, id, data: JSON.stringify(data) ?? '', files: files ?? [] }),
+      put: (group, id, data, files) => (changes.push({ kind: 'put', group, id, data: JSON.stringify(data) ?? '', files: files ?? [] }), `#${made++}`),
+      putIf: (group, id, data, seen, files) =>
+        (changes.push({ kind: 'putIf', group, id, data: JSON.stringify(data) ?? '', files: files ?? [], ...(seen !== null && { seen }) }), `#${made++}`),
+      removeIf: (group, id, seen) => void changes.push({ kind: 'removeIf', group, id, seen }),
       remove: (group, id) => void changes.push({ kind: 'remove', group, id }),
       share: (group, scope) => void changes.push({ kind: 'share', group, scope }),
     });
-    const ids = await this.#do<string[]>('write', { changes });
+    const ids = await this.#do<string[] | { changed: { group: string; id: string }[] }>('write', { changes });
+    if (!Array.isArray(ids)) throw new ChangedError(ids.changed);
     const fill = (v: unknown): unknown =>
       typeof v === 'string' ? (/^#\d+$/.test(v) ? ids[Number(v.slice(1))] : v) : Array.isArray(v) ? v.map(fill) : v;
     return fill(out) as T;

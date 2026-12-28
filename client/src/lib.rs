@@ -27,8 +27,8 @@ pub mod store;
 mod wire;
 
 pub use bodies::Body;
-pub use cloud::{Cloud, GroupView, Held, ItemFile, ItemView, NewFile, Options, Outcome, Writer};
-pub use error::{Code, Error, Result};
+pub use cloud::{Cloud, GroupView, Held, ItemFile, ItemView, NewFile, Options, Outcome, Presence, Unknown, Writer};
+pub use error::{Changed, Code, Error, Result, WriteError};
 pub use files::{FileState, FileView, Progress};
 pub use store::Forgot;
 pub use wire::{Device, FileRef, History, Me, Person, Trash, Trashed, Usage, Version};

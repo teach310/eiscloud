@@ -3,13 +3,20 @@
 use rusqlite::{Row, params};
 
 use crate::cloud::GroupView;
-use crate::error::{Code, Result};
+use crate::error::{Changed, Code, Result, WriteError};
 use crate::files::unlink_op;
 use crate::json::Raw;
 use crate::protocol::{CANCELS, DATA_BYTES, DATA_DEPTH, FILES, SHOWN, Scope, is_file_id, is_group_id, is_item_id, is_service, owner_of};
 use crate::store::Tx;
 use crate::wire::push_texts;
 
+/// 書く前に、画面にあるはずの版
+pub(crate) enum Seen {
+    /// 見ない
+    Any,
+    /// None は、件がない
+    Only(Option<String>),
+}
 pub(crate) enum Change {
     Group {
         group: String,
@@ -23,10 +30,14 @@ pub(crate) enum Change {
         /// 本人が確認した共有の状態。送り直した分と、履歴から戻した分
         approved: Option<Scope>,
         files: Vec<String>,
+        /// 先に決めた版。なければ、ここで決める
+        ver: Option<String>,
+        seen: Seen,
     },
     Delete {
         group: String,
         id: String,
+        seen: Seen,
     },
     Share {
         group: String,
@@ -95,11 +106,15 @@ struct Entry<'a> {
 }
 
 impl Queue<'_> {
-    pub fn add(&self, changes: &[Change]) -> Result<()> {
+    pub fn add(&self, changes: &[Change]) -> std::result::Result<(), WriteError> {
+        let mut changed: Vec<Changed> = Vec::new();
         // この書き込みで、付ける版が変わった「家族にする」のまとまり
         let mut pressed: Vec<String> = Vec::new();
         for c in changes {
-            let uid = (self.new_id)();
+            let uid = match c {
+                Change::Put { ver: Some(ver), .. } => ver.clone(),
+                _ => (self.new_id)(),
+            };
             match c {
                 Change::Group { group, service } => {
                     if !is_group_id(group) || !is_service(service) {
@@ -108,12 +123,20 @@ impl Queue<'_> {
                     self.append(&uid, service, group, &Entry { kind: "group", since: self.at, ..Entry::default() })?;
                 }
                 Change::Share { group, scope } => self.share(&uid, group, *scope, &mut pressed)?,
-                Change::Put { group, id, .. } | Change::Delete { group, id } => {
-                    if self.item(&uid, group, id, c)? && !pressed.contains(group) {
-                        pressed.push(group.clone());
+                Change::Put { group, id, .. } | Change::Delete { group, id, .. } => match self.item(&uid, group, id, c)? {
+                    Wrote::Changed => {
+                        let at = Changed { group: group.clone(), id: id.clone() };
+                        if !changed.contains(&at) {
+                            changed.push(at);
+                        }
                     }
-                }
+                    Wrote::Pressed if !pressed.contains(group) => pressed.push(group.clone()),
+                    Wrote::Pressed | Wrote::Done => {}
+                },
             }
+        }
+        if !changed.is_empty() {
+            return Err(WriteError { code: Code::Changed, changed });
         }
         // 「家族にする」は、いつもまとまりの変更の最後に送る。届いたときの画面にない中身を、家族に見せないため。
         // 一度送ろうとしたものも動かしてよい（先に届いていれば、uid で見分けて2回目は無視される）
@@ -243,8 +266,7 @@ impl Queue<'_> {
         .map(drop)
     }
 
-    /// 書く、消す。まだ送れていない「家族にする」の版を入れ替えたら true
-    fn item(&self, uid: &str, group: &str, id: &str, change: &Change) -> Result<bool> {
+    fn item(&self, uid: &str, group: &str, id: &str, change: &Change) -> Result<Wrote> {
         if !is_group_id(group) {
             return Err(Code::Invalid.into());
         }
@@ -254,6 +276,7 @@ impl Queue<'_> {
         }
         struct Last {
             k: i64,
+            uid: String,
             base: i64,
             base_ver: Option<String>,
             put: bool,
@@ -261,10 +284,22 @@ impl Queue<'_> {
             since: i64,
         }
         let last = self.tx.get(
-            "SELECT k, base, base_ver, kind = 'put', tried, since FROM outbox WHERE group_id = ? AND id = ? ORDER BY k DESC LIMIT 1",
+            "SELECT k, uid, base, base_ver, kind = 'put', tried, since FROM outbox WHERE group_id = ? AND id = ? ORDER BY k DESC LIMIT 1",
             [group, id],
-            |r| Ok(Last { k: r.get(0)?, base: r.get(1)?, base_ver: r.get(2)?, put: r.get(3)?, tried: r.get(4)?, since: r.get(5)? }),
+            |r| {
+                let (k, uid, base, base_ver) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                Ok(Last { k, uid, base, base_ver, put: r.get(4)?, tried: r.get(5)?, since: r.get(6)? })
+            },
         )?;
+        if let Change::Put { seen: Seen::Only(seen), .. } | Change::Delete { seen: Seen::Only(seen), .. } = change {
+            let now = match &last {
+                Some(last) => last.put.then(|| last.uid.clone()),
+                None => self.tx.get("SELECT ver FROM items WHERE group_id = ? AND id = ? AND deleted = 0", [group, id], |r| r.get(0))?,
+            };
+            if now != *seen {
+                return Ok(Wrote::Changed);
+            }
+        }
         // 送れていない変更の上に書くときは、その変更を書いたときに見ていた版を引き継ぐ
         let (base, base_ver) = match &last {
             Some(last) => (last.base, last.base_ver.clone()),
@@ -304,8 +339,16 @@ impl Queue<'_> {
             self.append(uid, &g.service, group, &Entry { kind: "delete", ..seen })?;
         }
         // 共有を押したあとに書いた分は、新しい版に入れ替え、消した分は抜く。別の端末から届いた版は足さない
-        let Some(share) = last_share(self.tx, group)?.filter(|s| s.scope == Scope::Family) else { return Ok(false) };
+        let Some(share) = last_share(self.tx, group)?.filter(|s| s.scope == Scope::Family) else { return Ok(Wrote::Done) };
         self.show(share.k, id, matches!(change, Change::Put { .. }).then_some(uid))?;
-        Ok(true)
+        Ok(Wrote::Pressed)
     }
+}
+
+enum Wrote {
+    Done,
+    /// まだ送れていない「家族にする」の版も入れ替えた
+    Pressed,
+    /// 見ていた版から変わっていたので、書かなかった
+    Changed,
 }
