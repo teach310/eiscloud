@@ -100,6 +100,13 @@ impl Db {
         })?;
         Ok(db)
     }
+    /// 読むだけの、もう1つのつなぎ。書く側が長いトランザクションの途中でも、待たずに、その前の姿が読める。
+    /// 先に open で開いておく。書く側より先に閉じる
+    pub fn open_reader(path: &str) -> Result<Db> {
+        let raw = Connection::open(path)?;
+        raw.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -256; PRAGMA query_only = ON;")?;
+        Ok(Db { raw })
+    }
 
     pub fn get<T>(&self, sql: &str, args: impl Params, row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>) -> Result<Option<T>> {
         Ok(self.raw.prepare_cached(sql)?.query_row(args, row).optional()?)

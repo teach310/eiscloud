@@ -173,12 +173,14 @@ test('サーバーが写しを作っている間に、控えのフォルダを�
   cli(db, 'person', 'add', 'one');
   await begin(db);
   side(db).run("CREATE TABLE big AS WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 3000) SELECT randomblob(10000) AS b FROM n");
-  assert.ok(report(await run(db, ['backup', to, '--new'])).ok);
+  const first = report(await run(db, ['backup', to, '--new']));
+  assert.ok(first.ok);
   const { ended } = start(db, ['backup', to]);
   while (!existsSync(`${db}.copy`)) await new Promise((done) => setImmediate(done));
   renameSync(to, away);
   symlinkSync(home, to);
-  assert.equal(report(await ended).ok, true);
+  const r = report(await ended);
+  assert.deepEqual([r.ok, r.saved, r.error, r.lastOk], [false, false, 'moved', first.at], '指定した場所には、控えがない');
   assert.deepEqual(readdirSync(home).filter((n) => !n.startsWith('x.')), [], '控えを、データのフォルダに書かない');
   assert.match(cli(db, 'person', 'list'), /one/);
   assert.equal(readdirSync(away).filter((n) => n.endsWith('.list')).length, 2);
