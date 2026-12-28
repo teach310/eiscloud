@@ -20,6 +20,8 @@ units() {
   sudo install -m 644 deploy/*.service deploy/*.timer /etc/systemd/system/
   sudo systemctl daemon-reload
 }
+# systemd は、10秒に5回より多くは始めない。試験は続けて何度も始めるので、数え直させる
+go() { sudo systemctl reset-failed "$@" 2>/dev/null || true; sudo systemctl start "$@"; }
 told() { same "$(sudo tail -n 1 /var/lib/eiscloud-backup/sent)" "$1"; }
 sent() { sudo cat /var/lib/eiscloud-backup/sent | wc -l; }
 mode() { echo "$1" | sudo tee $MODE >/dev/null; }
@@ -108,7 +110,7 @@ eis backup-key new
 sudo touch /run/eiscloud-after
 inside 'ls /var/lib/eiscloud' >/dev/null
 no inside 'cat /etc/eiscloud/key/backup.key 2>/dev/null'
-sudo systemctl start eiscloud-backup-watch
+go eiscloud-backup-watch
 told 'failed eiscloud の控えが、まだ一度も取れていません'
 no eis backup $TO --new
 same "$(ls -A $TO)" ''
@@ -118,11 +120,11 @@ eis backup $TO --new
 sudo cat /etc/eiscloud/key/backup.key | eis backup-key check $TO
 sudo /etc/eiscloud/after
 ran=$(tries)
-sudo systemctl start eiscloud-backup
+go eiscloud-backup
 same "$(state)" ok
 cleaned $((ran + 1))
 no mountpoint -q $TO
-sudo systemctl start eiscloud-backup-watch
+go eiscloud-backup-watch
 told 'recovered eiscloud の控えが、また取れるようになりました'
 sudo systemctl enable --now eiscloud-backup.timer eiscloud-backup-watch.timer
 
@@ -130,17 +132,17 @@ say 'つながっていないとき'
 for how in asleep nothing; do
   mode $how
   ran=$(tries)
-  no sudo systemctl start eiscloud-backup
+  no go eiscloud-backup
   same "$(state)" not_prepared
   same "$(ls -A $TO)" ''
   cleaned $((ran + 1))
-  for _ in 1 2 3; do sudo systemctl start eiscloud-backup-watch; done
+  for _ in 1 2 3; do go eiscloud-backup-watch; done
   # 同じ種類の失敗なので、通知は、2つ合わせて1回
   told 'failed eiscloud の控えを取れませんでした（not_prepared）'
   same "$(sent)" 3
 done
 mode ok
-sudo systemctl start eiscloud-backup eiscloud-backup-watch
+go eiscloud-backup eiscloud-backup-watch
 told 'recovered eiscloud の控えが、また取れるようになりました'
 answers
 
@@ -181,7 +183,7 @@ sudo /etc/eiscloud/after
 sudo systemctl start eiscloud
 answers
 same "$(eis person list | wc -l)" 1
-sudo systemctl start eiscloud-backup
+go eiscloud-backup
 same "$(state)" ok
 
 say '止める'
