@@ -131,7 +131,7 @@ test('受け取りは、途中からと一部だけができ、変な範囲で�
   await kill(s.child, 'SIGTERM');
 });
 
-test('どこで強制終了しても、「預かった」と返したファイルは、必ず取り出せて中身が同じ。届いた部分は送り直さない', { timeout: 120_000 }, async () => {
+test('どこで強制終了しても、「預かった」と返したファイルは、必ず取り出せて中身が同じ。届いた部分は送り直さない', { timeout: 300_000 }, async () => {
   const s = await start();
   let { child } = s;
   const cloud = await Cloud.open({ url: s.url, store: new MemoryStore(), mergeMs: 0 });
@@ -141,7 +141,8 @@ test('どこで強制終了しても、「預かった」と返したファイ�
   const kept = new Map<string, Buffer>();
   const accepted = new Set<string>();
   const inspect = side(s.db);
-  for (let round = 0; round < 16; round++) {
+  // 止める前に預かり終わる数は、機械とディスクの速さで変わる。十分な数になるまで、止めるまでの間を延ばしながら続ける
+  for (let round = 0; round < 16 || (accepted.size <= 10 && round < 48); round++) {
     const dead = wait(4 + round * 11).then(() => kill(child, 'SIGKILL'));
     let alive = true;
     void dead.then(() => (alive = false));
