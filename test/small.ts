@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { copyFileSync } from 'node:fs';
 import { MemoryStore, type Store, TABLES, type Table, type Tx } from '../src/client/store.ts';
-import { Device, World } from './harness.ts';
+import { Device, World, random, testing } from './harness.ts';
+import { RustSnapStore } from './rust-client.ts';
 import { Server } from './testkit.ts';
 
 /**
@@ -19,6 +20,8 @@ export interface SmallOptions {
   steps: number;
   /** 控えなしの作り直しも、手順に入れる */
   rebuild?: boolean;
+  /** ID と鍵を作る種。同じ種なら、通り数も手数も、いつも同じになる。端末の版が違っても同じ */
+  seed?: number;
   /** 終わる時刻。過ぎたら、そこまでの数を返す */
   until?: number;
 }
@@ -103,10 +106,10 @@ interface Item { data: unknown; deleted: boolean | number; ver: string; was: str
 interface Pending { op: { kind: string; uid: string; data?: unknown } }
 
 export class Small {
-  readonly #w = new World();
+  readonly #w: World;
   readonly #o: SmallOptions;
   #devices: Device[] = [];
-  #stores: SnapStore[] = [];
+  #stores: (SnapStore | RustSnapStore)[] = [];
   #group = '';
   #columns: Record<string, string[]> = {};
   #state!: State;
@@ -129,6 +132,7 @@ export class Small {
   transitions = 0;
 
   private constructor(o: SmallOptions) {
+    this.#w = new World(o.seed === undefined ? null : random(o.seed));
     this.#o = o;
   }
   static async open(o: SmallOptions): Promise<Small> {
@@ -144,7 +148,9 @@ export class Small {
     const w = this.#w;
     const [one, two] = [w.person('one'), w.person('two')];
     for (const name of this.#o.devices) {
-      const store = new SnapStore();
+      // 混ぜるときは、1台おきに Rust 版にする
+      const rust = testing.client === 'rust' || (testing.client === 'mix' && this.#stores.length % 2 === 0);
+      const store = rust ? new RustSnapStore() : new SnapStore();
       this.#stores.push(store);
       this.#devices.push(await w.device(name === 'other' ? two : one, { store }));
     }
@@ -169,6 +175,8 @@ export class Small {
   }
   end(): void {
     for (const { app } of this.#apps.values()) if (app !== this.#w.app) app.close();
+    for (const d of this.#devices) d.cloud.close();
+    for (const s of this.#stores) s.close();
     this.#w.end();
   }
 
@@ -201,7 +209,7 @@ export class Small {
 
   /**
    * 状態の、値によらない姿。番号と時刻は大きさの順、ID と中身は出てきた順に置き換える。
-   * これから先の動きが変わらないものは、含めない（受け取り済みの変更の記録、だれも指していない世代など）
+   * これから先の動きが変わらないものは、含めない（受け取り済みの変更の記録、だれも指していない世代、項目の並び順など）
    */
   #shape(s: State): string {
     const numbers = new Set<number>();
@@ -219,7 +227,7 @@ export class Small {
       if (Array.isArray(v)) return v.map((x) => value('', x));
       if (plain(v)) return v ?? null;
       if (typeof v === 'number') return seqs.has(name) ? n(v) : clocks.has(name) ? t(v) : v;
-      if (typeof v === 'object') return Object.entries(v).filter(([k]) => !['mark', 'sweep', 'n'].includes(k)).map(([k, x]) => [k, value(k, x)]);
+      if (typeof v === 'object') return Object.entries(v).filter(([k]) => !['mark', 'sweep', 'n'].includes(k)).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) => [k, value(k, x)]);
       if (name === 'seen' || name === 'token') return token(String(v));
       return ['kind', 'scope', 'service', 'reason', 'status', 'id'].includes(name) ? v : `$${String(v).replaceAll('"', '')}$`;
     };

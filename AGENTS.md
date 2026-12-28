@@ -16,6 +16,8 @@
 - リクエストの処理で panic しない。`unsafe` は使わない
 - 試験のための入口は `testkit/` にだけ足す。`server/` に、試験のときだけ動く道を作らない
 - `src/client/` は、http のページでも動くようにする（`crypto.randomUUID`、`navigator.locks` は使えない）
+- `client/`（Rust の端末）は、`src/client/` と同じ動きにする。片方の決まりを変えたら両方を直し、`npm run test:client` で、同じ試験を Rust 版と、混ぜた形で回す
+- `client/` の手元の記録の形（`client/src/schema.sql`）を変えたら、`store.rs` の `VERSION` を上げ、前の形から移す。OS に固有の処理は、記録の権限のほかに入れない
 - `drive/` を変える前に `docs/eisdrive.md` を読む。決まりを変えたら、同じ PR で直す
 - `drive/` の決める所は、ディスク、通信、時計、乱数に触らない。迷うものは「見えない」にし、消したことにしない。OS に固有の処理は `ports.rs` の口の後ろに置く
 - `drive/names/` の表は、TypeScript 版でも使う。名前の決まりを変えたら `cases.json` に例を足す。使い始めたあとに変えると、端末の版によって答えが食い違う
