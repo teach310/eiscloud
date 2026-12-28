@@ -22,7 +22,7 @@ put() {
 now=$(date +%s)
 # その時刻から、$2 秒より長くたったか。読めない時刻と、1日より先の時刻（時計がおかしかったときのもの）は、たったほうに数える
 past() {
-  case $1 in '' | *[!0-9]*) return 0 ;; esac
+  case $1 in '' | *[!0-9]* | 0* | ?????????????*) return 0 ;; esac
   [ $((now - $1)) -gt "$2" ] || [ $(($1 - now)) -gt 86400 ]
 }
 
@@ -53,10 +53,20 @@ notify() {
   "$EISCLOUD_NOTIFY" "$1" "$2" </dev/null
 }
 
+# 日数の設定。読めなければ、通知を止めずに、決まった日数（$2）を使う。08 は 8 と読む
+days() {
+  n=$1
+  while [ "${n#0}" != "$n" ]; do n=${n#0}; done
+  case $n in
+    '' | *[!0-9]* | ?????*)
+      echo "日数の設定を読めないので、$2 日とします" >&2
+      n=$2 ;;
+  esac
+  echo "$n"
+}
 watch() {
-  late=${EISCLOUD_BACKUP_LATE_DAYS:-3}
-  remind=${EISCLOUD_BACKUP_REMIND_DAYS:-7}
-  case $late$remind in *[!0-9]*) echo '日数の設定が正しくありません' >&2; return 1 ;; esac
+  late=$(days "${EISCLOUD_BACKUP_LATE_DAYS:-3}" 3)
+  remind=$(days "${EISCLOUD_BACKUP_REMIND_DAYS:-7}" 7)
   state=$(get state)
   told=$(get told)
 

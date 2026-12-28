@@ -4,7 +4,8 @@
 Description=eiscloud の控えを取る
 # つなぐのに失敗しても、控えのコマンドは動かす。印がないので書かずに失敗し（not_prepared）、それが記録に残る
 Wants=eiscloud-backup-share.service
-After=eiscloud.service eiscloud-backup-share.service
+# 置き場所をつなぎっぱなしにしているときは、起動のときに OS がつなぎ終えるのを待つ
+After=eiscloud.service eiscloud-backup-share.service remote-fs.target
 
 [Service]
 Type=oneshot

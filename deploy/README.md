@@ -59,7 +59,6 @@ sudo install -m 644 deploy/*.service deploy/*.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now eiscloud
 curl -s -X POST http://127.0.0.9:8787/v1/sync      # {"error":"unauthorized"} と出れば、動いている
-sudo cp -p /usr/local/bin/eiscloud /usr/local/bin/eiscloud.good    # 動いた版。更新がだめだったときに戻す
 ```
 
 **サーバーが動いている間は、よそから入れた `sqlite3` などのコマンドで `/var/lib/eiscloud/eiscloud.db` を開かない。** 見るだけのつもりでも、版が違うと、書き込んだものを失わせることがある。人や端末を見る、足すのは `eis` でする。どうしても開くなら、サーバーを止めてからにする。
@@ -145,7 +144,7 @@ systemctl is-enabled eiscloud eiscloud-backup.timer eiscloud-backup-watch.timer 
 
 - つながっていないときに、つなぐ先の空のフォルダへは書かない。フォルダに控えの印がなければ `not_prepared` で失敗する。`before` が失敗したときも同じ。つなぐ先のフォルダは root のものなので、書こうとしても書けない
 - 失敗は、次の 9:00 に通知する。同じ種類の失敗は、毎日は鳴らさず、直らなければ7日ごとにもう一度通知する（日数は `EISCLOUD_BACKUP_REMIND_DAYS`）。違う種類の失敗になったら、それも通知する。また取れたら、1回だけ伝える
-- 控えの timer が止まっているなどで、最後に取れてから3日を過ぎたときも通知する。失敗を伝えたあとで、控えが3日より長く動いていないときも同じ。日数は `EISCLOUD_BACKUP_LATE_DAYS`
+- 控えの timer が止まっているなどで、最後に取れてから3日を過ぎたときも通知する。失敗を伝えたあとで、控えが3日より長く動いていないときも同じ。日数は `EISCLOUD_BACKUP_LATE_DAYS`。どちらの日数も、読めない書き方なら、7日と3日を使う
 - 通知の文に入るのは、失敗の種類（`not_prepared` など。意味は [README](../README.md) の「控えを取る、戻す」）だけ。詳しいことは `journalctl -u eiscloud-backup -u eiscloud-backup-share` で見る
 - 通知のコマンドが失敗したら、次の日にまた試す。`eiscloud-backup-watch.service` も失敗になる
 - 手で動かしている控えと 3:30 が重なると、あとから始まったほうが `running` で失敗し、通知される。手で動かしたほうが取れていれば、心配は要らない
@@ -155,6 +154,14 @@ systemctl is-enabled eiscloud eiscloud-backup.timer eiscloud-backup-watch.timer 
 時刻、日数、`EISCLOUD_BACKUP_GB` などを変えるときは、`sudo systemctl edit <ユニット>` で足す。見本のファイルを直接直すと、更新で消える。`OnCalendar=` は、空の行を先に1つ書いてから、新しい時刻を書く。
 
 ## 更新する
+
+はじめに、いま動いている版を残す。動いていなければ、何も写さない。だから、動かない版を置いてしまってやり直すときも、上からそのまま打ってよい。
+
+```sh
+curl -s -X POST http://127.0.0.9:8787/v1/sync | grep -q unauthorized && sudo install -m 755 /proc/$(systemctl show -P MainPID eiscloud)/exe /usr/local/bin/eiscloud.good
+```
+
+起動はするが不具合のある版から、直した版へ進むときは、これを打たない。打つと、残してある前の版が、不具合のある版に替わる。
 
 ```sh
 npm run build
@@ -167,13 +174,7 @@ sudo systemctl restart eiscloud
 curl -s -X POST http://127.0.0.9:8787/v1/sync      # {"error":"unauthorized"} と出れば、動いている
 ```
 
-動いたら、次に戻せるように残す。**動かなかったときは、これを打たない。**
-
-```sh
-sudo cp -p /usr/local/bin/eiscloud /usr/local/bin/eiscloud.good
-```
-
-動かなければ、最後に動いた版に戻す。
+動かないか、あとから不具合に気づいたら、残した版に戻す。次に更新するまでは、いつでも戻せる。
 
 ```sh
 sudo install -m 755 /usr/local/bin/eiscloud.good /usr/local/bin/eiscloud
@@ -181,11 +182,13 @@ sudo systemctl restart eiscloud
 ```
 
 - これで戻るのは実行ファイルだけ。ユニットやスクリプトも戻すなら、リポジトリを前の版にしてから、`eiscloud-backup` とユニットを置く行と、`daemon-reload` を打つ
-- 更新したあと、`journalctl -u eiscloud` に `unsupported_database_version` と出たら、データベースの形が違う版なので、起動していない。データは変わっていないので、最後に動いた版に戻せば動く
+- 更新したあと、`journalctl -u eiscloud` に `unsupported_database_version` と出たら、データベースの形が違う版なので、起動していない。データは変わっていないので、残した版に戻せば動く
 
 ## 控えから戻す
 
 別の機械に戻すときは、先に「置く」の 1 から 3 までを済ませ、終わったら 5 へ進む。
+
+戻せるのは、データベースの形が、控えを取ったときと同じ版だけ。違えば `unsupported_database_version` と出て、何も変えずに終わる。そのときは、控えを取ったころの版をリポジトリから作って置き、戻してから更新する。
 
 控えを取っている途中でないことを見る。`activating` と出たら、終わるのを待つ。
 
@@ -216,7 +219,7 @@ sudo systemctl disable --now eiscloud-backup.timer eiscloud-backup-watch.timer e
 
 GitHub の使い捨ての機械（Ubuntu）で、`test/install.sh` が、上の手順で本当に置いて動かす。確認しているのは次のこと。
 
-- 置く、更新する、最後に動いた版に戻す、控えから戻す、別の機械に戻す（全部消して、はじめから置き直す）、止める、の手順。どちらの置き方でも、サーバーと2つの timer が、再起動のあとも始まる設定になっている
+- 置く、更新する、残した版に戻す、控えから戻す、別の機械に戻す（全部消して、はじめから置き直す）、止める、の手順。どちらの置き方でも、サーバーと2つの timer が、再起動のあとも始まる設定になっている
 - サーバーが書けるのはデータのフォルダだけで、控えの鍵は見えない。強制終了しても、ひとりでに起動し直す
 - `relay.conf` を付けたユニットから、`127.0.0.9:8787` には届き、`127.0.0.1` のほかのサービスには届かない。間違えて `eiscloud.service` に付けると、手順の確認のコマンドで分かる
 - つなぐコマンドが失敗したときと、成功と返したのにつながっていないときに、空のフォルダへ書かない。どちらでも `after` は動く

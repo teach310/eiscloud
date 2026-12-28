@@ -94,7 +94,6 @@ test('決めた日数より長く取れていなければ、失敗の記録が�
   assert.deepEqual([...p.watch(), ...p.watch()], ['2|failed|eiscloud の控えが、3日より長く取れていません']);
   // 日数は変えられる
   assert.equal(p.watch({ EISCLOUD_BACKUP_LATE_DAYS: '5' }).length, 1);
-  assert.deepEqual(p.watch({ EISCLOUD_BACKUP_LATE_DAYS: 'x' }, 1), []);
   // 時計が進んでいたときの記録を信じて、黙ったままにならない
   p.set('ok_at', String(now + 400 * DAY));
   assert.equal(p.watch().length, 1);
@@ -128,7 +127,32 @@ test('失敗を伝えたあとで、控えが動かなくなったら、それ�
   assert.deepEqual(q.watch({ EISCLOUD_BACKUP_REMIND_DAYS: '30' }), []);
   q.night();
   assert.deepEqual([...q.watch(), ...q.watch()], ['2|failed|eiscloud の控えを取れませんでした（not_prepared）。前にも伝えましたが、まだ直っていません']);
-  assert.deepEqual(q.watch({ EISCLOUD_BACKUP_REMIND_DAYS: 'x' }, 1), []);
+});
+
+test('日数の設定や、記録の時刻が読めなくても、通知は止まらない', () => {
+  const now = Math.floor(Date.now() / 1000);
+  // 8日と10日は、頭に 0 が付いていてもそのまま。ほかは、既定の3日と7日
+  for (const [n, [text, late]] of ([['08', 8], ['010', 10], ['x', 3], ['-1', 3], ['1.5', 3], ['0', 3], ['3 日', 3], ['99999999999999999999', 3]] as const).entries()) {
+    const p = place(`g${n}`);
+    const more = { EISCLOUD_BACKUP_LATE_DAYS: text, EISCLOUD_BACKUP_REMIND_DAYS: text };
+    p.set('state', 'ok');
+    p.set('ok_at', String(now - late * DAY + 60));
+    assert.deepEqual(p.watch(more), [], text);
+    p.set('ok_at', String(now - late * DAY - 60));
+    const said = `2|failed|eiscloud の控えが、${late}日より長く取れていません`;
+    assert.deepEqual([...p.watch(more), ...p.watch(more)], [said], text);
+    const remind = late === 3 ? 7 : late;
+    p.set('told_at', String(now - (remind - 1) * DAY));
+    assert.deepEqual(p.watch(more), [], text);
+    p.set('told_at', String(now - remind * DAY));
+    assert.deepEqual(p.watch(more), [`${said}。前にも伝えましたが、まだ直っていません`], text);
+  }
+  for (const [n, broken] of ['08', '0', '-5', '99999999999999999999'].entries()) {
+    const p = place(`h${n}`);
+    p.set('state', 'ok');
+    p.set('ok_at', broken);
+    assert.equal(p.watch().length, 1, broken);
+  }
 });
 
 test('記録が壊れていても、黙らず、その中身を通知に入れない。記録を書けなくても、控えは取る', async () => {

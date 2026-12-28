@@ -19,6 +19,8 @@ no() { if "$@"; then echo "成功してはいけない: $*"; false; fi; }
 same() { [ "$1" = "$2" ] || { echo "違う: [$1] [$2]"; false; }; }
 eis() { sudo -u eiscloud env EISCLOUD_DB=/var/lib/eiscloud/eiscloud.db EISCLOUD_BACKUP_KEY=/etc/eiscloud/key/backup.key /usr/local/bin/eiscloud "$@"; }
 answers() { same "$(curl -s --retry 20 --retry-delay 1 --retry-connrefused -X POST $URL)" '{"error":"unauthorized"}'; }
+# いま動いている版を残す。動いていなければ、何も写さない
+keep() { curl -s -m 5 -X POST $URL | grep -q unauthorized && sudo install -m 755 "/proc/$(systemctl show -P MainPID eiscloud)/exe" /usr/local/bin/eiscloud.good; }
 units() {
   sudo install -D -m 755 deploy/eiscloud-backup /usr/local/lib/eiscloud/eiscloud-backup
   sudo install -m 644 deploy/*.service deploy/*.timer /etc/systemd/system/
@@ -44,7 +46,6 @@ put_server() {
   units
   sudo systemctl enable --now eiscloud
   answers
-  sudo cp -p /usr/local/bin/eiscloud /usr/local/bin/eiscloud.good
 }
 put_home() {
   # 別の機械の共有の代わり
@@ -197,15 +198,21 @@ told 'recovered eiscloud の控えが、また取れるようになりました'
 answers
 
 say '更新し、前のものに戻す'
-sudo install -m 755 "$BUILT" /usr/local/bin/eiscloud
-units
-sudo systemctl restart eiscloud
+# 中身は同じで、見分けがつく版
+sudo install -m 755 "$BUILT" /tmp/next && echo next | sudo tee -a /tmp/next >/dev/null
+place() { sudo install -m 755 "$1" /usr/local/bin/eiscloud; units; sudo systemctl restart eiscloud; }
+keep
+place /tmp/next
 answers
-sudo cp -p /usr/local/bin/eiscloud /usr/local/bin/eiscloud.good
-# 動かない版を置いてしまい、やり直しても、最後に動いた版が残っている
-sudo install -m 755 /bin/false /usr/local/bin/eiscloud
-sudo systemctl restart eiscloud || true
-no curl -s -m 5 -X POST $URL
+# 動いたあとも、次に更新するまで、1つ前の版が残っている
+cmp "$BUILT" /usr/local/bin/eiscloud.good
+keep
+# 動かない版を置いてしまい、やり直しても、残した版は替わらない
+for _ in 1 2; do
+  place /bin/false || true
+  no keep
+  cmp /tmp/next /usr/local/bin/eiscloud.good
+done
 sudo install -m 755 /usr/local/bin/eiscloud.good /usr/local/bin/eiscloud
 sudo systemctl restart eiscloud
 answers
