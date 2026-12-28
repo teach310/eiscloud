@@ -128,6 +128,7 @@ export class Server {
   };
   readonly accounts = {
     addPerson: (name: string, admin: boolean, id: string | null = null): { id: string } => this.#ask('addPerson', { name, admin, id }),
+    cancelPerson: (person: string): boolean => this.#ask('cancelPerson', { person }),
     issueCode: (person: string): { code: string; expiresAt: number } | null => this.#ask('issueCode', { person }),
     /** まだつないでいない人は、いないものとして扱う */
     has: (person: string): boolean => this.db.get('SELECT 1 FROM people WHERE id = ? AND waiting = 0', person) !== undefined,

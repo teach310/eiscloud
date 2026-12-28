@@ -179,9 +179,13 @@ test('別のサーバーの印の番号が、ありえないほど先なら、�
   const before = seq();
   send(before + 5 * YEAR, 4);
   assert.ok(seq() > before + 5 * YEAR && seq() < before + 8 * YEAR);
+  // 境目（2^52、2112 年）より先の番号には合わせない。版は受け取る
   const next = seq();
-  for (const high of [next + 9 * YEAR, 2 ** 52, 2 ** 53 - 1]) assert.equal(send(high, high), 'ok');
+  for (const high of [2 ** 52 + 1, 2 ** 53 - 1]) assert.equal(send(high, high), 'ok');
   assert.ok(seq() < next + 1000, '番号を使い切らされる');
+  // 境目までなら合わせる。そのあとも、番号は 100 年分より多く残る
+  assert.equal(send(2 ** 52, 2 ** 52), 'ok');
+  assert.ok(seq() > 2 ** 52 && seq() < 2 ** 53 - 100 * YEAR);
   // そのあと控えなしで作り直しても、正しい端末は断られない
   await phone.sync();
   w.rebuild();
@@ -207,6 +211,84 @@ test('別のサーバーの印の番号が、ありえないほど先なら、�
   for (const d of [mac, phone]) await d.sync();
   assert.equal((await phone.view())[`${g}/a`], 'y');
   w.end();
+});
+
+test('時計が何年遅れた機械で作り直しても、そのあとに書いた版は、ほかの端末の古い版に負けない', async () => {
+  for (const late of [0, 5, 11, 60]) for (const scope of ['private', 'family'] as const) for (const fixed of ['つなぐ前に直る', 'つないだあとに直る'] as const) {
+    const at = `${late}年 ${scope} ${fixed}`;
+    const w = new World();
+    const one = w.person('one');
+    const [phone, mac] = [await w.device(one), await w.device(one)];
+    const g = await phone.create('notes', scope);
+    for (const id of ['a', 'b', 'c']) await phone.put(g, id, '古い');
+    for (const d of [phone, mac]) await d.sync();
+    const real = w.now;
+    w.now -= late * 365 * DAY;
+    w.rebuild();
+    await phone.register();
+    await phone.sync();
+    await phone.put(g, 'a', '新しい');
+    await phone.remove(g, 'b');
+    await phone.remove(g, 'c');
+    await phone.sync();
+    await phone.put(g, 'c', '作り直した');
+    await phone.sync();
+    const fix = () => {
+      w.now = real + DAY;
+      w.app.close();
+      w.reopen();
+    };
+    if (fixed === 'つなぐ前に直る') fix();
+    await mac.register();
+    for (let i = 0; i < 2; i++) for (const d of [mac, phone]) await d.sync();
+    if (fixed === 'つないだあとに直る') fix();
+    for (let i = 0; i < 2; i++) for (const d of [mac, phone]) await d.sync();
+    for (const d of [phone, mac]) {
+      assert.deepEqual(await d.view(), { [`${g}/a`]: '新しい', [`${g}/c`]: '作り直した' }, at);
+      assert.deepEqual(await d.cloud.held(), [], at);
+    }
+    w.end();
+  }
+});
+
+// 残る弱点。境目より先の番号には合わせないので、こうなる。直せたら、この試験と docs/design.md を直す
+test('細工で番号を境目まで進められたあと、また控えなしで作り直すと、新しい版が古い版に負けるが、履歴から戻せる', async () => {
+  for (const forged of [false, true]) {
+    const w = new World();
+    const [one, two] = [w.person('one'), w.person('two')];
+    const [phone, mac, other] = [await w.device(one), await w.device(one), await w.device(two)];
+    const g = await phone.create('notes', 'private');
+    for (const d of [phone, mac, other]) await d.sync();
+    w.rebuild();
+    for (const d of [phone, mac, other]) await d.register();
+    await other.sync();
+    const push = { token: `boot:1:${2 ** 52}:0:device:${two}:${'x'.repeat(43)}`, tab: null, groups: [], items: [] };
+    if (forged) assert.equal(w.call('/v1/recover', other.key, push).status, 200);
+    await phone.sync();
+    await phone.put(g, 'a', '古い');
+    for (const d of [phone, mac]) await d.sync();
+
+    w.rebuild();
+    await phone.register();
+    await phone.sync();
+    await phone.put(g, 'a', '新しい');
+    await phone.sync();
+    await mac.register();
+    for (let i = 0; i < 2; i++) for (const d of [mac, phone]) await d.sync();
+    for (const d of [phone, mac]) assert.equal((await d.view())[`${g}/a`], forged ? '古い' : '新しい');
+    if (forged) {
+      const kept = async () => (await phone.cloud.history(g, 'a')).versions.some((v) => v.data === '新しい');
+      assert.ok(await kept());
+      w.now += 29 * DAY;
+      w.app.room.sweep();
+      assert.ok(await kept());
+    }
+    // 番号は残っていて、書き続けられる
+    await mac.put(g, 'a', 'あとで');
+    for (const d of [mac, phone]) await d.sync();
+    assert.equal((await phone.view())[`${g}/a`], 'あとで');
+    w.end();
+  }
 });
 
 test('作り直しで、ほかの人の ID は名乗れない。ID を知っていても、秘密がなければ断る', async () => {
@@ -290,6 +372,73 @@ test('--id で引き継がれたあとに本物の端末が出てきても、「
     assert.equal(db.all('SELECT 1 FROM devices').length, devices);
     w.end();
   }
+});
+
+test('--id で足しただけで、まだだれも引き継いでいないときに、本物の端末が出てきても断る。取り消して rebuild すれば、本人の中身が戻る', async () => {
+  for (const [waited, opened] of [[true, 'code'], [true, 'rebuild'], [false, 'code'], [false, 'rebuild']] as const) {
+    const w = new World();
+    const [a, b] = [w.person('a'), w.person('b')];
+    const [ours, theirs, second] = [await w.device(a), await w.device(b), await w.device(b)];
+    const hidden = await theirs.create('notes', 'private');
+    await theirs.put(hidden, 'x', 'bの秘密');
+    const shared = await theirs.create('notes', 'family');
+    await theirs.put(shared, 'y', '家族のもの');
+    for (let i = 0; i < 2; i++) for (const d of [theirs, second, ours]) await d.sync();
+    w.rebuild();
+    const { accounts, db } = w.app;
+    await ours.register();
+    if (waited) await ours.sync();
+    accounts.addPerson('b', false, b);
+    const view = await theirs.view();
+    const from = w.replies.length;
+    const number = opened === 'code' ? accounts.issueCode(b)! : accounts.issueRebuild('b');
+    await assert.rejects(theirs.cloud.register(number.code, 'd'), code(opened === 'code' ? 'person_taken' : 'person_exists'));
+    assert.deepEqual(await theirs.view(), view);
+    assert.deepEqual(db.all('SELECT 1 FROM devices WHERE person = ?', b), []);
+    assert.equal(db.get<{ secret: string | null }>('SELECT secret FROM people WHERE id = ?', b)!.secret, null);
+
+    // 引き継ぐ人に出してあった番号も、取り消すと使えない
+    const heir = accounts.issueCode(b)!.code;
+    const enter = () => w.call('/v1/register', null, { code: heir, name: 'd', person: null, secret: null, servers: [] }).status;
+    assert.equal(accounts.cancelPerson(b), true);
+    assert.equal(accounts.has(b), false);
+    assert.equal(db.all('SELECT 1 FROM people WHERE id = ?', b).length, waited ? 1 : 0, '家族から届いたまとまりの持ち主は残す');
+    assert.equal(enter(), 401);
+    assert.equal(accounts.cancelPerson(b), false);
+    await theirs.cloud.register(accounts.issueRebuild('b').code, 'd');
+    await second.cloud.register(accounts.issueCode(b)!.code, 'd');
+    assert.equal(enter(), 401);
+    for (let i = 0; i < 2; i++) for (const d of [theirs, second, ours]) await d.sync();
+    for (const d of [theirs, second]) assert.deepEqual(await d.view(), view);
+    assert.ok(!w.replies.slice(from).some((r) => r.person === a && r.text.includes('bの秘密')));
+    // だれかがつないだ人は、取り消せない
+    for (const id of [a, b]) assert.equal(accounts.cancelPerson(id), false);
+    assert.equal(accounts.has(b), true);
+    w.end();
+  }
+});
+
+test('--id で引き継いだ人がつないだあとでも、空の場所からもう一度作り直せば、本人の中身が戻る', async () => {
+  const w = new World();
+  const [a, b] = [w.person('a'), w.person('b')];
+  const [ours, theirs] = [await w.device(a), await w.device(b)];
+  const g = await theirs.create('notes', 'private');
+  await theirs.put(g, 'x', 'bの秘密');
+  for (const d of [theirs, ours]) await d.sync();
+  w.rebuild();
+  await ours.register();
+  w.app.accounts.addPerson('b', false, b);
+  const taken = await w.device(b);
+  await taken.sync();
+  assert.equal(w.app.accounts.cancelPerson(b), false);
+  await assert.rejects(theirs.cloud.register(w.app.accounts.issueCode(b)!.code, 'd'), code('person_taken'));
+
+  w.rebuild();
+  await theirs.cloud.register(w.app.accounts.issueRebuild('b').code, 'd');
+  await theirs.sync();
+  assert.deepEqual(await theirs.view(), { [`${g}/x`]: 'bの秘密' });
+  await assert.rejects(taken.cloud.register(w.app.accounts.issueCode(b)!.code, 'd'), code('person_taken'));
+  w.end();
 });
 
 test('--id で引き継いだ人も、もう一度作り直したときは、管理する人が --id で認めれば、端末の中身が戻る', async () => {

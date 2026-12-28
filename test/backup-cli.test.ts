@@ -200,6 +200,15 @@ test('控えなしで作り直したサーバーに、HTTP でつなぎ直す。
   assert.equal(d.rebuilt, false);
   assert.equal(await d.sync(), 'ok');
   assert.equal(cli(again, 'person', 'list'), `${person}\tone\t持ち主`);
+
+  // 引き継ぐ人を足しただけなら、取り消せる
+  const lost = 'f'.repeat(32);
+  assert.equal(cli(again, 'person', 'add', 'two', '--id', lost), lost);
+  const cancel = (id: string) => spawnSync(BIN, ['person', 'cancel', id], { env: env(again), encoding: 'utf8' });
+  assert.equal(cancel(lost).status, 0);
+  assert.equal(cancel(lost).status, 1);
+  assert.match(cancel(person).stderr, /取り消せません/);
+  assert.equal(cli(again, 'person', 'list'), `${person}\tone\t持ち主`);
   const fresh = await device(port, cli(again, 'code', person));
   assert.equal(await fresh.sync(), 'ok');
   assert.deepEqual((await fresh.items('notes')).map((i) => i.data), ['x']);
@@ -238,6 +247,6 @@ test('控えのコマンドの使い方', async () => {
   assert.notEqual(newest, name);
   writeFileSync(join(to, `${newest}.list`), 'x');
   fails(['backups', to], /壊れているものが 1 個/);
-  fails(['check', to], /一番新しい控えではありません/);
-  assert.match(cli(db, 'restore', to), new RegExp(`${name} に戻しました[^]*一番新しい控えではありません`));
+  fails(['check', to], /一番新しい控えではないかもしれません/);
+  assert.match(cli(db, 'restore', to), new RegExp(`${name} に戻しました[^]*一番新しい控えではないかもしれません`));
 });

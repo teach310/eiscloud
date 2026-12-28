@@ -863,7 +863,8 @@ pub fn list(to: &dyn Shelf) -> Result<List> {
     };
     Ok(List { all: store.generations.iter().rev().map(entry).collect(), damaged: store.damaged.len(), unread: store.unread.len() })
 }
-/// name を省くと、一番新しいもの。2つ目は、それより新しいのに、壊れているか読めなくて選べなかった世代の数
+/// name を省くと、一番新しいもの。2つ目は、それより新しいかもしれないのに、壊れているか読めなくて選べなかった世代の数。
+/// 何番目の世代かは一覧の中にしかなく、名前の日時は、時計がずれていたときのものかもしれないので、どれも数える
 fn pick(store: Store, name: Option<&str>) -> Result<(Generation, usize, HashMap<Id, Body>)> {
     let Store { generations, damaged, unread, bodies, .. } = store;
     if name.is_some_and(|n| unread.iter().any(|u| u == n)) || (generations.is_empty() && !unread.is_empty()) {
@@ -873,7 +874,7 @@ fn pick(store: Store, name: Option<&str>) -> Result<(Generation, usize, HashMap<
     found.map_or_else(
         || failed("no_backup"),
         |g| {
-            let newer = if name.is_some() { 0 } else { damaged.iter().chain(&unread).filter(|n| **n > g.name).count() };
+            let newer = if name.is_some() { 0 } else { damaged.len() + unread.len() };
             Ok((g, newer, bodies))
         },
     )
@@ -913,7 +914,7 @@ const NEW: &str = ".new";
 /// 戻した結果
 pub struct Restored {
     pub name: String,
-    /// これより新しいのに、壊れているか読めなくて使えなかった世代の数
+    /// これより新しいかもしれないのに、壊れているか読めなくて使えなかった世代の数
     pub newer: usize,
     pub files: usize,
     /// 控えになかったので、中身がないまま戻したファイルの数。控えを取ったときに、もうなかったものも数える

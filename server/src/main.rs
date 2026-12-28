@@ -23,6 +23,7 @@ const USAGE: &str = "使い方: eiscloud <コマンド>
   serve                                サーバーを動かす
   person add <名前> [--admin] [--id ID] 人を足す（--admin は、番号の発行と端末の管理ができる持ち主）
                                        （--id は、作り直したサーバーで、端末を全部なくした人を引き継ぐときだけ）
+  person cancel <人のID>               --id で足したのを取り消す（まだどの端末もつないでいないときだけ）
   person list                          人の一覧
   code <人のID>                        端末の登録番号を発行する（10分間、1回だけ使える）
   rebuild <名前> [--admin]             控えなしで作り直したサーバーに、前の端末から人を戻す番号を発行する（1人に1回）
@@ -131,7 +132,7 @@ fn lacking(count: usize) -> String {
     format!("取ったときに、サーバーの側で中身がないか壊れていて、入っていないファイルが {count} 個あります")
 }
 fn newer(count: usize) -> String {
-    format!("これは一番新しい控えではありません。もっと新しいものが {count} 個ありますが、壊れているか、読めませんでした")
+    format!("これは、一番新しい控えではないかもしれません。ほかに、壊れているか、読めなかったものが {count} 個あります")
 }
 fn trouble(Failed(kind): Failed) -> String {
     let why = match kind.as_str() {
@@ -239,7 +240,7 @@ fn run() -> Result<(), String> {
         }
         // 使い方が違うだけなら、何も作らない
         ["serve", ..]
-        | ["person", "add", _, ..]
+        | ["person", "add" | "cancel", _, ..]
         | ["person" | "device", "list", ..]
         | ["device", "remove", _, ..]
         | ["code" | "rebuild" | "backup" | "restore", _, ..] => {}
@@ -283,6 +284,12 @@ fn run() -> Result<(), String> {
             }
             let id = accounts::add_person(&open()?, &Real, name, args.admin, args.id.as_deref()).map_err(failed)?;
             println!("{}", id.ok_or("その ID の人は、もういます。2台目からの端末なら、code で番号を出してください")?);
+        }
+        ["person", "cancel", person, ..] => {
+            if !accounts::cancel_person(&open()?, person).map_err(failed)? {
+                return Err("取り消せません。--id で足して、まだどの端末もつないでいない人だけを取り消せます".into());
+            }
+            println!("取り消しました");
         }
         ["person", "list", ..] => {
             for p in accounts::people(&open()?).map_err(failed)? {

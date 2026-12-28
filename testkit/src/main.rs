@@ -418,6 +418,7 @@ impl Kit {
                 let c = accounts::issue_rebuild(&app.db, outside, &text(h, "name").unwrap_or_default(), admin)?;
                 return done(format!(r#"{{"code":"{}","expiresAt":{}}}"#, c.code, c.expires_at));
             }
+            "cancelPerson" => return done(accounts::cancel_person(&app.db, &person.unwrap_or_default())?.to_string()),
             "removeDevice" => {
                 return done(accounts::remove_device(&app.db, &text(h, "device").unwrap_or_default(), person.as_deref())?.to_string());
             }

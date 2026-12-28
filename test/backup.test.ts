@@ -681,6 +681,27 @@ test('上限に近いときも、残す新しい2つが本当に戻せると確�
   }
 });
 
+test('時計が進んでいたときの控えがあっても、そのあとの新しい控えが壊れているか読めなければ、そう伝える', async () => {
+  const { w, to } = await scene();
+  prepare(to);
+  w.now += 40 * DAY;
+  tool.backup(w.places(to), { new: true });
+  w.now -= 40 * DAY;
+  tool.backup(w.places(to));
+  const [newest, ahead] = tool.list(w.places(to)).names as [string, string];
+  assert.ok(newest < ahead);
+  mkdirSync(join(w.dir, 'e'));
+  const elsewhere = { path: join(w.dir, 'e/x.db'), files: join(w.dir, 'e/x.files'), to, now: w.now };
+  const lies = [{ end: `${newest}.list`, blind: true }];
+  assert.deepEqual([tool.check(w.places(to), { lies }).name, tool.check(w.places(to), { lies }).newer], [ahead, 1]);
+  writeFileSync(join(to, `${newest}.list`), 'x');
+  assert.deepEqual([tool.check(w.places(to)).name, tool.check(w.places(to)).newer], [ahead, 1]);
+  assert.equal(tool.check(w.places(to), { name: ahead }).newer, 0);
+  const r = tool.restore(elsewhere);
+  assert.deepEqual([r.error, r.name, r.newer], [null, ahead, 1]);
+  w.end();
+});
+
 test('一番新しい控えが壊れているか読めなくて、前のものを使うときは、そう伝える。欠けている数も出す', async () => {
   const { w, to, ids } = await scene();
   prepare(to);

@@ -111,6 +111,19 @@ fn insert_person(db: &Db, now: i64, id: &str, name: &str, admin: bool, secret: O
     )?;
     Ok(done > 0)
 }
+/// --id で足したのを、取り消す。まだどの端末もつないでいない人だけ。発行してある番号も使えなくする
+pub fn cancel_person(db: &Db, id: &str) -> Result<bool> {
+    db.tx(|| {
+        // 秘密は、はじめの端末がつなぐときに決まる
+        if db.run("UPDATE people SET name = '', admin = 0, waiting = 1 WHERE id = ? AND waiting = 0 AND secret IS NULL", [id])? == 0 {
+            return Ok(false);
+        }
+        db.run("DELETE FROM codes WHERE person = ?", [id])?;
+        // 家族の端末から届いたまとまりがあれば、持ち主として残す
+        db.run("DELETE FROM people WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM groups WHERE owner = ?1)", [id])?;
+        Ok(true)
+    })
+}
 /// ほかのサーバーのデータを持つ端末を受け入れるサーバーになった。作り直しを始めたときと、控えから戻したときに呼ぶ
 pub fn take_over(db: &Db) -> Result<()> {
     db.run("INSERT OR IGNORE INTO meta VALUES ('moved', 1)", [])?;
@@ -197,7 +210,10 @@ impl Desk {
                             return refused("person_taken");
                         }
                         Some(kept) => kept,
-                        // --id で足した人の、はじめの端末。前から持っている秘密があれば、それをこの人の秘密にする
+                        // --id で足した人のはじめの端末が、ID と合う秘密を持っている。引き継ぐ人ではなく、本人である。
+                        // つなぐと、引き継ぐ人に出し直した番号で、本人の「自分だけ」が見える。管理する人に決めてもらう
+                        None if claimed.as_ref().is_some_and(|s| same(&person_id(s), &person)) => return refused("person_taken"),
+                        // 前に --id で引き継いだ人なら、そのときの秘密を持っている。それをこの人の秘密にする
                         None => {
                             let secret = claimed.unwrap_or_else(|| new_secret(outside));
                             db.run("UPDATE people SET secret = ? WHERE id = ?", [&secret, &person])?;
