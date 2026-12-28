@@ -114,7 +114,7 @@ export class FileRoom {
     };
     await this.#host.writeAs(key, async (tx) => tx.put('files', row));
     try {
-      if (!(await this.#keepBody(pieceKey(row.body, 0), blob))) throw new CloudError('device_full');
+      if (!(await this.#keepBody(pieceKey(row.body, 0), blob, true))) throw new CloudError('device_full');
       await this.#host.writeAs(key, async (tx) => {
         // 待つ間に、端末から全部消したかもしれない
         if (!(await tx.get('files', k))) throw new CloudError('unregistered');
@@ -128,33 +128,36 @@ export class FileRoom {
     this.#host.emit();
     return id;
   }
-  /** 端末の置き場がいっぱいなら、サーバーから取り直せるものを、古い順に捨てる。それでも入らなければ false */
-  async #keepBody(k: string, blob: Blob): Promise<boolean> {
+  /**
+   * 端末の置き場がいっぱいなら、サーバーから取り直せるものを、古い順に捨てる。それでも入らなければ false。
+   * mine: 本人が足すもの。受け取っている最中のものも捨てる。捨てても、受け取っている呼び出しには中身を渡せる
+   */
+  async #keepBody(k: string, blob: Blob, mine: boolean): Promise<boolean> {
     for (;;) {
       try {
         await this.#host.store.bodies.put(k, blob);
         return true;
       } catch (e) {
         if (!isFull(e)) throw e;
-        if (!(await this.#evict(k))) return false;
+        if (!(await this.#evict(k, mine))) return false;
       }
     }
   }
-  async #evict(keep: string): Promise<boolean> {
+  async #evict(keep: string, mine: boolean): Promise<boolean> {
     const dropped = await this.#host.store.tx('readwrite', async (tx) => {
       const { all } = await filesInUse(tx);
+      const busy = (f: StoredFile): number => Number(this.#receiving.has(f.k));
       const [oldest] = (await tx.all('files'))
-        // このタブで受け取っている最中のものは、捨てない
-        .filter((f) => (f.state === 'here' || f.state === 'getting') && !this.#receiving.has(f.k) && !f.lost && !all.has(f.k) && !keep.startsWith(`${f.body}#`))
-        .sort((a, b) => a.at - b.at);
+        .filter((f) => (f.state === 'here' || f.state === 'getting') && (mine || !busy(f)) && !f.lost && !all.has(f.k) && !keep.startsWith(`${f.body}#`))
+        .sort((a, b) => busy(a) - busy(b) || a.at - b.at);
       if (oldest) tx.del('files', oldest.k);
       return oldest !== undefined;
     });
-    if (dropped) await this.collect();
-    return dropped;
+    // 捨てるものがなくても、記録のない中身が残っていれば、空く
+    return (await this.collect()) || dropped;
   }
-  /** どのファイルからも指されていない中身を消す */
-  async collect(): Promise<void> {
+  /** どのファイルからも指されていない中身を消す。1つでも消したら true */
+  async collect(): Promise<boolean> {
     const { bodies } = this.#host.store;
     // 先に中身の一覧を取る。逆だと、間に足されたファイルの中身を消してしまう
     const keys = await bodies.keys();
@@ -165,6 +168,7 @@ export class FileRoom {
     });
     const unused = keys.filter((k) => !used.has(k.slice(0, k.lastIndexOf('#'))));
     if (unused.length > 0) await bodies.del(unused);
+    return unused.length > 0;
   }
   /** 開いたときの片づけ */
   async tidy(): Promise<void> {
@@ -511,9 +515,15 @@ export class FileRoom {
       hashes.push(await sha256(new Uint8Array(await piece.arrayBuffer())));
       const n = pieces.push(piece) - 1;
       if (!keeping) return;
-      keeping = await this.#keepBody(pieceKey(body, n), piece);
+      keeping = await this.#keepBody(pieceKey(body, n), piece, false);
       if (!keeping) return drop();
-      await writeAs(key, async (tx) => tx.put('hashes', { k: body, list: hashes }));
+      keeping = await writeAs(key, async (tx) => {
+        // 置き場を空けるために捨てられたか、まとまりが見えなくなった。あとは残さない
+        if ((await tx.get('files', k))?.body !== body) return false;
+        tx.put('hashes', { k: body, list: hashes });
+        return true;
+      });
+      if (!keeping) return void (await this.collect());
       // 端末に置いたほうを使う。受け取った分が、メモリにたまらないように
       pieces[n] = (await store.bodies.get(pieceKey(body, n))) ?? piece;
     };
@@ -554,16 +564,17 @@ export class FileRoom {
       await drop();
       throw new CloudError('server');
     }
-    if (keeping) {
-      await writeAs(key, async (tx) => {
-        const f = await tx.get('files', k);
-        // 別のタブが、置き場を空けるために捨てただけなら、残さずに渡す。待つ間に、まとまりが見えなくなったのなら、渡さない
-        if (!f && !(await this.#host.visible(tx, group))) throw new CloudError('not_found');
+    let kept = false;
+    try {
+      kept = await writeAs(key, async (tx) => {
+        const f = keeping ? await tx.get('files', k) : undefined;
         if (f?.state === 'getting') tx.put('files', { ...f, state: 'here' });
-      }).catch(async (e: unknown) => {
-        await this.collect();
-        throw e;
+        // 端末に残せなかった。置き場が足りないだけなら渡す。待つ間に、まとまりが見えなくなったのなら、渡さない
+        if (!f && !(await this.#host.visible(tx, group))) throw new CloudError('not_found');
+        return f !== undefined;
       });
+    } finally {
+      if (!kept) await this.collect();
     }
     return new Blob(pieces);
   }
