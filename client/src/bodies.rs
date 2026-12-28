@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use sha2::{Digest, Sha256};
 
 use crate::outside::hex;
-use crate::store::private;
+use crate::protocol::PART_BYTES;
+use crate::store::{private, private_dir, private_file};
 
 /// 一度に読み書きする量
 pub(crate) const CHUNK: usize = 256 * 1024;
@@ -72,6 +73,79 @@ impl Seek for Body {
     }
 }
 
+pub(crate) fn root(hashes: &[String]) -> String {
+    hex(&Sha256::digest(hashes.concat()))
+}
+/// ファイルのハッシュ。4MB ごとの SHA-256（16進）をつなげた文字の SHA-256 で、ふつうの SHA-256 とは違う。[`crate::ItemFile`] の hash と比べられる
+#[derive(Clone)]
+pub struct FileHash {
+    part: u64,
+    size: u64,
+    now: Sha256,
+    done: Vec<String>,
+}
+impl Default for FileHash {
+    fn default() -> FileHash {
+        FileHash::with_part(PART_BYTES.unsigned_abs())
+    }
+}
+impl FileHash {
+    pub fn new() -> FileHash {
+        FileHash::default()
+    }
+    pub(crate) fn with_part(part: u64) -> FileHash {
+        FileHash { part, size: 0, now: Sha256::new(), done: Vec::new() }
+    }
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let left = self.part - self.size % self.part;
+            let (now, rest) = bytes.split_at(usize::try_from(left).unwrap_or(usize::MAX).min(bytes.len()));
+            self.now.update(now);
+            self.size += now.len() as u64;
+            if self.size.is_multiple_of(self.part) {
+                self.done.push(hex(&self.now.finalize_reset()));
+            }
+            bytes = rest;
+        }
+    }
+    /// 大きさとハッシュ
+    pub fn finish(self) -> (u64, String) {
+        (self.size, self.root())
+    }
+    /// 終わりまで読む
+    pub(crate) fn read(&mut self, from: &mut impl Read) -> io::Result<()> {
+        let mut buf = vec![0; CHUNK];
+        loop {
+            match from.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => self.update(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+    /// 部分ごとのハッシュ。最後は短くてもよい
+    pub(crate) fn parts(&self) -> Vec<String> {
+        let mut all = self.done.clone();
+        if !self.size.is_multiple_of(self.part) {
+            all.push(hex(&self.now.clone().finalize()));
+        }
+        all
+    }
+    pub(crate) fn root(&self) -> String {
+        root(&self.parts())
+    }
+}
+/// 全部を読んで、大きさとハッシュを返す。呼んだスレッドで計算する
+pub fn file_hash(mut from: impl Read) -> io::Result<(u64, String)> {
+    let mut hash = FileHash::new();
+    hash.read(&mut from)?;
+    Ok(hash.finish())
+}
+
 #[derive(Clone)]
 pub(crate) struct Bodies {
     dir: Arc<Path>,
@@ -85,6 +159,23 @@ impl Bodies {
         let file = private(&self.dir, name)?;
         let len = file.metadata()?.len();
         Ok(Writing { place: Some(self.clone()), file: Arc::new(Mutex::new(file)), len })
+    }
+    /// 同じディスクにあるファイルを、付け替えて置く
+    pub fn take(&self, from: &Path, name: &str) -> io::Result<()> {
+        private_dir(&self.dir)?;
+        let to = self.dir.join(name);
+        std::fs::rename(from, &to)?;
+        private_file(&to)?;
+        self.sync()
+    }
+    /// 置いたものを、元の場所に戻す。まだ付け替えていなければ、何もしない
+    pub fn put_back(&self, name: &str, to: &Path) {
+        // 戻せなければ、置き場の片づけで消える
+        let _ = std::fs::rename(self.dir.join(name), to);
+    }
+    /// 名前も、ディスクへ書き切る。フォルダを開けない OS では、しなくてよい
+    fn sync(&self) -> io::Result<()> {
+        File::open(&self.dir).map_or(Ok(()), |dir| dir.sync_all())
     }
     /// 大きさがちょうど size のときだけ
     pub fn read(&self, name: &str, size: u64) -> Option<Body> {
@@ -126,6 +217,11 @@ pub(crate) struct Writing {
     pub len: u64,
 }
 impl Writing {
+    /// 置き場の外の、使う側が指定したファイル
+    pub fn outside(file: File) -> io::Result<Writing> {
+        let len = file.metadata()?.len();
+        Ok(Writing { place: None, file: Arc::new(Mutex::new(file)), len })
+    }
     /// 終わりに足す。置き場が足りなければ、何も足さずに false
     pub fn push(&mut self, bytes: &[u8], limit: Option<u64>) -> io::Result<bool> {
         if let (Some(place), Some(limit)) = (&self.place, limit)
@@ -153,11 +249,10 @@ impl Writing {
     /// ディスクへ書き切る。新しく作ったファイルなら、名前も
     pub fn flush(&self, named: bool) -> io::Result<()> {
         lock(&self.file).sync_all()?;
-        // フォルダを開けない OS では、しなくてよい
-        if named && let Some(dir) = self.place.as_ref().and_then(|p| File::open(&p.dir).ok()) {
-            dir.sync_all()?;
+        match &self.place {
+            Some(place) if named => place.sync(),
+            _ => Ok(()),
         }
-        Ok(())
     }
     pub fn body(&self) -> Body {
         Body { file: self.file.clone(), from: 0, size: self.len, at: 0 }

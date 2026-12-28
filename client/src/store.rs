@@ -10,6 +10,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Params, Row, Transactio
 
 use crate::bodies::Bodies;
 use crate::error::{Code, Result};
+use crate::folder::Staging;
 use crate::json::{Raw, push_string};
 use crate::wire::Account;
 
@@ -41,6 +42,7 @@ pub struct Store {
     /// 消したものが、まだ残っている
     erasing: Cell<bool>,
     pub(crate) bodies: Bodies,
+    pub(crate) staging: Staging,
 }
 
 impl Store {
@@ -48,13 +50,14 @@ impl Store {
     pub fn open(dir: &Path) -> Result<Store> {
         let path = dir.join("cloud.db");
         private_db(dir, &path).map_err(|_| Code::Local)?;
-        Store::with(Connection::open(path)?, Some(dir.join("cloud.spare")), dir.join("bodies"))
+        Store::with(Connection::open(path)?, Some(dir.join("cloud.spare")), dir.join("bodies"), dir.join("staging"))
     }
     /// 記録を端末に残さない。ファイルの中身だけは、bodies に置く
     pub fn in_memory(bodies: PathBuf) -> Result<Store> {
-        Store::with(Connection::open_in_memory()?, None, bodies)
+        let staging = bodies.with_extension("staging");
+        Store::with(Connection::open_in_memory()?, None, bodies, staging)
     }
-    fn with(raw: Connection, spare: Option<PathBuf>, bodies: PathBuf) -> Result<Store> {
+    fn with(raw: Connection, spare: Option<PathBuf>, bodies: PathBuf, staging: PathBuf) -> Result<Store> {
         raw.set_prepared_statement_cache_capacity(96);
         raw.execute_batch("PRAGMA cache_size = -2048; PRAGMA foreign_keys = ON;")?;
         raw.busy_timeout(WAIT)?;
@@ -69,7 +72,7 @@ impl Store {
             "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;
              PRAGMA secure_delete = ON; PRAGMA journal_size_limit = 4194304;",
         )?;
-        let store = Store { raw, spare, erasing: Cell::new(false), bodies: Bodies::new(bodies) };
+        let store = Store { raw, spare, erasing: Cell::new(false), bodies: Bodies::new(bodies), staging: Staging::new(staging) };
         store.tx(|tx| match version(&tx.0.raw)? {
             0 => Ok(tx.0.raw.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {VERSION};"))?),
             VERSION => Ok(()),
@@ -161,7 +164,7 @@ impl Store {
 
 /// 本人だけのフォルダにする。なければ作る
 #[cfg(unix)]
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     use std::fs::{DirBuilder, set_permissions};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -169,11 +172,11 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 }
 /// 権限の仕組みが違う OS では、置き場所のフォルダの決まりに任せる。使う側が、本人だけのフォルダを渡す
 #[cfg(not(unix))]
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 /// 前からあるファイルを、開かずに、本人だけのものに直す
-fn private_file(_path: &Path) -> std::io::Result<()> {
+pub(crate) fn private_file(_path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     std::fs::set_permissions(_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     Ok(())
@@ -197,8 +200,8 @@ fn private_db(dir: &Path, path: &Path) -> std::io::Result<()> {
     }
 }
 /// ないときだけ、本人だけのファイルを作る
-fn create(path: &Path) -> std::io::Result<File> {
-    private_options().create_new(true).open(path)
+pub(crate) fn create(path: &Path) -> std::io::Result<File> {
+    private_options().read(true).create_new(true).open(path)
 }
 /// 作るときは、はじめから本人だけのものにする
 fn private_options() -> OpenOptions {

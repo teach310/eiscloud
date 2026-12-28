@@ -10,7 +10,7 @@ use rusqlite::{Row, params};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, Semaphore};
 
-use crate::bodies::{Body, CHUNK, Writing};
+use crate::bodies::{Body, CHUNK, Writing, root};
 use crate::cloud::{Cloud, Outcome};
 use crate::enqueue::view;
 use crate::error::{Code, Result};
@@ -56,7 +56,7 @@ pub struct FileView {
     /// サーバーに届いた量。`Receiving` なら、端末に届いた量
     pub done: i64,
     pub state: FileState,
-    /// `Full` なら、サーバーに置く場所がない。空けば送る
+    /// `Full` なら、サーバーに置く場所がない。空けば送る。`Changed` なら、足したあとで中身が書き換えられていて、もう送らない
     pub error: Option<Code>,
 }
 /// 受け取っている量と、全部の量
@@ -87,7 +87,7 @@ pub(crate) struct Files {
     /// いま送っているファイル
     active: RefCell<Option<Rc<Active>>>,
     /// 受け取り始められる残りの数
-    slots: Semaphore,
+    pub slots: Semaphore,
     receiving: RefCell<HashMap<Key, Rc<Getting>>>,
     /// 消したファイルの中身が、まだ置き場にある
     dropped: Cell<bool>,
@@ -138,9 +138,6 @@ fn status_error(status: u16) -> Code {
         507 => Code::Full,
         _ => Code::Server,
     }
-}
-fn root(hashes: &[String]) -> String {
-    hex(&Sha256::digest(hashes.concat()))
 }
 /// 受け取った中身の名前。2つの [`Cloud`] が同時に受け取っても、同じ名前に同じ中身を書くだけになる
 fn received_name(group: &str, r: &FileRef) -> String {
@@ -374,15 +371,34 @@ impl Cloud {
     }
     /// 記録から消したファイルの中身を、置き場から消す。大きいので、記録の書き込みとは分ける。できなければ、次に開いたときに消す
     pub(crate) async fn clean_up(&self) {
+        if !self.options.keep_files {
+            let _ = self.let_go();
+        }
         if self.files.dropped.take() {
             let _ = self.collect().await;
         }
+    }
+    /// 端末に残さない動きのとき、サーバーから取り直せるようになったものを消す。
+    /// 預けた直後に控えから戻ると、使う件が断られ、中身がもう一度要る。だから、使う件が入るまでは持っておく
+    fn let_go(&self) -> Result<()> {
+        let which = format!("state = 'here' AND lost IS NULL AND NOT {IN_USE}");
+        if self.store.read(|tx| tx.get(&format!("SELECT 1 FROM files WHERE {which} LIMIT 1"), [], |_| Ok(())))?.is_some()
+            && self.store.tx(|tx| tx.run(&format!("DELETE FROM files WHERE {which}"), []))? > 0
+        {
+            self.files.dropped.set(true);
+        }
+        Ok(())
     }
     pub(crate) fn dropped(&self) -> &Cell<bool> {
         &self.files.dropped
     }
     /// 開いたときの片づけ
     pub(crate) async fn tidy(&self) -> Result<()> {
+        // 片づけられなくても、ほかの片づけはする
+        let _ = away(&*self.outside, self.store.staging.sweep()).await;
+        if !self.options.keep_files {
+            self.let_go()?;
+        }
         let old = self.outside.now() - UNUSED_MS;
         self.store.tx(|tx| {
             tx.run(
@@ -414,6 +430,7 @@ impl Cloud {
                     let (size, sent, state, ask): (i64, i64, String, bool) = (r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
                     let error = match r.get::<_, Option<String>>(6)?.as_deref() {
                         Some("full") => Some(Code::Full),
+                        Some("changed") => Some(Code::Changed),
                         Some(_) => Some(Code::Server),
                         None => None,
                     };
@@ -505,7 +522,11 @@ impl Cloud {
                     self.changed();
                     break Err(e);
                 }
-                Err(e) => Some(if e.0 == Code::Full { "full" } else { "server" }),
+                Err(e) => Some(match e.0 {
+                    Code::Full => "full",
+                    Code::Changed => "changed",
+                    _ => "server",
+                }),
             };
             if let Some(error) = failure {
                 let wrote =
@@ -526,7 +547,7 @@ impl Cloud {
         // 見えなくなったものは、もう捨てるだけなので、要るかを尋ねない。要る件を、ほかの端末がまだ送り直していないだけかもしれない
         let sql = format!(
             "SELECT group_id, id, size, hash, body, resend, ask AND NOT gone AND NOT {WAITING}, lost FROM files
-             WHERE state = 'unsent' AND denied = 0 AND (resend = 1 OR {WAITING}) ORDER BY group_id, id"
+             WHERE state = 'unsent' AND denied = 0 AND error IS NOT 'changed' AND (resend = 1 OR {WAITING}) ORDER BY group_id, id"
         );
         self.write_as(key, |tx| {
             let mut next = None;
@@ -660,6 +681,11 @@ impl Cloud {
                     }
                     // 送りかけが期限で消えた、別の Cloud が同じ部分を送っている、途中で中身が壊れた
                     404 | 409 | 422 => {
+                        // 自分の側の中身が、前に計算したときと違っていないか
+                        let piece = body.slice(from, part.min(f.size - from));
+                        if reply.status == 422 && away(&*self.outside, move || piece.hash()).await?? != hashes[n] {
+                            return Err(Code::Changed.into());
+                        }
                         if reply.status == 409 {
                             self.outside.sleep(500 + (chance(&*self.outside) * 1500.0) as u64).await;
                         }
@@ -674,6 +700,9 @@ impl Cloud {
             }
             self.go_on(key, f, active).await?;
             let hash = root(&hashes);
+            if f.hash.as_ref().is_some_and(|known| *known != hash) {
+                return Err(Code::Changed.into());
+            }
             let finished = self.call("/v1/files/finish", at().text("hash", &hash).end(), Some(key)).await?;
             match finished.status {
                 200 => return self.sent(key, f, Some(&hash)).await,
@@ -815,6 +844,39 @@ impl Cloud {
     /// from には、履歴やゴミ箱で受け取った、前の版のファイルを渡す。省くと、いまの件から探す
     pub async fn open_file(&self, group: &str, id: &str, from: Option<&FileRef>, progress: Option<Progress>) -> Result<Body> {
         let me = self.me_now()?;
+        let (r, had) = self.find(&me, group, id, from).await?;
+        if let Some(body) = had {
+            return Ok(body);
+        }
+        if r.missing {
+            return Err(Code::NoFile.into());
+        }
+
+        // 同じファイルを2回開いたら、1回だけ受け取る。受け取っていた呼び出しがやめたら、待っていた1つが続ける
+        let at: Key = (group.into(), id.into());
+        let getting = self.files.receiving.borrow_mut().entry(at.clone()).or_default().clone();
+        /// 待つ人がいなくなったら、受け取っていないことにする
+        struct Leave<'a>(&'a Files, Key, Rc<Getting>);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                // 表、これ、呼び出しの手元、の3つだけなら、ほかに待つ人はいない
+                if Rc::strong_count(&self.2) <= 3 {
+                    self.0.receiving.borrow_mut().remove(&self.1);
+                }
+            }
+        }
+        let _leave = Leave(&self.files, at, getting.clone());
+        if let Some(progress) = &progress {
+            getting.watchers.borrow_mut().push(Rc::downgrade(progress));
+        }
+        let work = async || {
+            let _slot = self.files.slots.acquire().await.map_err(|_| Code::Local)?;
+            self.receive(&me, group, &r, &getting).await
+        };
+        getting.once.run(|| (), work).await
+    }
+    /// どのファイルか。端末にあれば、中身も
+    pub(crate) async fn find(&self, me: &Account, group: &str, id: &str, from: Option<&FileRef>) -> Result<(FileRef, Option<Body>)> {
         let found = self.store.read(|tx| {
             let read = |r: &Row<'_>| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?));
             let sql = format!("SELECT size, hash, gone = 0 AND state IN ('here', 'unsent'), state = 'unsent' AND {ONLY_HERE} FROM files WHERE group_id = ? AND id = ?");
@@ -847,34 +909,9 @@ impl Cloud {
         if let Some(f) = had
             && let Some(body) = self.body(&f).await?
         {
-            return Ok(body);
+            return Ok((r, Some(body)));
         }
-        if r.missing {
-            return Err(Code::NoFile.into());
-        }
-
-        // 同じファイルを2回開いたら、1回だけ受け取る。受け取っていた呼び出しがやめたら、待っていた1つが続ける
-        let at: Key = (group.into(), id.into());
-        let getting = self.files.receiving.borrow_mut().entry(at.clone()).or_default().clone();
-        /// 待つ人がいなくなったら、受け取っていないことにする
-        struct Leave<'a>(&'a Files, Key, Rc<Getting>);
-        impl Drop for Leave<'_> {
-            fn drop(&mut self) {
-                // 表、これ、呼び出しの手元、の3つだけなら、ほかに待つ人はいない
-                if Rc::strong_count(&self.2) <= 3 {
-                    self.0.receiving.borrow_mut().remove(&self.1);
-                }
-            }
-        }
-        let _leave = Leave(&self.files, at, getting.clone());
-        if let Some(progress) = &progress {
-            getting.watchers.borrow_mut().push(Rc::downgrade(progress));
-        }
-        let work = async || {
-            let _slot = self.files.slots.acquire().await.map_err(|_| Code::Local)?;
-            self.receive(&me, group, &r, &getting).await
-        };
-        getting.once.run(|| (), work).await
+        Ok((r, None))
     }
     fn received(&self, getting: &Getting, done: u64, size: u64) {
         getting.done.set(done);
@@ -925,6 +962,34 @@ impl Cloud {
         let mut done = sink.to.len;
         self.received(getting, done, size);
 
+        sink = self.pull(me, group, r, sink, &|done| self.received(getting, done, size)).await?;
+        if sink.to.len != size || root(&sink.hashes) != r.hash {
+            self.give_up(group, &r.id).await?;
+            return Err(Code::Server.into());
+        }
+        let kept = self.write_as(&me.key, |tx| {
+            if sink.to.place.is_some() {
+                tx.run(
+                    "UPDATE files SET state = 'here' WHERE group_id = ? AND id = ? AND body = ? AND state = 'getting'",
+                    [group, &r.id, &name],
+                )?;
+                let here = "SELECT 1 FROM files WHERE group_id = ? AND id = ? AND body = ?";
+                if tx.get(here, [group, &r.id, &name], |_| Ok(()))?.is_some() {
+                    return Ok(true);
+                }
+            }
+            // 端末に残せなかった。置き場が足りないだけなら渡す。待つ間に、まとまりが見えなくなったのなら、渡さない
+            if view(tx, &me.person, group)?.is_none() { Err(Code::NotFound.into()) } else { Ok(false) }
+        });
+        if !matches!(kept, Ok(true)) {
+            self.collect().await?;
+            kept?;
+        }
+        Ok(sink.to.body())
+    }
+    /// 残りを受け取って、書く。申告より多く届いたら、そこでやめる（大きさが size と合わなくなる）
+    pub(crate) async fn pull(&self, me: &Account, group: &str, r: &FileRef, mut sink: Sink, tell: &dyn Fn(u64)) -> Result<Sink> {
+        let (part, size, mut done) = (self.options.part_bytes, sink.size, sink.to.len);
         if done < size {
             let mut body = self.ask_file(me, group, r, done).await?;
             let mut buf = Vec::new();
@@ -948,35 +1013,13 @@ impl Cloud {
                 if ended {
                     break;
                 }
-                self.received(getting, done, size);
+                tell(done);
             }
             if done < size {
                 return Err(Code::Offline.into());
             }
         }
-        if done != size || root(&sink.hashes) != r.hash {
-            self.give_up(group, &r.id).await?;
-            return Err(Code::Server.into());
-        }
-        let kept = self.write_as(&me.key, |tx| {
-            if sink.to.place.is_some() {
-                tx.run(
-                    "UPDATE files SET state = 'here' WHERE group_id = ? AND id = ? AND body = ? AND state = 'getting'",
-                    [group, &r.id, &name],
-                )?;
-                let here = "SELECT 1 FROM files WHERE group_id = ? AND id = ? AND body = ?";
-                if tx.get(here, [group, &r.id, &name], |_| Ok(()))?.is_some() {
-                    return Ok(true);
-                }
-            }
-            // 端末に残せなかった。置き場が足りないだけなら渡す。待つ間に、まとまりが見えなくなったのなら、渡さない
-            if view(tx, &me.person, group)?.is_none() { Err(Code::NotFound.into()) } else { Ok(false) }
-        });
-        if !matches!(kept, Ok(true)) {
-            self.collect().await?;
-            kept?;
-        }
-        Ok(sink.to.body())
+        Ok(sink)
     }
     async fn ask_file(&self, me: &Account, group: &str, r: &FileRef, from: u64) -> Result<Box<dyn crate::outside::Incoming>> {
         let mut wait = BUSY_MS;

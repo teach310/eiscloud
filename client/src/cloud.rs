@@ -11,7 +11,7 @@ use crate::error::{Code, Error, Result, WriteError};
 use crate::files::{self, Files};
 use crate::json::Raw;
 use crate::once::{First, Once, first};
-use crate::outside::{Net, Outside, Reply, new_id};
+use crate::outside::{Net, Outside, Reply, away, new_id};
 use crate::protocol::{OPS_PER_REQUEST, PART_BYTES, SERVERS, Scope, owner_of};
 use crate::receive::Receiver;
 use crate::recover::refs;
@@ -29,10 +29,12 @@ pub struct Options {
     pub keep_bytes: Option<u64>,
     /// ファイルを分けて送る大きさ。サーバーと同じにする
     pub part_bytes: u64,
+    /// 送り終えたか、受け取ったファイルを、端末に残す。残さなければ、サーバーが預かり、使う件も入ったところで消す
+    pub keep_files: bool,
 }
 impl Default for Options {
     fn default() -> Options {
-        Options { merge_ms: 60_000, keep_bytes: None, part_bytes: PART_BYTES.unsigned_abs() }
+        Options { merge_ms: 60_000, keep_bytes: None, part_bytes: PART_BYTES.unsigned_abs(), keep_files: true }
     }
 }
 
@@ -99,6 +101,8 @@ pub struct ItemFile {
     pub id: String,
     /// まだ送っていないファイルが端末にもなければ、分からない
     pub size: Option<i64>,
+    /// 中身のハッシュ（[`crate::FileHash`]）。まだ計算していなければ、ない
+    pub hash: Option<String>,
     /// 中身がサーバーにない
     pub missing: bool,
 }
@@ -292,7 +296,8 @@ impl Cloud {
         let forgot = self.store.erase()?;
         *self.me.borrow_mut() = None;
         // ファイルの中身が消えなければ、次に開いたときに、また消す
-        let files = self.collect().await;
+        let staged = away(&*self.outside, self.store.staging.clear()).await;
+        let files = self.collect().await.and(staged?.map_err(Error::from));
         self.changed();
         Ok(if files.is_ok() { forgot } else { Forgot::Partly })
     }
@@ -731,7 +736,7 @@ fn number(json: Json, key: &str, v: Option<i64>) -> Json {
 /// 送信待ちの変更が使うファイル。大きさは、端末にあるか、前の版と同じものなら分かる
 fn stored_files(tx: &Tx<'_>, group: &str, item: &str) -> Result<Vec<ItemFile>> {
     let files = refs(tx, group, item)?.into_iter();
-    Ok(files.map(|FileRef { id, size, missing, .. }| ItemFile { id, size: Some(size), missing }).collect())
+    Ok(files.map(|FileRef { id, size, hash, missing }| ItemFile { id, size: Some(size), hash: Some(hash), missing }).collect())
 }
 /// まだ送れていない書き込み
 fn pending_item(tx: &Tx<'_>, group: &str, k: i64) -> Result<ItemView> {
@@ -742,11 +747,11 @@ fn pending_item(tx: &Tx<'_>, group: &str, k: i64) -> Result<ItemView> {
 }
 fn pending_files(tx: &Tx<'_>, group: &str, item: &str, k: i64) -> Result<Vec<ItemFile>> {
     tx.all(
-        "SELECT u.id, coalesce(f.size, r.size), f.size IS NULL AND coalesce(r.missing, 0) FROM outbox_files u
+        "SELECT u.id, coalesce(f.size, r.size), coalesce(f.hash, r.hash), f.size IS NULL AND coalesce(r.missing, 0) FROM outbox_files u
          LEFT JOIN files f ON f.group_id = ?1 AND f.id = u.id
          LEFT JOIN refs r ON r.group_id = ?1 AND r.item = ?2 AND r.id = u.id WHERE u.k = ?3 GROUP BY u.pos ORDER BY u.pos",
         params![group, item, k],
-        |r| Ok(ItemFile { id: r.get(0)?, size: r.get(1)?, missing: r.get(2)? }),
+        |r| Ok(ItemFile { id: r.get(0)?, size: r.get(1)?, hash: r.get(2)?, missing: r.get(3)? }),
     )
 }
 
