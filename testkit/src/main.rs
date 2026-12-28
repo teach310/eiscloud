@@ -17,13 +17,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use eiscloud::accounts;
 use eiscloud::app::{App, FILE_FINISH, REGISTER, Reply, file_key, tidy};
-use eiscloud::backup::{self, Home, Rules, Vault};
+use eiscloud::backup::{self, Failed, Home, Rules, Vault};
 use eiscloud::db::{Error, Outside, Real, Result};
-use eiscloud::disk::{Stopped, read_at};
+use eiscloud::disk::{Stopped, alone_now, read_at};
 use eiscloud::files::Files;
 use eiscloud::json::{Object, Raw, push_string};
 use eiscloud::seal::{Key, Keys};
-use eiscloud::shelf::{Folder, Guarded, Shelf};
+use eiscloud::shelf::{Folder, Shelf};
 use rusqlite::types::{Value, ValueRef};
 
 /// 試験の側が決める、時刻、乱数の状態（なければ本物の乱数）、ディスクの空き
@@ -106,7 +106,14 @@ fn sql(app: &App, h: &Object<'_>) -> Result<String> {
     Ok(out + "]")
 }
 
+/// http.rs の Server::tidy と同じ
 fn clean(app: &App) -> Result<()> {
+    if app.dropping()?
+        && let Some(path) = app.db.raw.path().filter(|path| !path.is_empty())
+        && alone_now(path)?.is_some()
+    {
+        app.take_over()?;
+    }
     let (gone, kept) = tidy(&app.disk, app.due()?, app.now());
     app.removed(&gone, &kept)
 }
@@ -286,14 +293,20 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
     });
     let path = text(h, "path").unwrap_or_default();
     let db = Path::new(&path);
-    let folder = |at: &Path, to: bool| {
+    let folder = |at: &Path, to: bool| -> backup::Result<Faulty<'_, '_>> {
+        // 試験では、データも控えも同じフォルダの下に置くので、重なりは見ない。それは本番の実行ファイルで試す
         let folder: Box<dyn Shelf> =
-            if to { Box::new(Guarded::new(at, Arc::default())) } else { Box::new(Folder::new(at, Arc::default())) };
-        Faulty { folder, to, trouble: &trouble }
+            if to { Box::new(backup::open(at, &[], Arc::default())?) } else { Box::new(Folder::new(at, Arc::default())) };
+        Ok(Faulty { folder, to, trouble: &trouble })
     };
-    let dir = folder(db.parent().unwrap_or(db), false);
-    let files = folder(Path::new(&text(h, "files").unwrap_or_default()), false);
-    let to = folder(Path::new(&text(h, "to").unwrap_or_default()), true);
+    let failed = |Failed(kind, strange): &Failed| format!(r#"{{"error":"{kind}","strange":{}}}"#, backup::strange_json(strange.as_ref()));
+    let at = [text(h, "files").unwrap_or_default(), text(h, "to").unwrap_or_default()];
+    // 続きをするときは、控えのフォルダを使わない
+    let opened = [(db.parent().unwrap_or(db), false), (Path::new(&at[0]), false), (Path::new(&at[1]), op != "finish")];
+    let (dir, files, to) = match opened.map(|(at, to)| folder(at, to)) {
+        [Ok(dir), Ok(files), Ok(to)] => (dir, files, to),
+        [Err(e), ..] | [_, Err(e), _] | [.., Err(e)] => return format!(r#"{{"steps":0,"result":{}}}"#, failed(&e)),
+    };
     let part = whole(h, "part").unwrap_or(1).unsigned_abs();
     let home = Home { db, dir: &dir, files: &files, part };
     let keys = Keys::new(&Key::parse(&text(h, "key").unwrap_or_default()).expect("鍵"));
@@ -316,11 +329,11 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
                 r.files,
                 r.lacking
             ),
-            Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
+            Err(e) => failed(&e),
         },
         "finish" => match backup::finish(&home) {
             Ok(()) => r#"{"error":null}"#.into(),
-            Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
+            Err(e) => failed(&e),
         },
         "check" => match backup::check(&to, name.as_deref(), true) {
             Ok(c) => format!(
@@ -335,14 +348,14 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
                 c.unread,
                 c.bad_mark
             ),
-            Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
+            Err(e) => failed(&e),
         },
         _ => match backup::list(&to) {
             Ok(l) => {
                 let names: Vec<String> = l.all.iter().map(|e| format!("\"{}\"", e.name)).collect();
                 format!(r#"{{"error":null,"names":[{}],"damaged":{},"unread":{}}}"#, names.join(","), l.damaged, l.unread)
             }
-            Err(e) => format!(r#"{{"error":"{}"}}"#, e.0),
+            Err(e) => failed(&e),
         },
     };
     let ops = trouble.borrow().count;

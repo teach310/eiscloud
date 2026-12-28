@@ -20,7 +20,7 @@ use eiscloud::key;
 use eiscloud::log::iso;
 use eiscloud::protocol::{NAME_CHARS, PART_BYTES, is_person_id};
 use eiscloud::seal::{Key, Keys};
-use eiscloud::shelf::{Folder, Guarded};
+use eiscloud::shelf::{Folder, Guarded, Odd};
 
 const USAGE: &str = "使い方: eiscloud <コマンド>
 
@@ -121,11 +121,23 @@ fn files_dir(db: &str) -> PathBuf {
 fn key_path() -> Option<PathBuf> {
     std::env::var_os("EISCLOUD_BACKUP_KEY").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
-/// 鍵を置いてはいけない場所。データの場所と、あれば控えの場所
-fn own_key(db: &str, to: Option<&Path>) -> backup::Result<Key> {
-    let (data, files) = (data_dir(db), files_dir(db));
-    let others: Vec<&Path> = [&data, &*files].into_iter().chain(to).collect();
-    key::read(key_path().as_deref(), &others)
+/// この機械で控えに使う鍵。データの場所に置いてあれば使わない
+fn own_key(db: &str) -> backup::Result<Key> {
+    key::read(key_path().as_deref(), &[&data_dir(db), &files_dir(db)])
+}
+/// この機械の鍵を、控えと同じ場所に置いていないか
+fn apart(to: &Guarded) -> backup::Result<()> {
+    match key_path().map_or(Ok(false), |key| to.holds(&key)) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(Failed::new("key_place")),
+        Err(e) => Err(Failed::new(&format!("key:{:?}", e.kind()))),
+    }
+}
+/// 控えのフォルダを、読むために開く。サーバーのない機械でも開けるように、データのフォルダは、あるときだけ比べる
+fn opened(db: &str, to: &str) -> backup::Result<Guarded> {
+    let data = [data_dir(db), files_dir(db)];
+    let data: Vec<&Path> = data.iter().map(PathBuf::as_path).filter(|dir| dir.exists()).collect();
+    backup::open(Path::new(to), &data, Arc::default())
 }
 fn data_dir(db: &str) -> PathBuf {
     Path::new(db).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).into()
@@ -172,10 +184,27 @@ fn later(name: &str, later: &str) -> String {
         "{name} は、取った順で一番新しい控えですが、日時は {later} のほうがあとです。時計がずれていたか、控えのフォルダを、だれかが変えたのかもしれません。{later} のほうを使うなら、時点に指定してください"
     )
 }
-fn trouble(Failed(kind): Failed) -> String {
+/// 控えのフォルダにあった、見慣れないもの。取り除けるように、何がどこにあるかを言う
+fn strange(odd: &Odd) -> String {
+    let kind = match odd.kind {
+        "link" => "リンク",
+        "folder" => "フォルダ",
+        "file" => "ファイル",
+        "pipe" => "名前付きパイプ",
+        _ => "控えが作らないもの",
+    };
+    format!(
+        "控えのフォルダの {} が、{kind}になっています。控えが作ったものではありません。リンクの先は読み書きせず、控えも消していません。それを取り除くか、控えのフォルダの外へ移してから、もう一度動かしてください。元のものが見つからず、控えのファイルが足りなくなったら、別の時点を選ぶか、--lacking を付けて戻せます",
+        odd.path
+    )
+}
+fn trouble(Failed(kind, odd): Failed) -> String {
+    if let Some(odd) = odd {
+        return strange(&odd);
+    }
     let why = match kind.as_str() {
-        "strange" => {
-            "控えのフォルダに、見慣れないもの（リンクや名前付きパイプなど）があります。控えが作るのは、ふつうのファイルとフォルダだけです。リンクの先は読み書きせず、控えも消していません。中を見て、覚えのないものを取り除いてください"
+        "backup_place" => {
+            "控えのフォルダが、サーバーのデータのフォルダと同じか、その中か、その外側です。サーバーのデータを消さないように、使いません。離れた場所を指定してください"
         }
         "no_backup" => "その控えはありません",
         "damaged_database" => "控えのデータベースが壊れています。別の時点を選んでください",
@@ -207,18 +236,21 @@ fn take(db: String, to: PathBuf, new: bool) -> Result<bool, String> {
     let (days, weeks) = (count("EISCLOUD_BACKUP_DAYS", "7")?, count("EISCLOUD_BACKUP_WEEKS", "4")?);
     let stall = Duration::from_secs(number("EISCLOUD_BACKUP_STALL", "600")?.max(1));
     let moved: Arc<AtomicU64> = Arc::default();
-    let failed = |kind: &str| {
+    let refused = |why: Failed| {
         let last_ok = at_home(&db, &moved, backup::last_ok);
-        Report { error: Some(kind.into()), at: Real.now(), last_ok, ..Report::default() }
+        let mut report = Report { at: Real.now(), last_ok, ..Report::default() };
+        report.fail(why);
+        report
     };
+    let failed = |kind: &str| refused(Failed::new(kind));
     let report = match hold(&format!("{db}.backup.lock"), true)? {
         None => failed("running"),
         Some(_alone) => {
             // 鍵がなければ、暗号にせずに書くことはしない
-            let keys = match own_key(&db, Some(&to)) {
+            let keys = match own_key(&db) {
                 Ok(key) => Keys::new(&key),
-                Err(Failed(kind)) => {
-                    println!("{}", failed(&kind).json());
+                Err(why) => {
+                    println!("{}", refused(why).json());
                     return Ok(false);
                 }
             };
@@ -226,10 +258,12 @@ fn take(db: String, to: PathBuf, new: bool) -> Result<bool, String> {
             let (done, wait) = channel();
             let (path, at) = (db.clone(), moved.clone());
             let work = move || {
-                let to = Guarded::new(&to, at.clone());
-                let report = at_home(&path, &at, |home| {
-                    let vault = Vault { shelf: &to, keys: &keys, part: home.part };
-                    backup::backup(home, &vault, &Rules { limit, days, weeks, new }, &Real)
+                let to = backup::open(&to, &[&data_dir(&path), &files_dir(&path)], at.clone()).and_then(|to| apart(&to).map(|()| to));
+                let report = to.map(|to| {
+                    at_home(&path, &at, |home| {
+                        let vault = Vault { shelf: &to, keys: &keys, part: home.part };
+                        backup::backup(home, &vault, &Rules { limit, days, weeks, new }, &Real)
+                    })
                 });
                 let _ = done.send(report);
             };
@@ -237,7 +271,10 @@ fn take(db: String, to: PathBuf, new: bool) -> Result<bool, String> {
             let mut seen = 0;
             loop {
                 match wait.recv_timeout(stall) {
-                    Ok(report) => break report,
+                    Ok(Ok(report)) => break report,
+                    // 置き場所が、つながっていないだけかもしれない
+                    Ok(Err(Failed(kind, _))) if kind == "backup:NotFound" && !new => break failed("not_prepared"),
+                    Ok(Err(why)) => break refused(why),
                     Err(RecvTimeoutError::Disconnected) => break failed("panic"),
                     Err(RecvTimeoutError::Timeout) => match moved.load(Ordering::Relaxed) {
                         now if now == seen => break failed("stalled"),
@@ -263,10 +300,10 @@ fn check_key(db: &str, to: &str, args: &Args) -> Result<(), String> {
     }
     .map_err(trouble)?;
     let keys = Keys::new(&key);
-    let shelf = Guarded::new(Path::new(to), Arc::default());
+    let shelf = opened(db, to).map_err(trouble)?;
     let c = backup::check(&Vault { shelf: &shelf, keys: &keys, part: PART_BYTES.unsigned_abs() }, None, false).map_err(trouble)?;
     if c.unread > 0 {
-        return Err(trouble(Failed("unread".into())));
+        return Err(trouble(Failed::new("unread")));
     }
     if c.bad_db {
         return Err(format!("鍵は合っていますが、{} のデータベースが壊れています", c.name));
@@ -277,7 +314,7 @@ fn check_key(db: &str, to: &str, args: &Args) -> Result<(), String> {
     }
     if !typed {
         println!("端末で打った鍵ではないので、確認したことは記録しません");
-    } else if own_key(db, Some(Path::new(to))).is_ok_and(|own| Keys::new(&own).id == keys.id) {
+    } else if own_key(db).is_ok_and(|own| Keys::new(&own).id == keys.id) && apart(&shelf).is_ok() {
         at_home(db, &Arc::default(), |home| backup::key_is_ok(home, &keys, Real.now())).map_err(trouble)?;
         println!("確認したことを記録しました。backup の結果の keyChecked に出ます");
     } else {
@@ -302,16 +339,20 @@ fn run() -> Result<(), String> {
     let args = parse(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())).ok_or(USAGE)?;
     let db = env("EISCLOUD_DB", "data/eiscloud.db");
     let words: Vec<&str> = args.words.iter().map(String::as_str).filter(|w| !w.is_empty()).collect();
-    let shelf = |to: &str| Guarded::new(Path::new(to), Arc::default());
-    // 控えを開ける鍵。人が渡したものか、この機械に置いてあるもの
-    let opening = |to: &str| -> Result<Keys, String> {
+    // 控えのフォルダと、それを開ける鍵。鍵は、人が渡したものか、この機械に置いてあるもの
+    let opening = |open: &dyn Fn() -> backup::Result<Guarded>| -> Result<(Guarded, Keys), String> {
         let key = match &args.key_file {
             Some(_) if args.key_stdin => return Err(USAGE.into()),
             Some(path) => key::read_file(Path::new(path)),
             None if args.key_stdin => key::ask().map(|(key, _)| key),
-            None => own_key(&db, Some(Path::new(to))),
+            None => own_key(&db),
         };
-        key.map(|k| Keys::new(&k)).map_err(trouble)
+        let keys = Keys::new(&key.map_err(trouble)?);
+        let to = open().map_err(trouble)?;
+        if args.key_file.is_none() && !args.key_stdin {
+            apart(&to).map_err(trouble)?;
+        }
+        Ok((to, keys))
     };
     const PART: u64 = PART_BYTES.unsigned_abs();
     let bad_mark = || {
@@ -320,8 +361,8 @@ fn run() -> Result<(), String> {
     // サーバーのデータを使わないもの
     match words[..] {
         ["backups", to, ..] => {
-            let keys = opening(to)?;
-            let list = backup::list(&Vault { shelf: &shelf(to), keys: &keys, part: PART }).map_err(trouble)?;
+            let (to, keys) = opening(&|| opened(&db, to))?;
+            let list = backup::list(&Vault { shelf: &to, keys: &keys, part: PART }).map_err(trouble)?;
             let names: Vec<String> = list.all.iter().map(|e| e.name.clone()).collect();
             for e in list.all {
                 let note = if e.lacking == 0 { String::new() } else { format!("\t{}", lacking(e.lacking)) };
@@ -341,8 +382,8 @@ fn run() -> Result<(), String> {
             };
         }
         ["check", to, ref name @ ..] => {
-            let keys = opening(to)?;
-            let c = backup::check(&Vault { shelf: &shelf(to), keys: &keys, part: PART }, name.first().copied(), true).map_err(trouble)?;
+            let (to, keys) = opening(&|| opened(&db, to))?;
+            let c = backup::check(&Vault { shelf: &to, keys: &keys, part: PART }, name.first().copied(), true).map_err(trouble)?;
             if c.bad_db || c.bad > 0 {
                 let db = if c.bad_db { "データベース、" } else { "" };
                 return Err(format!("{} は壊れています（{db}ファイル {} 個のうち {} 個）", c.name, c.files, c.bad));
@@ -376,7 +417,7 @@ fn run() -> Result<(), String> {
             );
             return Ok(());
         }
-        ["backup-key", "show"] => return own_key(&db, None).and_then(|k| key::show(&k)).map_err(trouble),
+        ["backup-key", "show"] => return own_key(&db).and_then(|k| key::show(&k)).map_err(trouble),
         ["backup-key", "check", to] => return check_key(&db, to, &args),
         // 使い方が違うだけなら、何も作らない
         ["serve", ..]
@@ -388,6 +429,11 @@ fn run() -> Result<(), String> {
         | ["code" | "rebuild" | "backup" | "restore", _, ..] => {}
         _ => return Err(USAGE.into()),
     }
+    // データのフォルダがまだなければ、作る前に、作ることになる場所と比べる
+    let from = match words[..] {
+        ["restore", to, ..] => Some(opening(&|| backup::open(Path::new(to), &[&data_dir(&db), &files_dir(&db)], Arc::default()))?),
+        _ => None,
+    };
     if let Some(dir) = Path::new(&db).parent().filter(|d| !d.as_os_str().is_empty()) {
         // ほかの利用者に読めない形で作る
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
@@ -396,12 +442,11 @@ fn run() -> Result<(), String> {
     // サーバーが動いている間に使ってもよいように、世代を進めない開き方をする
     let open = || Db::open(&db).map_err(failed);
 
-    if let ["restore", to, ref name @ ..] = words[..] {
-        let keys = opening(to)?;
+    if let (["restore", _, name @ ..], Some((to, keys))) = (&words[..], from) {
         let _alone =
             hold(&format!("{db}.lock"), true)?.ok_or("サーバーか、ほかの eiscloud が動いています。止めてから、もう一度動かしてください")?;
         let done = at_home(&db, &Arc::default(), |home| {
-            backup::restore(home, &Vault { shelf: &shelf(to), keys: &keys, part: PART }, name.first().copied(), args.lacking, &Real)
+            backup::restore(home, &Vault { shelf: &to, keys: &keys, part: PART }, name.first().copied(), args.lacking, &Real)
         });
         let done = done.map_err(trouble)?;
         println!("{} に戻しました（ファイル {} 個、うち中身のないもの {} 個）", done.name, done.files, done.lacking);
@@ -462,7 +507,7 @@ fn run() -> Result<(), String> {
             if files::uncounted(&base).map_err(failed)? {
                 return Err("控えから戻したあと、まだサーバーを動かしていないので、待っているファイルを数えていません。サーバーを1度動かしてから、もう一度見てください".into());
             }
-            let found = files::waiting(&base).map_err(failed)?;
+            let found = files::waiting(&base, Real.now()).map_err(failed)?;
             let Some(until) = found.until else {
                 println!("待っているファイルはありません");
                 return Ok(());
@@ -476,7 +521,7 @@ fn run() -> Result<(), String> {
                 return Err("消していません。長くつないでいない端末だけが使う件を持っていると、中身は二度と戻りません。消すなら --yes を付けてください".into());
             }
             let disk = Disk::open(&files_dir(&db)).map_err(|e| failed(e.into()))?;
-            let (gone, bytes) = files::drop_waiting(&base, &disk).map_err(failed)?;
+            let (gone, bytes) = files::drop_waiting(&base, &disk, Real.now()).map_err(failed)?;
             println!("{gone} 個、{} を消しました", size(bytes.unsigned_abs()));
         }
         ["device", "list", ..] => {

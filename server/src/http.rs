@@ -25,7 +25,7 @@ use tokio::time::{interval, sleep, timeout};
 use crate::accounts::Caller;
 use crate::app::{App, FILE_FINISH, FILE_GET, FILE_PART, REGISTER, ROUTES, Reply, file_key, tidy};
 use crate::db::{Error, Real};
-use crate::disk::{Disk, Stopped, alone, read_at};
+use crate::disk::{Disk, Stopped, alone, alone_now, read_at};
 use crate::files::{Files, Key};
 use crate::log;
 use crate::net::{Budget, Claim, Patient, counted};
@@ -59,6 +59,8 @@ struct Server {
     id: String,
     disk: Arc<Disk>,
     budget: Budget,
+    /// データベースの場所
+    db: String,
     /// 片づけは1つずつ。古い一覧で、消したあとに届き直した同じ名前のものを消さないように
     tidying: Mutex<()>,
 }
@@ -83,6 +85,14 @@ impl<T: Send + 'static> Drop for Aside<T> {
 impl Server {
     async fn tidy(&self) -> Result<(), Failed> {
         let _one = self.tidying.lock().await;
+        if self.worker.run(|app| app.dropping()).await? {
+            // 順番を取れたら、`waiting drop` は途中で止まっている。取れなければ、まだ消している
+            let db = self.db.clone();
+            let alone = blocking(move || alone_now(&db)).await?.map_err(disk_failed)?;
+            if alone.is_some() {
+                self.worker.run(|app| app.take_over()).await?;
+            }
+        }
         let (due, now) = self.worker.run(|app| Ok((app.due()?, app.now()))).await?;
         if due.is_empty() {
             return Ok(());
@@ -588,15 +598,16 @@ async fn listen(host: &str, port: u16) -> io::Result<TcpListener> {
 pub async fn run(db: String, files: Files, host: &str, port: u16, stop: impl Future<Output = ()>) -> Result<(), String> {
     let listener = listen(host, port).await.map_err(|e| format!("待ち受けられません（{:?}）", e.kind()))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let path = db.clone();
     let (worker, thread) = Worker::start(move || {
-        let _alone = alone(&db, log::waiting)?;
-        App::open(&db, files, Box::new(Real))
+        let _alone = alone(&path, log::waiting)?;
+        App::open(&path, files, Box::new(Real))
     })
     .map_err(|e| e.to_string())?;
     let worker = worker.map_err(|e| format!("データベースを開けません（{}）", e.kind()))?;
     let failed = |Failed(kind)| format!("データベースを使えません（{kind}）");
     let (disk, id) = worker.run(|app| Ok((app.disk.clone(), app.room.id().to_owned()))).await.map_err(failed)?;
-    let server = Arc::new(Server { worker, id, disk, budget: Budget::default(), tidying: Mutex::default() });
+    let server = Arc::new(Server { worker, id, disk, db, budget: Budget::default(), tidying: Mutex::default() });
     server.tidy().await.map_err(failed)?;
     log::listening(port);
 

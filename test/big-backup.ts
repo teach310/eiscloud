@@ -48,7 +48,7 @@ async function make(size: number): Promise<Made> {
   return { blob: await openAsBlob(path), hash: hash.digest('hex'), root: sha(parts) };
 }
 const seconds = (from: number): string => `${((performance.now() - from) / 1000).toFixed(1)} 秒`;
-const [db, to, other] = [join(dir, 'x.db'), join(dir, 'backup'), join(dir, 'other', 'x.db')];
+const [db, to, other] = [join(dir, 'data', 'x.db'), join(dir, 'backup'), join(dir, 'other', 'x.db')];
 mkdirSync(to);
 const person = cli(db, 'person', 'add', 'one', '--admin');
 let s = await serve(db, 0, { EISCLOUD_FREE_GB: '1' });

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
@@ -34,6 +35,12 @@ async function scene() {
 }
 /** フォルダの中の、名前と中身 */
 const contents = (dir: string): Record<string, string> => Object.fromEntries(readdirSync(dir).sort().map((n) => [n, readFileSync(join(dir, n), 'latin1')]));
+/** 下にあるファイル全部の、大きさとハッシュ */
+const everything = (dir: string): Record<string, { size: number; hash: string }> =>
+  Object.fromEntries(readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => join(e.parentPath, e.name)).sort().map((path) => {
+    const bytes = readFileSync(path);
+    return [relative(dir, path), { size: bytes.length, hash: createHash('sha256').update(bytes).digest('hex') }];
+  }));
 const isLink = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
 const lists = (to: string): string[] => readdirSync(to).filter((n) => n.endsWith('.list')).sort();
 const elsewhere = (w: World, to: string) => {
@@ -53,6 +60,7 @@ test('控えのフォルダに、リンクやパイプがあったら、たど�
   };
   const link = (target: string) => (path: string) => symlinkSync(target, path);
   const fifo = (path: string) => void execFileSync('mkfifo', [path]);
+  const newest = lists(to).at(-1)!.replace('.list', '');
   const cases: Record<string, (at: string) => void> = {
     'files を、サーバーの置き場へのリンクに（絶対の道）': replace('files', link(whole)),
     'files を、サーバーの置き場へのリンクに（相対の道）': replace('files', (path) => symlinkSync(relative(join(path, '..'), whole), path)),
@@ -67,6 +75,9 @@ test('控えのフォルダに、リンクやパイプがあったら、たど�
     '一覧を、パイプに': replace(old, fifo),
     '印を、リンクに': replace('eiscloud-backup', link(join(w.dir, 'victim'))),
     '印を、パイプに': replace('eiscloud-backup', fifo),
+    '印を、フォルダに': replace('eiscloud-backup', (path) => mkdirSync(path)),
+    '一覧を、フォルダに': replace(old, (path) => mkdirSync(path)),
+    '写しを、フォルダに': replace(`${newest}.db`, (path) => mkdirSync(path)),
   };
   writeFileSync(join(w.dir, 'victim'), 'keep');
   for (const [what, spoil] of Object.entries(cases)) {
@@ -76,16 +87,23 @@ test('控えのフォルダに、リンクやパイプがあったら、たど�
     const names = () => execFileSync('find', [at, '-printf', '%P %y %l\n'], { encoding: 'utf8' }).split('\n').sort();
     const before = process.platform === 'linux' ? names() : [];
     const r = tool.backup(w.places(at), { days: 0, weeks: 0 });
-    // フォルダに替わったファイルは、なくなったのと同じ。書こうとしたところで止まる
     assert.deepEqual([r.ok, r.saved, r.error, r.dropped], [false, false, 'strange', 0], what);
-    if (process.platform === 'linux' && !what.includes('フォルダに')) assert.deepEqual(names(), before, what);
+    // 何が、どこにあるかを言う
+    const kind = /リンク/.test(what) ? 'link' : /パイプ/.test(what) ? 'pipe' : /フォルダに/.test(what) ? 'folder' : 'file';
+    assert.equal(r.strange!.kind, kind, what);
+    assert.ok(existsSync(join(at, r.strange!.path)) || isLink(join(at, r.strange!.path)), what);
+    if (process.platform === 'linux') assert.deepEqual(names(), before, what);
     assert.deepEqual(contents(whole), originals, what);
     assert.equal(readFileSync(join(w.dir, 'victim'), 'utf8'), 'keep', what);
     // 読む側も同じ。files の下は、確認する側と戻す側が開いたときに気づく
     if (!what.includes('覚えのない') && !what.includes('書きかけ')) {
       assert.equal(tool.check(w.places(at)).error, 'strange', what);
-      assert.equal(tool.restore(elsewhere(w, at)).error, 'strange', what);
+      const back = tool.restore(elsewhere(w, at));
+      assert.deepEqual([back.error, back.strange], ['strange', r.strange], what);
     }
+    // 言われたものを取り除けば、戻せる。その中身が控えになくなった分は、--lacking で
+    rmSync(join(at, r.strange!.path), { recursive: true });
+    assert.equal(tool.restore(elsewhere(w, at), { lacking: true }).error, null, what);
   }
   // 置き場所までの道にリンクがあるのは、置いた人の指定
   symlinkSync(to, join(w.dir, 'way'));
@@ -93,10 +111,18 @@ test('控えのフォルダに、リンクやパイプがあったら、たど�
   assert.deepEqual([r.ok, r.added], [true, 1]);
   assert.equal(tool.restore(elsewhere(w, join(w.dir, 'way'))).error, null);
   // 使う人には、言葉で伝える
+  const say = () => {
+    const shown = spawnSync(BIN, ['check', to, '--key-file', KEY_FILE], { encoding: 'utf8' });
+    assert.equal(shown.status, 1);
+    return shown.stderr;
+  };
   symlinkSync(whole, join(to, 'x'));
-  const shown = spawnSync(BIN, ['check', to, '--key-file', KEY_FILE], { encoding: 'utf8' });
-  assert.equal(shown.status, 1);
-  assert.match(shown.stderr, /見慣れないもの（リンク/);
+  assert.match(say(), /控えのフォルダの x が、リンクになっています[^]*取り除く/);
+  rmSync(join(to, 'x'));
+  // 名前は、だれが付けたか分からない。画面を変える文字は、そのまま出さない
+  symlinkSync(whole, join(to, 'a\x1b[2J\n"b'));
+  assert.match(say(), /の a\\u\{1b\}\[2J\\n\\"b が、リンクに/);
+  assert.equal(tool.backup(w.places(to)).strange!.path, 'a\\u{1b}[2J\\n\\"b');
   w.end();
 });
 
@@ -139,6 +165,78 @@ test('控えを取る間のどの瞬間に、フォルダや書きかけをリ�
     }
   }
   assert.ok(swaps > steps * 3, `${swaps}`);
+  w.end();
+});
+
+test('控えや戻しの間のどの瞬間に、控えのフォルダそのものを、ほかのフォルダへのリンクに替えられても、はじめに開いたフォルダだけを使う', async () => {
+  const { w, to } = await scene();
+  // 替えられた先。データベースと、控えと同じ形の名前と、本物の印がある
+  const home = join(w.dir, 'home');
+  cpSync(to, home, { recursive: true });
+  for (const name of ['eiscloud.db', 'eiscloud.db-wal', '20200101-000000.db', '20200101-000000.list.part', `files/${'0'.repeat(32)}`]) writeFileSync(join(home, name), 'keep');
+  const before = everything(home);
+  const [place, away] = [join(w.dir, 'place'), join(w.dir, 'away')];
+  const swapping = (at: number, run: (then: { at: number; header: string }[]) => void) => {
+    cpSync(to, place, { recursive: true });
+    run([{ at, header: JSON.stringify({ op: 'swap', path: place, to: home, away }) }]);
+    assert.ok(isLink(place), `${at} 回目に替えた`);
+    assert.deepEqual(everything(home), before, `${at} 回目に`);
+    rmSync(place);
+    rmSync(away, { recursive: true });
+  };
+  const trial = join(w.dir, 'trial');
+  cpSync(to, trial, { recursive: true });
+  // 印を読む前から、片づけの終わりまで。古い世代を消す回にする
+  const { steps, dropped } = tool.backup(w.places(trial), { days: 0, weeks: 0 });
+  assert.equal(dropped, 1);
+  for (let at = 1; at <= steps; at++) {
+    swapping(at, (then) => {
+      const r = tool.backup(w.places(place), { days: 0, weeks: 0, then });
+      assert.deepEqual([r.ok, r.added, r.dropped], [true, 1, 1], `${at} 回目に`);
+      assert.deepEqual([lists(away).length, tool.check(w.places(away)).error], [2, null], '控えは、はじめに開いたほうに入る');
+    });
+  }
+  const good = elsewhere(w, to);
+  const restoring = tool.restore(good).steps;
+  for (let at = 1; at <= restoring; at++) {
+    swapping(at, (then) => {
+      const there = elsewhere(w, place);
+      assert.equal(tool.restore(there, { then }).error, null, `${at} 回目に`);
+      assert.deepEqual(contents(join(there.files, 'whole')), contents(join(good.files, 'whole')));
+    });
+  }
+  const checking = tool.check(w.places(to)).steps;
+  for (let at = 1; at <= checking; at++) {
+    swapping(at, (then) => {
+      const c = tool.check(w.places(place), { then });
+      assert.deepEqual([c.error, c.bad, c.unread], [null, 0, 0], `${at} 回目に`);
+    });
+  }
+  w.end();
+});
+
+test('控えが作る名前とちょうど同じ形でないものは、似ていても、消さず、数えない', async () => {
+  const { w, to } = await scene();
+  const hex = 'abcdef0123456789'.repeat(2);
+  const others = [
+    'x.db', 'eiscloud.db', 'old.list', 'notes.bad', 'movie.part', '20300101-000000.db-wal', '20300101-00000.db', '20300101_000000.list', 'eiscloud-backup.old',
+    'files/x.part', `files/${hex.toUpperCase()}`, `files/${hex.toUpperCase()}.part`, `files/+${hex.slice(1)}.part`, `files/${hex}.db`,
+  ];
+  for (const name of others) writeFileSync(join(to, name), 'x'.repeat(10_000));
+  // こちらは、控えの残り
+  const ours = ['20200101-000000.db', '20200101-000000.list.part', '20200101-000000.db.part', 'eiscloud-backup.part', `files/${hex}`, `files/${hex}.part`];
+  for (const name of ours) writeFileSync(join(to, name), 'x');
+  const r = tool.backup(w.places(to), { days: 0, weeks: 0 });
+  assert.deepEqual([r.ok, r.damaged, r.dropped], [true, 0, 1]);
+  for (const name of others) assert.equal(readFileSync(join(to, name), 'utf8').length, 10_000, name);
+  for (const name of ours) assert.ok(!existsSync(join(to, name)), name);
+  const size = Object.entries(everything(to)).filter(([name]) => !others.includes(name) && name !== 'eiscloud-backup').reduce((sum, [, f]) => sum + f.size, 0);
+  assert.equal(r.total, size);
+  // 上限いっぱいで場所を空けるときも、ほかの人のものは、空くものにも、使っているものにも数えない
+  w.now += DAY;
+  const next = tool.backup(w.places(to), { limit: size + 200_000, days: 0, weeks: 0 });
+  assert.deepEqual([next.ok, next.error], [true, null]);
+  for (const name of others) assert.ok(existsSync(join(to, name)), name);
   w.end();
 });
 

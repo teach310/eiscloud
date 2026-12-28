@@ -372,7 +372,8 @@ impl App {
             Finish::NotFound => Err(Reply::not_found()),
             Finish::Incomplete => Err(Reply::error(409, "incomplete")),
             Finish::Differs => Err(Reply::differs()),
-            Finish::Busy => Err(Reply::busy()),
+            // 片づけが済めば、次に終わらせに来たときに受け取れる
+            Finish::Busy => Err(Reply { tidy: true, ..Reply::busy() }),
         })
     }
     /// moved は、ディスクの上で、確認し終えたものになったか
@@ -394,12 +395,18 @@ impl App {
     pub fn sweep(&self) -> Result<()> {
         room::sweep(&self.file_desk())
     }
+    pub fn dropping(&self) -> Result<bool> {
+        self.file_desk().dropping()
+    }
+    pub fn take_over(&self) -> Result<()> {
+        self.file_desk().take_over()
+    }
     /// いますぐディスクから消すもの
     pub fn due(&self) -> Result<Vec<(bool, String)>> {
         self.file_desk().due()
     }
     pub fn waiting(&self) -> Result<Waiting> {
-        waiting(&self.db)
+        waiting(&self.db, self.now())
     }
     /// 預かっている量と、上限
     pub fn used(&self) -> Result<(i64, i64)> {

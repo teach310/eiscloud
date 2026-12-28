@@ -503,6 +503,14 @@ impl Desk<'_> {
         self.db.run("UPDATE strays SET due = 1 WHERE due = 0 AND till <= ?", [now])?;
         Ok(())
     }
+    /// `waiting drop` が、消している途中のものがあるか
+    pub fn dropping(&self) -> Result<bool> {
+        self.db.has("SELECT 1 FROM strays WHERE due = 2", [])
+    }
+    /// `waiting drop` が途中で止まっていたら、続きは、サーバーの片づけでする。もう動いていないことは、呼ぶ側が disk::alone_now で見る
+    pub fn take_over(&self) -> Result<()> {
+        self.db.run("UPDATE strays SET due = 1 WHERE due = 2", []).map(drop)
+    }
     /// いますぐディスクから消すもの。消したら removed に渡す
     pub fn due(&self) -> Result<Vec<(bool, String)>> {
         self.db.all("SELECT whole, name FROM strays WHERE due = 1 ORDER BY name", [], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -532,22 +540,38 @@ pub struct Waiting {
 pub fn uncounted(db: &Db) -> Result<bool> {
     db.has("SELECT 1 FROM meta WHERE key = 'uncounted'", [])
 }
-pub fn waiting(db: &Db) -> Result<Waiting> {
-    let row = db.get("SELECT count(*), coalesce(sum(size), 0), min(till) FROM strays WHERE whole = 1 AND due = 0", [], |r| {
-        Ok(Waiting { files: r.get(0)?, bytes: r.get(1)?, until: r.get(2)? })
-    })?;
+/// 先に尋ねられて記録に戻ったのに、まだどの版も使っていないもの。ふつうの、使われていないファイルより長く残るもの（at が先）だけ。
+/// 送り終えたばかりのファイルの at は、いまより先にならない。?1 は、いまの時刻
+const ADOPTED: &str = "done = 1 AND at > ?1 AND NOT EXISTS (SELECT 1 FROM uses WHERE file = n)";
+pub fn waiting(db: &Db, now: i64) -> Result<Waiting> {
+    let sql = format!(
+        "SELECT count(*), coalesce(sum(size), 0), min(till) FROM (
+           SELECT size, till FROM strays WHERE whole = 1 AND due = 0
+           UNION ALL SELECT size, at + ?2 FROM files WHERE {ADOPTED})"
+    );
+    let row = db.get(&sql, [now, KEEP_MS], |r| Ok(Waiting { files: r.get(0)?, bytes: r.get(1)?, until: r.get(2)? }))?;
     Ok(row.unwrap_or(Waiting { files: 0, bytes: 0, until: None }))
 }
 /// 待っているファイルを、期限より前に、人が決めて消す。サーバーが動いていてもよい。返すのは、消した数と量。
 /// 起動の突き合わせとは重ならないように、呼ぶ側が disk::alone で順番を取っておく。
 /// 1つずつ、端末にもサーバーの片づけにも取られない形（due = 2）にしてから消すので、途中で止まっても、消したものを「ある」とは言わない
-pub fn drop_waiting(db: &Db, disk: &Disk) -> Result<(i64, i64)> {
+pub fn drop_waiting(db: &Db, disk: &Disk, now: i64) -> Result<(i64, i64)> {
     let (mut files, mut bytes) = (0, 0);
-    for (name, size) in db.all("SELECT name, size FROM strays WHERE whole = 1 AND due = 0 ORDER BY name", [], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })? {
-        if db.run("UPDATE strays SET due = 2 WHERE name = ? AND due = 0", [&name])? == 0 {
-            continue; // 使う件が見つかったところ
+    // 先に見てから消すまでの間に、使う件が見つかることも、尋ねられて記録に戻ることもある。1つずつ、消す前にもう一度見る
+    let sql = format!(
+        "SELECT name, size FROM strays WHERE whole = 1 AND due = 0 UNION ALL SELECT name, size FROM files WHERE {ADOPTED} ORDER BY name"
+    );
+    for (name, size) in db.all(&sql, [now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let taken = db.tx(|| {
+            if db.run("UPDATE strays SET due = 2 WHERE name = ? AND due = 0", [&name])? > 0 {
+                return Ok(true);
+            }
+            let to = params![now, name];
+            db.run(&format!("INSERT OR REPLACE INTO strays SELECT name, 1, size, ?1, 2 FROM files WHERE name = ?2 AND {ADOPTED}"), to)?;
+            Ok(db.run(&format!("DELETE FROM files WHERE name = ?2 AND {ADOPTED}"), to)? > 0)
+        })?;
+        if !taken {
+            continue;
         }
         disk.remove(true, &name)?;
         db.run("DELETE FROM strays WHERE name = ? AND due = 2", [&name])?;

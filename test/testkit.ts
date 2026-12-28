@@ -158,8 +158,10 @@ export interface Trouble {
   /** この回のときに、動いているサーバーに頼むこと */
   then?: { at: number; header: string; body?: string }[];
 }
+/** 控えのフォルダにあった、見慣れないもの */
+export interface Strange { kind: string; path: string }
 export interface BackupReport {
-  ok: boolean; saved: boolean; error: string | null; at: string; files: number; bytes: number; added: number; addedBytes: number;
+  ok: boolean; saved: boolean; error: string | null; strange: Strange | null; at: string; files: number; bytes: number; added: number; addedBytes: number;
   checkedBytes: number; repaired: number; broken: number; damaged: number; unread: number; clock: boolean; dropped: number; total: number; lastOk: string | null; keyChecked: string | null;
 }
 /** key は、控えの鍵の文字。省くと、試験用の鍵 */
@@ -174,7 +176,7 @@ function keep<T>(op: string, places: Places, more: object): T & { steps: number 
 export const tool = {
   backup: (p: Places, more: Trouble & { new?: boolean; limit?: number; days?: number; weeks?: number } = {}) => keep<BackupReport>('backup', p, more),
   restore: (p: Places, more: Trouble & { name?: string; lacking?: boolean } = {}) =>
-    keep<{ error: string | null; name: string; newer: number; later: string | null; files: number; lacking: number }>('restore', p, more),
+    keep<{ error: string | null; strange?: Strange; name: string; newer: number; later: string | null; files: number; lacking: number }>('restore', p, more),
   finish: (p: Places, more: Trouble = {}) => keep<{ error: string | null }>('finish', p, more),
   check: (p: Places, more: Trouble & { name?: string } = {}) =>
     keep<{ error: string | null; name: string; newer: number; later: string | null; files: number; lacking: number; badDb: boolean; bad: number; unread: number; badMark: boolean }>('check', p, more),

@@ -14,13 +14,13 @@ use crate::seal::{BadKey, Key};
 const LONGEST: u64 = 1000;
 
 fn failed<T>(kind: &str) -> Result<T> {
-    Err(Failed(kind.into()))
+    Err(Failed::new(kind))
 }
 fn trouble(e: &io::Error) -> Failed {
-    Failed(format!("key:{:?}", e.kind()))
+    Failed::new(&format!("key:{:?}", e.kind()))
 }
 fn parse(text: &str) -> Result<Key> {
-    Key::parse(text).map_err(|e| Failed(if e == BadKey::Typo { "key_typo" } else { "key_shape" }.into()))
+    Key::parse(text).map_err(|e| Failed::new(if e == BadKey::Typo { "key_typo" } else { "key_shape" }))
 }
 /// まだない場所でも、あるところまでの本当の場所を調べる
 fn real(path: &Path) -> io::Result<PathBuf> {
@@ -108,7 +108,7 @@ pub fn create(path: &Path, others: &[&Path]) -> Result<()> {
         if named {
             let _ = remove_file(path);
         }
-        if e.kind() == ErrorKind::AlreadyExists { Failed("key_exists".into()) } else { trouble(&e) }
+        if e.kind() == ErrorKind::AlreadyExists { Failed::new("key_exists") } else { trouble(&e) }
     })
 }
 

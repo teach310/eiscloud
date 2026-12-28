@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
 import { Cloud } from '../src/client/index.ts';
 import { MemoryStore } from '../src/client/store.ts';
-import { BIN, KEY_FILE, children, cli, kill, serve } from './process.ts';
+import { BIN, KEY_FILE, children, cli, kill, serve, side } from './process.ts';
 import { Opener, TEST_KEY } from './sealed.ts';
 import type { BackupReport } from './testkit.ts';
 
@@ -282,4 +282,110 @@ test('待っているファイルを消している間に起動したサーバ�
     await kill(server, 'SIGTERM');
     children.delete(server);
   }
+});
+
+/** 控えのあとに届いた3つのファイルが、使う件を待っているサーバー */
+async function waitingFor(name: string) {
+  const { db, to } = await begin(name);
+  let s = await serve(db, 0, { EISCLOUD_FREE_GB: '0' });
+  const [person] = cli(db, 'person', 'list').split('\t');
+  const d = await Cloud.open({ url: `http://127.0.0.1:${s.port}`, store: new MemoryStore(), mergeMs: 0 });
+  await d.register(cli(db, 'code', person!), 'd');
+  const g = await d.write((w) => w.createGroup('notes', 'private'));
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 4; i++) {
+      assert.equal(await d.sync(), 'ok');
+      await d.sendFiles();
+    }
+  };
+  await settle();
+  assert.ok(report(db, KEY_FILE, to, '--new').ok);
+  const texts = ['one', 'two', 'three'];
+  for (const text of texts) {
+    const id = await d.addFile(g, new Blob([text]));
+    await d.write((w) => w.put(g, text, 'x', [id]));
+  }
+  await settle();
+  const base = side(db);
+  const files = texts.map((item) => base.get<{ id: string; size: number; hash: string; name: string }>(
+    'SELECT f.id, f.size, f.hash, f.name FROM uses u JOIN files f ON f.n = u.file WHERE u.item = ?', item)!);
+  const { port } = s;
+  await kill(s.child, 'SIGTERM');
+  assert.equal(run(db, KEY_FILE, ['restore', to]).code, 0);
+  s = await serve(db, port, { EISCLOUD_FREE_GB: '0' });
+  const whole = join(dir, name, 'x.files/whole');
+  assert.deepEqual(readdirSync(whole).sort(), files.map((f) => f.name).sort());
+  /** 全部の件に、中身がそろっているか */
+  const complete = async (): Promise<boolean> => {
+    const items = await d.items('notes');
+    if (items.length !== 3 || items.some((i) => i.files![0]!.missing)) return false;
+    return files.every((f) => existsSync(join(whole, f.name)));
+  };
+  return { db, base, g, person: person!, files, whole, settle, complete, s };
+}
+
+test('先に尋ねられて記録に戻った、使われていないファイルも、待っているものとして出し、消せる。使っているもの、送り終えたばかりのもの、送りかけは消さない', async () => {
+  const { db, base, g, person, files, whole, settle, complete, s } = await waitingFor('adopt');
+  // 件より先に、ファイルだけを尋ねる
+  const post = async (path: string, body: object, key?: string): Promise<Record<string, unknown>> => {
+    const headers = { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) };
+    const r = await fetch(`http://127.0.0.1:${s.port}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+    assert.equal(r.status, 200);
+    return await r.json() as Record<string, unknown>;
+  };
+  const { key } = await post('/v1/register', { code: cli(db, 'code', person), name: 'f' }) as { key: string };
+  const [one, two] = files;
+  for (const f of [one, two]) {
+    const { id, size, hash } = f!;
+    assert.equal((await post('/v1/files/begin', { group: g, id, size, hash, ask: true }, key))['done'], true);
+  }
+  // 2つ目には、使う版がある
+  base.run("INSERT INTO uses SELECT group_id, 'x', 'v', 0, id, size, hash, n FROM files WHERE name = ?", two!.name);
+  // ふつうに送り終えたが、まだ使っていないものと、送りかけ
+  const sent = randomBytes(16).toString('hex');
+  writeFileSync(join(whole, sent), 'sent');
+  base.run("INSERT INTO files (group_id, id, person, size, hash, name, done, at) VALUES (?, 'sent', ?, 4, 'h', ?, 1, ?)", g, person, sent, Date.now());
+  await post('/v1/files/begin', { group: g, id: randomBytes(16).toString('hex'), size: 9 }, key);
+
+  const seen = run(db, KEY_FILE, ['waiting']);
+  const until = new Date(Date.now() + 180 * 86_400_000).toISOString().slice(0, 10);
+  assert.ok(seen.out.includes('2 個') && seen.out.includes(until), seen.out);
+  assert.match(run(db, KEY_FILE, ['waiting', 'drop', '--yes']).out, /2 個、0.0 MB を消しました/);
+  assert.deepEqual(readdirSync(whole).sort(), [two!.name, sent].sort());
+  assert.match(run(db, KEY_FILE, ['waiting']).out, /ありません/);
+  assert.deepEqual(base.all('SELECT done, count(*) AS n FROM files GROUP BY done ORDER BY done').map((r) => ({ ...(r as object) })), [{ done: 0, n: 1 }, { done: 1, n: 2 }]);
+  assert.equal(base.get<{ n: number }>('SELECT count(*) AS n FROM strays')!.n, 0);
+  // 使う件を持つ端末が、あとからつながったら、送り直せる
+  await settle();
+  assert.equal(await complete(), true);
+  await kill(s.child, 'SIGTERM');
+});
+
+test('待っているファイルを消す途中で強制終了しても、動き続けているサーバーが続きを片づけ、送り直せる。まだ消しているなら、手を出さない', async () => {
+  const { db, base, files, whole, settle, complete, s } = await waitingFor('stuck');
+  // 消し始める前の所で、順番を取ったまま止める
+  rmSync(`${db}.waiting.lock`);
+  const block = new DatabaseSync(db, { timeout: 5000 });
+  block.exec('BEGIN IMMEDIATE');
+  const drop = spawn(BIN, ['waiting', 'drop', '--yes'], { env: env(db, KEY_FILE) });
+  children.add(drop);
+  const ended = new Promise((done) => drop.once('close', done));
+  while (!existsSync(`${db}.waiting.lock`)) await wait(1);
+  await wait(50);
+  drop.kill('SIGSTOP');
+  block.exec('ROLLBACK');
+  block.close();
+  // 1つはファイルを消したところ、もう1つは消す前。どちらも、記録は「消している途中」
+  base.run('UPDATE strays SET due = 2 WHERE name IN (?, ?)', files[0]!.name, files[1]!.name);
+  rmSync(join(whole, files[0]!.name));
+  await settle();
+  assert.equal(await complete(), false);
+  assert.equal(base.get<{ n: number }>('SELECT count(*) AS n FROM strays WHERE due = 2')!.n, 2);
+  drop.kill('SIGKILL');
+  await ended;
+  children.delete(drop);
+  await settle();
+  assert.equal(await complete(), true);
+  assert.equal(base.get<{ n: number }>('SELECT count(*) AS n FROM strays WHERE whole = 1')!.n, 0);
+  await kill(s.child, 'SIGTERM');
 });

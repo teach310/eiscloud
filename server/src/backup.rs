@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::io::{self, ErrorKind};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
@@ -11,13 +13,12 @@ use sha2::{Digest, Sha256};
 
 use crate::crypto::{hex, server_id};
 use crate::db::{self, Db, Outside, SCHEMA_VERSION};
-use crate::disk::is_name;
+use crate::json::push_string;
 use crate::log::iso;
 use crate::room;
 use crate::seal::{self, EXTRA, Keys, Kind, Label};
-use crate::shelf::{Shelf, is_strange};
+use crate::shelf::{Guarded, MARK, Made, Odd, Shelf, made, made_file, odd};
 
-const MARK: &str = "eiscloud-backup";
 const DAY: i64 = 24 * 60 * 60 * 1000;
 /// 前からあるファイルのうち、毎回読み直す割合（30 分の 1）
 const RECHECK: u64 = 30;
@@ -30,12 +31,17 @@ const LINE: u64 = 128;
 /// データベースの写しを、1回に読み書きする量
 const DB_PART: u64 = 4 * 1024 * 1024;
 
-/// 失敗の種類。中身や名前は入れない
+/// 失敗の種類と、控えのフォルダに見慣れないもの（`strange`）があったのなら、それ。サーバーの中身や名前は入れない
 #[derive(Debug, PartialEq, Eq)]
-pub struct Failed(pub String);
+pub struct Failed(pub String, pub Option<Odd>);
+impl Failed {
+    pub fn new(kind: &str) -> Failed {
+        Failed(kind.into(), None)
+    }
+}
 impl From<db::Error> for Failed {
     fn from(e: db::Error) -> Failed {
-        Failed(e.kind())
+        Failed(e.kind(), None)
     }
 }
 impl From<rusqlite::Error> for Failed {
@@ -45,23 +51,32 @@ impl From<rusqlite::Error> for Failed {
 }
 pub type Result<T> = std::result::Result<T, Failed>;
 fn failed<T>(kind: &str) -> Result<T> {
-    Err(Failed(kind.into()))
+    Err(Failed::new(kind))
 }
 /// 控えの置き場所での失敗
 fn there(e: io::Error) -> Failed {
-    if is_strange(&e) { Failed("strange".into()) } else { Failed(format!("backup:{:?}", e.kind())) }
+    match odd(&e) {
+        Some(odd) => Failed("strange".into(), Some(odd.clone())),
+        None => Failed(format!("backup:{:?}", e.kind()), None),
+    }
 }
 /// 控えの置き場所を読めなかったとき。リンクなどがあったのなら、読めなかった数に入れて進まずに、そこでやめる
 fn unread(e: io::Error) -> Result<()> {
-    if is_strange(&e) { Err(there(e)) } else { Ok(()) }
+    if odd(&e).is_some() { Err(there(e)) } else { Ok(()) }
 }
 /// サーバーの側での失敗
 fn here(e: io::Error) -> Failed {
     // 戻すときは、読む側の控えで見つけたもの
-    if is_strange(&e) {
+    if odd(&e).is_some() {
         return there(e);
     }
-    Failed(format!("server:{:?}", e.kind()))
+    Failed(format!("server:{:?}", e.kind()), None)
+}
+
+/// 控えのフォルダを開く。コマンドのはじめに1回だけ呼び、終わりまで、返したものだけを使う。
+/// data は、サーバーのデータのフォルダ。それと重なる場所は、控えのフォルダとして使わない
+pub fn open(to: &Path, data: &[&Path], moved: Arc<AtomicU64>) -> Result<Guarded> {
+    Guarded::open(to, data, moved).map_err(there)?.ok_or_else(|| Failed::new("backup_place"))
 }
 
 /// サーバーのデータの場所
@@ -269,7 +284,7 @@ fn copy(from: &Place<'_>, to: &Place<'_>) -> io::Result<Copied> {
                     return Ok(Copied::Broken);
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Copied::Gone),
-                Err(e) if is_strange(&e) => return Err(e),
+                Err(e) if odd(&e).is_some() => return Err(e),
                 Err(e) => {
                     // 本当に短く切れているのなら、何度読んでも同じ。読めなかっただけのものとは分ける
                     let short = e.kind() == ErrorKind::UnexpectedEof
@@ -385,15 +400,14 @@ struct Store {
     unread: Vec<String>,
     /// どれかの世代が使うファイル
     bodies: HashMap<Id, Body>,
-    /// いちばん上にある、名前と大きさ
+    /// いちばん上にある、控えが作る名前と、その大きさ。ほかの名前は、数えも消しもしない
     top: Vec<(String, u64)>,
 }
 impl Store {
     /// 上にあるもののうち、どの世代のものでもないもの。書きかけと、外した世代の残り
     fn leftovers(&self) -> Vec<(String, u64)> {
         let known: HashSet<String> = self.generations.iter().flat_map(|g| [format!("{}.list", g.name), format!("{}.db", g.name)]).collect();
-        let ours = |file: &str| [".list", ".db", ".bad", ".part"].iter().any(|end| file.ends_with(end));
-        self.top.iter().filter(|(file, _)| ours(file) && !known.contains(file)).cloned().collect()
+        self.top.iter().filter(|(file, _)| !known.contains(file)).cloned().collect()
     }
 }
 /// 一覧を読む。中身が違うか、写しがなければ None。読めなければ Err
@@ -429,6 +443,7 @@ fn is_whole(to: &Vault<'_>, top: &[(String, u64)], name: &str, end: &str) -> io:
 /// 開けた世代だけを generations に入れる。server が分かっていれば、別のサーバーの世代は壊れたものとして扱う
 fn read_store(to: &Vault<'_>, server: Option<&str>) -> Result<Store> {
     let mut top = to.shelf.list("").map_err(there)?;
+    top.retain(|(file, _)| made(file).is_some());
     top.sort();
     let mut out = Store { generations: Vec::new(), damaged: Vec::new(), unread: Vec::new(), bodies: HashMap::new(), top };
     for name in out.top.iter().filter_map(|(file, _)| file.strip_suffix(".list")) {
@@ -483,10 +498,10 @@ fn read_mark(to: &Vault<'_>) -> io::Result<Mark> {
 /// 確認する側と戻す側が、控えを開ける。2つ目は、印がこの鍵のもので、壊れていないか。
 /// 印が壊れていても、どれかの一覧が開ければ、鍵は合っている
 fn open_store(to: &Vault<'_>) -> Result<(Store, bool)> {
-    let mark = read_mark(to);
-    if mark.as_ref().is_err_and(is_strange) {
-        return failed("strange");
-    }
+    let mark = match read_mark(to) {
+        Err(e) if odd(&e).is_some() => return Err(there(e)),
+        mark => mark,
+    };
     let server = if let Ok(Mark::Ours(server)) = &mark { Some(server.as_str()) } else { None };
     let store = read_store(to, server)?;
     let found = !store.generations.is_empty();
@@ -546,6 +561,8 @@ pub struct Report {
     /// 控えができた
     pub saved: bool,
     pub error: Option<String>,
+    /// error が strange のとき、何がどこにあったか
+    pub strange: Option<Odd>,
     pub at: i64,
     /// 控えに載っているファイルの数と量
     pub files: usize,
@@ -575,13 +592,17 @@ pub struct Report {
     pub key_checked: Option<String>,
 }
 impl Report {
+    pub fn fail(&mut self, Failed(kind, strange): Failed) {
+        (self.error, self.strange) = (Some(kind), strange);
+    }
     pub fn json(&self) -> String {
         let text = |s: &Option<String>| s.as_ref().map_or("null".into(), |s| format!("\"{s}\""));
         format!(
-            r#"{{"event":"backup","ok":{},"saved":{},"error":{},"at":"{}","files":{},"bytes":{},"added":{},"addedBytes":{},"checkedBytes":{},"repaired":{},"broken":{},"damaged":{},"unread":{},"clock":{},"dropped":{},"total":{},"lastOk":{},"keyChecked":{}}}"#,
+            r#"{{"event":"backup","ok":{},"saved":{},"error":{},"strange":{},"at":"{}","files":{},"bytes":{},"added":{},"addedBytes":{},"checkedBytes":{},"repaired":{},"broken":{},"damaged":{},"unread":{},"clock":{},"dropped":{},"total":{},"lastOk":{},"keyChecked":{}}}"#,
             self.ok,
             self.saved,
             text(&self.error),
+            strange_json(self.strange.as_ref()),
             iso(self.at),
             self.files,
             self.bytes,
@@ -599,6 +620,15 @@ impl Report {
             text(&self.key_checked)
         )
     }
+}
+
+/// 見慣れないものの、JSON での書き方
+pub fn strange_json(odd: Option<&Odd>) -> String {
+    odd.map_or("null".into(), |odd| {
+        let mut out = format!(r#"{{"kind":"{}","path":"#, odd.kind);
+        push_string(&mut out, &odd.path);
+        out + "}"
+    })
 }
 
 /// データベースの写しと、それが使うファイル
@@ -670,8 +700,8 @@ fn snapshot(home: &Home<'_>) -> Result<Snapshot> {
 
 pub fn backup(home: &Home<'_>, to: &Vault<'_>, rules: &Rules, outside: &dyn Outside) -> Report {
     let mut r = Report { at: outside.now(), ..Report::default() };
-    if let Err(Failed(kind)) = take(home, to, rules, &mut r) {
-        r.error = Some(kind);
+    if let Err(why) = take(home, to, rules, &mut r) {
+        r.fail(why);
     }
     let _ = clean(home, COPY);
     r.ok = r.saved && r.error.is_none() && r.broken == 0 && r.damaged == 0 && r.unread == 0;
@@ -712,9 +742,7 @@ fn take(home: &Home<'_>, vault: &Vault<'_>, rules: &Rules, r: &mut Report) -> Re
         Mark::Damaged => return failed("damaged_mark"),
         Mark::None if !rules.new => return failed("not_prepared"),
         // 印だけがなくなった場所かもしれない。違う鍵の控えと混ぜない
-        Mark::None
-            if to.list("").map_err(there)?.iter().any(|(file, _)| [".list", ".bad", ".db"].iter().any(|end| file.ends_with(end))) =>
-        {
+        Mark::None if to.list("").map_err(there)?.iter().any(|(file, _)| made(file).is_some_and(|(_, kind)| kind != Made::Half)) => {
             return failed("damaged_mark");
         }
         _ => {}
@@ -858,7 +886,7 @@ fn take(home: &Home<'_>, vault: &Vault<'_>, rules: &Rules, r: &mut Report) -> Re
         at += 1000;
     }
     let name = name_of(at);
-    let Some(target) = vault.db(&name, &snap.db) else { return failed("clock") };
+    let Some(target) = vault.db(&name, &snap.db).filter(|p| made(&p.path).is_some()) else { return failed("clock") };
     match copy(&Place::open(home.dir, home.name(COPY), DB_PART, snap.db), &target).map_err(there)? {
         Copied::Done => {}
         _ => return failed("server:InvalidData"),
@@ -913,10 +941,9 @@ impl<'a> Files<'a> {
     fn read(vault: &'a Vault<'a>) -> Result<Files<'a>> {
         let mut out = Files { vault, whole: HashMap::new(), half: HashMap::new() };
         for (name, size) in vault.shelf.list("files").map_err(there)? {
-            if let Some(name) = Some(&name).filter(|n| is_name(n)).and_then(|n| unhex(n)) {
-                out.whole.insert(name, size);
-            } else if let Some(name) = name.strip_suffix(".part").and_then(unhex) {
-                out.half.insert(name, size);
+            let Some((name, half)) = made_file(&name) else { continue };
+            if let Some(name) = unhex(name) {
+                if half { &mut out.half } else { &mut out.whole }.insert(name, size);
             }
         }
         Ok(out)
@@ -1205,9 +1232,11 @@ pub fn restore(home: &Home<'_>, to: &Vault<'_>, name: Option<&str>, lacking: boo
     }
     let mut have: HashMap<Id, u64> = HashMap::new();
     for (name, size) in home.files.list("whole").map_err(here)? {
-        if let Some(id) = unhex(&name) {
+        let Some((stem, half)) = made_file(&name) else { continue };
+        let Some(id) = unhex(stem) else { continue };
+        if !half {
             have.insert(id, size);
-        } else if let Some(id) = name.strip_suffix(".part").and_then(unhex::<16>).filter(|id| !g.files.contains(id)) {
+        } else if !g.files.contains(&id) {
             home.files.remove(&format!("{}.part", in_whole(&id))).map_err(here)?;
         }
     }

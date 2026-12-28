@@ -42,16 +42,25 @@ fn sync_dir(dir: &Path) -> Result<()> {
 /// 重なると、もう消えたファイルを、一覧にあるからと「預かっている」ことにしてしまう。
 /// 返したものを捨てるか、プロセスが終わるまで、順番を持つ。強制終了でも残らない。すぐに取れなければ、wait を呼んでから待つ
 pub fn alone(db: &str, wait: impl FnOnce()) -> Result<File> {
-    let file = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(format!("{db}.waiting.lock"))?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            wait();
-            file.lock()?;
-        }
-        Err(TryLockError::Error(e)) => return Err(e),
+    if let Some(file) = alone_now(db)? {
+        return Ok(file);
     }
+    wait();
+    let file = order(db)?;
+    file.lock()?;
     Ok(file)
+}
+/// すぐに順番を取れなければ、待たずに None
+pub fn alone_now(db: &str) -> Result<Option<File>> {
+    let file = order(db)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+fn order(db: &str) -> Result<File> {
+    OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(format!("{db}.waiting.lock"))
 }
 
 /// ディスクにあるものの一覧。名前と大きさ
