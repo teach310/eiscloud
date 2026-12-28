@@ -157,10 +157,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "eiscloud-client"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "rusqlite",
+ "tokio",
+]
+
+[[package]]
 name = "eiscloud-testkit"
 version = "0.1.0"
 dependencies = [
  "eiscloud",
+ "eiscloud-client",
  "rusqlite",
 ]
 

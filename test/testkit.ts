@@ -79,6 +79,12 @@ class Pipe {
 }
 let pipe: Pipe | undefined;
 let worlds = 0;
+/** testkit/src/client.rs に頼む */
+export function askClient(op: string, header: object, body = ''): { random: number; text: string } {
+  const { status, random, text } = (pipe ??= new Pipe()).ask({ op: `client:${op}`, ...header }, Buffer.from(body));
+  if (status !== 200) throw new Error(`${op}: ${text}`);
+  return { random, text };
+}
 
 /** Rust のサーバーの中身を、HTTP を通さずに直接呼ぶ */
 export class Server {

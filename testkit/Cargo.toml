@@ -7,4 +7,5 @@ publish = false
 
 [dependencies]
 eiscloud = { path = "../server" }
+eiscloud-client = { path = "../client" }
 rusqlite = { version = "=0.44.0", default-features = false }

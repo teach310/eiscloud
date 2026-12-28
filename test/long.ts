@@ -1,4 +1,5 @@
 import { parseArgs } from 'node:util';
+import { type Engine, testing } from './harness.ts';
 import { type SimOptions, simulate, tally } from './simulate.ts';
 import { type Name, Small, type SmallOptions } from './small.ts';
 
@@ -17,9 +18,12 @@ const { values } = parseArgs({
     devices: { type: 'string' },
     start: { type: 'string' },
     scope: { type: 'string' },
+    // 端末の同期の部品に、どの版を使うか（ts、rust、mix）
+    client: { type: 'string', default: testing.client },
   },
 });
 const steps = Number(values.steps);
+testing.client = values.client as Engine;
 
 if (values.small !== undefined) {
   let failed = 0;

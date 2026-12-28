@@ -6,6 +6,7 @@ iCloud のように使える、自宅サーバー。どのサービス（ファ�
 
 - **サーバー**（`server/`、Rust）：人と端末の登録、データの保存、同期、共有、履歴とゴミ箱、ファイルの保管
 - **端末側のライブラリ**（`src/client/`、TypeScript）：ブラウザで動く。オフラインで書いた分をためて、つながったら送る
+- **端末側のライブラリの Rust 版**（`client/`）：ブラウザの外で使う。動きは TypeScript 版と同じ。作っている途中で、ファイルと本物の通信はまだない
 - **やりとりの型と上限**（`src/shared/`）：端末側が使う。サーバーの `server/src/protocol.rs` は、これと同じにする
 
 ## しくみ
@@ -203,10 +204,12 @@ npx playwright-core install chromium   # ブラウザのテストに使う
 npm run typecheck                      # TypeScript の型
 npm run check                          # Rust の書き方（cargo fmt、clippy）
 npm test                               # テスト用のビルドと、全部のテスト
+npm run test:client                    # 端末の試験を、Rust 版と、両方を混ぜた形で回す（npm test にも入っている）
 npm run test:long -- --minutes 30      # 長いランダム試験（--rewind、--backup で、控えから戻す場合だけ）
 npm run test:long -- --seed 123        # 同じ種なら、必ず同じ結果になる
 npm run test:long -- --small 4         # 小さな場面を、4手までの全部の手順で調べる（数時間）
 npm run test:long -- --small 3 --rebuild  # 控えなしの作り直しも混ぜる
+npm run test:long -- --small 3 --client rust  # Rust 版の端末で調べる（mix なら混ぜる）
 npm run test:big                       # 2GB のファイルを送り、受け取り、控えて戻し、速さとメモリを測る（空きが 7GB ほど要る）
 ```
 

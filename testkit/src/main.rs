@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+mod client;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -365,12 +367,16 @@ fn keep(kit: &mut Kit, op: &str, h: &Object<'_>) -> String {
 #[derive(Default)]
 struct Kit {
     worlds: HashMap<i64, (App, Scripted)>,
+    clients: client::Clients,
 }
 impl Kit {
     fn answer(&mut self, h: &Object<'_>, body: &[u8]) -> Result<Reply> {
         let done = |body: String| Ok(Reply::new(200, body));
         let id = whole(h, "world").unwrap_or_default();
         let op = text(h, "op").unwrap_or_default();
+        if let Some(events) = self.clients.answer(&op, h, body) {
+            return done(events);
+        }
         let set = |outside: &Scripted| {
             let random = whole(h, "random").and_then(|n| u32::try_from(n).ok());
             outside.with(|s| *s = (whole(h, "now").unwrap_or_default(), random, whole(h, "free").unwrap_or(i64::MAX)));
@@ -493,7 +499,9 @@ fn main() {
         };
         // 閉じたあとは、受け取った状態をそのまま返す
         let given = whole(&header, "random").and_then(|n| u32::try_from(n).ok());
-        let random = whole(&header, "world").and_then(|w| kit.worlds.get(&w)).map_or(given, |(_, s)| s.with(|s| s.1)).unwrap_or_default();
+        let random =
+            whole(&header, "world").and_then(|w| kit.worlds.get(&w)).map_or(kit.clients.random().or(given), |(_, s)| s.with(|s| s.1));
+        let random = random.unwrap_or_default();
         let length = u32::try_from(body.len()).expect("大きすぎる");
         for n in [status, length, random] {
             output.write_all(&n.to_le_bytes()).expect("書けない");

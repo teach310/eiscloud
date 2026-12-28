@@ -16,5 +16,7 @@
 - リクエストの処理で panic しない。`unsafe` は使わない
 - 試験のための入口は `testkit/` にだけ足す。`server/` に、試験のときだけ動く道を作らない
 - `src/client/` は、http のページでも動くようにする（`crypto.randomUUID`、`navigator.locks` は使えない）
+- `client/`（Rust の端末）は、`src/client/` と同じ動きにする。片方の決まりを変えたら両方を直し、`npm run test:client` で、同じ試験を Rust 版と、混ぜた形で回す
+- `client/` の手元の記録の形（`client/src/schema.sql`）を変えたら、`store.rs` の `VERSION` を上げ、前の形から移す。OS に固有の処理は、記録の権限のほかに入れない
 - IndexedDB のトランザクションの中で、ほかのもの（fetch など）を await しない
 - 出す前に `npm run typecheck`、`npm run check`、`npm test`。同期や共有を変えたら `npm run test:long` も回す。控えから戻したあとの決まり（`docs/design.md` の表）を変えたら、`npm run test:long -- --small 4` と `--small 3 --rebuild` も回す。ビルドとテストの並列は2まで
