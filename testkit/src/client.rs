@@ -205,6 +205,7 @@ struct Task {
 }
 struct Client {
     cloud: Rc<Cloud>,
+    store: Rc<Store>,
     script: Script,
 }
 
@@ -266,7 +267,7 @@ impl Clients {
                     keep_files: text(h, "keepFiles").as_deref() != Some("false"),
                 };
                 let store = self.stores[&whole(h, "store").unwrap_or_default()].clone();
-                let mut opening = std::pin::pin!(Cloud::open(store, Rc::new(wire), Rc::new(script.clone()), options));
+                let mut opening = std::pin::pin!(Cloud::open(store.clone(), Rc::new(wire), Rc::new(script.clone()), options));
                 let cloud = match opening.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
                     Poll::Ready(Ok(cloud)) => cloud,
                     Poll::Ready(Err(e)) => return Some(format!(r#"{{"error":"{e}"}}"#)),
@@ -274,7 +275,7 @@ impl Clients {
                 };
                 let events = self.events.clone();
                 cloud.on_change(move || events.borrow_mut().push(format!(r#"{{"t":"changed","cloud":{id}}}"#)));
-                self.clouds.insert(id, Client { cloud: Rc::new(cloud), script });
+                self.clouds.insert(id, Client { cloud: Rc::new(cloud), store, script });
                 Some(self.state(id))
             }
             // アプリが落ちたのと同じ。していたことは、その場で終わる
@@ -300,7 +301,7 @@ impl Clients {
                     let args = Raw::parse(body).and_then(Raw::object).expect("JSON");
                     script.ids.borrow_mut().extend(texts(&args, "ids").iter().map(|id| from_hex(id)));
                     let task = whole(h, "task").unwrap_or_default();
-                    let work = start(client.cloud.clone(), args, task, &self.events);
+                    let work = start(client.cloud.clone(), &client.store, args, task, &self.events);
                     let awake = Arc::new(Awake(AtomicBool::new(true)));
                     self.tasks.insert(whole(h, "task").unwrap_or_default(), Task { cloud: id, work, awake });
                 } else if let Some(call) = self.calls.borrow_mut().get_mut(&whole(h, "call").unwrap_or_default()) {
@@ -364,7 +365,7 @@ fn optional(v: Option<i64>) -> String {
 }
 
 /// 頼まれたことを始める
-fn start(cloud: Rc<Cloud>, args: Object<'_>, task: i64, events: &Events) -> Later<'static, Result<String>> {
+fn start(cloud: Rc<Cloud>, store: &Rc<Store>, args: Object<'_>, task: i64, events: &Events) -> Later<'static, Result<String>> {
     let text = |key: &str| text(&args, key).unwrap_or_default();
     let maybe = |key: &str| crate::text(&args, key);
     let (group, id, key, service) = (text("group"), text("id"), text("key"), maybe("service"));
@@ -392,24 +393,29 @@ fn start(cloud: Rc<Cloud>, args: Object<'_>, task: i64, events: &Events) -> Late
             }
             Ok(format!("[{}]", out.join(",")))
         }),
-        "item" => Box::pin(async move {
-            Ok(match cloud.item(&group, &id)? {
-                Presence::Here(i) => {
-                    // まとまりのことも付けて、TypeScript 版と同じ形にする
-                    let g = cloud.groups(&service.unwrap_or_default())?.into_iter().find(|g| g.group == group).expect("見えている");
-                    format!(r#"{{"state":"here","item":{}}}"#, item_json(&g, &i))
-                }
-                Presence::Removed { pending } => format!(r#"{{"state":"removed","pending":{pending}}}"#),
-                Presence::Unknown(why) => {
-                    let why = match why {
-                        Unknown::Hidden => "hidden",
-                        Unknown::Receiving => "receiving",
-                        Unknown::Missing => "missing",
-                    };
-                    format!(r#"{{"state":"unknown","why":"{why}"}}"#)
-                }
+        "item" => {
+            // どのサービスのまとまりか。送る前のものは、送信待ちにだけある
+            let sql = "SELECT service FROM groups WHERE k = ?1 UNION SELECT service FROM outbox WHERE group_id = ?1 LIMIT 1";
+            let service: Option<String> = store.raw.query_row(sql, [&group], |r| r.get(0)).ok();
+            Box::pin(async move {
+                Ok(match cloud.item(&group, &id)? {
+                    Presence::Here(i) => {
+                        // まとまりのことも付けて、TypeScript 版と同じ形にする
+                        let g = cloud.groups(&service.unwrap_or_default())?.into_iter().find(|g| g.group == group).expect("見えている");
+                        format!(r#"{{"state":"here","item":{}}}"#, item_json(&g, &i))
+                    }
+                    Presence::Removed { pending } => format!(r#"{{"state":"removed","pending":{pending}}}"#),
+                    Presence::Unknown(why) => {
+                        let why = match why {
+                            Unknown::Hidden => "hidden",
+                            Unknown::Receiving => "receiving",
+                            Unknown::Missing => "missing",
+                        };
+                        format!(r#"{{"state":"unknown","why":"{why}"}}"#)
+                    }
+                })
             })
-        }),
+        }
         "states" => Box::pin(async move {
             let mut out = Vec::new();
             cloud.each_state(&group, |id, ver| out.push(format!("[{},{}]", string(id), ver.map_or("null".into(), string))))?;

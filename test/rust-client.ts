@@ -279,10 +279,7 @@ export class RustCloud implements Client {
   }
   groups: Client['groups'] = (service) => this.#do('groups', { service });
   items: Client['items'] = (service, group) => this.#do('items', { service, ...(group !== undefined && { group }) });
-  item: Client['item'] = (group, id) => {
-    const [stored, made] = [this.store.rows('groups').find((g) => g['k'] === group), this.store.rows('outbox').find((p) => (p['op'] as Row)['group'] === group)];
-    return this.#do('item', { group, id, service: (stored ?? made)?.['service'] ?? '' });
-  };
+  item: Client['item'] = (group, id) => this.#do('item', { group, id });
   /** Rust 版だけにある（each_state）。件の ID と、版か、消した印なら null */
   states = (group: string): Promise<[id: string, ver: string | null][]> => this.#do('states', { group });
   pendingCount: Client['pendingCount'] = () => this.#do('pendingCount');
