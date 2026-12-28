@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { type CloudError, NotSavedError } from '../src/client/index.ts';
 import { MemoryStore } from '../src/client/store.ts';
 import type { FileRef } from '../src/shared/protocol.ts';
 import { DAY, Device, World } from './harness.ts';
-import { PART } from './testkit.ts';
+import { PART, tool } from './testkit.ts';
 
 async function family() {
   const w = new World();
@@ -1080,5 +1080,59 @@ test('送り終えたら消すはずのファイルを、また見えるよう�
   await other.sync();
   await other.cloud.sendFiles();
   assert.deepEqual([await rows(), await other.store.bodies.keys()], [[], []]);
+  w.end();
+});
+
+test('控えのあとに届き、どの端末も中身を持たないファイルは、戻してから30日以内に件を送り直せば使える。過ぎれば、件は残り「中身がない」と分かる', async () => {
+  for (const days of [29, 31]) {
+    const { w, phone, other } = await family();
+    const g = await phone.create('things', 'family');
+    await phone.sync();
+    await other.sync();
+    const saved = w.backup();
+    const id = await attach(other, g, 'a', TEXT);
+    await send(other);
+    await other.sync();
+    await phone.sync();
+    await other.cloud.forget(); // 足した端末をなくした
+    assert.deepEqual((await phone.cloud.files()).filter((f) => f.state === 'here'), []);
+    w.now += 50 * DAY;
+    w.restore(saved);
+    w.app.room.sweep();
+    w.now += days * DAY;
+    w.app.room.sweep();
+    assert.equal(onDisk(w).length, days < 30 ? 1 : 0);
+    for (let i = 0; i < 2; i++) await phone.sync();
+    const [item] = await phone.cloud.items('things');
+    assert.equal(item!.data, `name of ${id}`);
+    assert.equal(item!.files![0]!.missing, days > 30);
+    if (days < 30) assert.equal(await open(phone, g, id), TEXT);
+    w.end();
+  }
+});
+
+test('記録のないファイルが載った控えに、30日より長くたってから戻しても、起動したとたんには消えず、送り直された件が使える', async () => {
+  const { w, phone, other } = await family();
+  const g = await phone.create('things', 'family');
+  await phone.sync();
+  await other.sync();
+  const before = w.backup();
+  const id = await attach(other, g, 'a', TEXT);
+  await send(other);
+  await other.sync();
+  await phone.sync();
+  await other.cloud.forget();
+  w.restore(before);
+  const to = join(w.dir, 'to');
+  mkdirSync(to);
+  assert.equal(tool.backup(w.places(to), { new: true }).ok, true); // ファイルは、記録のないまま載っている
+  w.now += 40 * DAY;
+  w.app.close();
+  assert.equal(tool.restore(w.places(to)).error, null);
+  w.reopen();
+  w.app.room.sweep();
+  for (let i = 0; i < 2; i++) await phone.sync();
+  assert.equal((await phone.cloud.items('things'))[0]!.files![0]!.missing, false);
+  assert.equal(await open(phone, g, id), TEXT);
   w.end();
 });

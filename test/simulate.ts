@@ -129,6 +129,9 @@ class Simulation {
   readonly outOfOrder: string[] = [];
   /** ファイルの置き場所まで、控えの時点に戻したことがある */
   lostDisk = false;
+  /** 最後に控えから戻した時刻と、そのあと30日のうちに使う版が届かず、期限で消えてよいファイルの、ディスクでの名前 */
+  restoredAt = Infinity;
+  readonly expired = new Set<string>();
 
   constructor(seed: number, opts: SimOptions, w: World) {
     this.opts = opts;
@@ -247,7 +250,7 @@ class Simulation {
     if (r.chance(0.3)) {
       // 控えが、消した印や履歴の期限より古くなる
       w.now += r.int(60) * DAY;
-      w.app.room.sweep();
+      this.sweep();
       if (r.chance(0.5)) await this.go(r.int(15));
     }
     const still = r.chance(0.3);
@@ -293,7 +296,7 @@ class Simulation {
         if (groups.get(g) === 'private 0' && now.get(g)?.startsWith('family')) continue;
         // 書き直されて消え、履歴も期限で消えたあとに、長くつながらなかった端末から生き返っていた版。
         // 控えの履歴には「見て書き直された版」として残っているので、控えのとおりになる
-        if (over.has(`${at} ${data}`)) {
+        if (after.get(at) !== data && over.has(`${at} ${data}`)) {
           assert.ok(w.app.db.get('SELECT 1 FROM versions WHERE group_id = ? AND id = ? AND data = ?', g, at.split('/')[1]!, data), `${at} が履歴にない`);
           continue;
         }
@@ -330,6 +333,7 @@ class Simulation {
     assert.equal(tool.finish(w.places(to)).error, null);
     assert.equal(tool.restore(w.places(to), { name }).error, null);
     w.reopen();
+    this.restoredAt = w.now;
   }
 
   live(): Map<string, string> {
@@ -593,6 +597,17 @@ class Simulation {
       assert.equal(results[0]!.status, 'no_file', '見えないファイルを、自分の件に付けられた');
     }
   }
+  /** 控えに記録のないファイルは、戻した日から30日だけ残る（docs/design.md の「片づける」） */
+  sweep(): void {
+    const { w } = this;
+    if (w.now - this.restoredAt >= 30 * DAY) for (const { name } of w.app.db.all<{ name: string }>('SELECT name FROM strays WHERE whole = 1 AND at <= ?', w.now - 30 * DAY)) this.expired.add(name);
+    w.app.room.sweep();
+  }
+  /** 期限で消えてよいものか。名前は server/src/files.rs の whole_name と同じ */
+  mayExpire(u: { group: string; id: string; size: number; hash: string }): boolean {
+    const people = this.w.app.db.all<{ id: string }>('SELECT id FROM people');
+    return people.some((p) => this.expired.has(createHash('sha256').update([u.group, p.id, u.id, u.size, u.hash].join('\n')).digest('hex').slice(0, 32)));
+  }
   /** 記録とディスクが、いつも合っている。使っている量は、上限を超えない */
   checkDisk(): void {
     const { db } = this.w.app;
@@ -633,15 +648,16 @@ class Simulation {
       for (const i of await flat(SERVICES.map((s) => d.cloud.items(s)))) {
         assert.deepEqual((i.files ?? []).map((f) => f.id), this.uses.get(`${i.group} ${String(i.data)}`) ?? [], '件の使うファイルが違う');
         for (const f of i.files ?? []) {
-          if (f.missing) assert.ok(this.lostDisk && !holders.has(f.id), `${f.id} の中身を持つ端末があるのに、サーバーにない`);
+          const row = this.w.app.db.get<{ group: string; id: string; size: number; hash: string }>('SELECT group_id AS "group", id, size, hash FROM uses WHERE group_id = ? AND id = ? AND file IS NULL', i.group, f.id);
+          if (f.missing) assert.ok((this.lostDisk || (row !== undefined && this.mayExpire(row))) && !holders.has(f.id), `${f.id} の中身を持つ端末があるのに、サーバーにない`);
           else assert.ok(await this.open(d, i.group, f.id), `${f.id} を開けない`);
         }
       }
       d.fault = fault;
     }
-    // 履歴とゴミ箱の版のファイルも、預かったなら取り出せる（中身がないのは、置き場所ごと戻したときだけ）
-    const missing = this.w.app.db.all('SELECT 1 FROM uses WHERE file IS NULL');
-    if (!this.lostDisk) assert.deepEqual(missing, []);
+    // 履歴とゴミ箱の版のファイルも、預かったなら取り出せる（中身がないのは、置き場所ごと戻したときと、戻してから30日たったものだけ）
+    const missing = this.w.app.db.all<{ group: string; id: string; size: number; hash: string }>('SELECT group_id AS "group", id, size, hash FROM uses WHERE file IS NULL');
+    if (!this.lostDisk) assert.deepEqual(missing.filter((u) => !this.mayExpire(u)), []);
   }
 
   faults(kinds: Fault[]): void {
@@ -861,7 +877,7 @@ class Simulation {
       this.reopenServer();
     } else if (this.opts.longGaps && roll < 89) {
       w.now += r.int(45) * DAY;
-      w.app.room.sweep();
+      this.sweep();
     } else {
       const tab = this.screens.find((x) => x !== d && x.store === d.store);
       if (tab) tab.offline = d.offline;
