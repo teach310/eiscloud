@@ -62,8 +62,8 @@ class SmallStore extends MemoryStore {
 const ownerOf = (group: string): string => group.split('.')[0]!;
 const flat = <T>(lists: Promise<T[]>[]): Promise<T[]> => Promise.all(lists).then((l) => l.flat());
 
-/** 「消した件に生き返った版が、控えの版に負けて履歴に入ってよい」と認めた回数 */
-export const tally = { eased: 0 };
+/** eased は、「消した件に生き返った版が、控えの版に負けて履歴に入ってよい」と認めた回数。resumed は、ファイルの送りかけを残したまま、サーバーを起動し直した回数 */
+export const tally = { eased: 0, resumed: 0 };
 
 class Simulation {
   readonly opts: SimOptions;
@@ -415,6 +415,8 @@ class Simulation {
   reopenServer(limits: World['limits'] = this.w.limits): void {
     this.w.limits = limits;
     this.w.restore(this.w.backup());
+    // 起動し直しただけなら、届いた部分の記録は残り、端末は続きから送る
+    if (this.w.app.db.get('SELECT 1 FROM parts')) tally.resumed++;
   }
   /** ファイルの置き場所も写しておく。戻すときに使うかは、そのとき決める */
   backup(): { db: string; files: string } {
@@ -430,6 +432,8 @@ class Simulation {
       cpSync(files, this.w.files, { recursive: true, preserveTimestamps: true });
     }
     this.w.restore(db);
+    // 本番の戻すコマンド（server の room::restored）と同じく、送りかけは、はじめから送ってもらう。ディスクの送りかけは、別の時点のものかもしれない
+    this.w.app.db.run('DELETE FROM parts');
   }
 
   // ---- ファイル ----

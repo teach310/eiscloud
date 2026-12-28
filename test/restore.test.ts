@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { copyFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { LIMITS } from '../src/shared/protocol.ts';
 import { DAY, type Device, MIN, World } from './harness.ts';
@@ -1142,8 +1141,7 @@ test('戻す前にいまの版だったものは、だれも書いていなけ�
     const before = await phone.view();
     assert.equal(before[`${g}/x`], 'latest');
     for (let times = 0; times < 2; times++) {
-      copyFileSync(saved, `${saved}-${times}`); // 控えのファイルは、戻すとそのまま使われる
-      w.restore(`${saved}-${times}`);
+      w.restore(saved);
       w.now += 10 * MIN;
       await settle(...(first === '家族' ? [other, phone, mac] : [phone, mac, other]));
       assert.deepEqual(await phone.view(), before, `${name} ${times + 1}回`);

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Cloud, type CloudOptions } from '../src/client/index.ts';
@@ -85,9 +85,17 @@ export class World implements Outside {
     this.app.db.exec(`VACUUM INTO '${to}'`);
     return to;
   }
+  /** restore が写したもののうち、いま使っているもの */
+  #copy = '';
+  /** 写してから開く。そのまま開くと、動いている間に控えが書き換わり、同じ控えにもう一度戻せない */
   restore(from: string): void {
     this.app.close();
-    this.app = this.#open(from);
+    const [old, to] = [this.#copy, this.file()];
+    copyFileSync(from, to);
+    // 大きなデータベースに何度も戻す試験で、置き場をいっぱいにしない
+    if (old) for (const end of ['', '-wal', '-shm']) rmSync(old + end, { force: true });
+    this.#copy = to;
+    this.app = this.#open(to);
     // 戻すコマンド（server の room::restored）と同じく、ほかのサーバーのデータを持つ端末も受け入れる
     this.app.db.run("INSERT OR IGNORE INTO meta VALUES ('moved', 1)");
   }
