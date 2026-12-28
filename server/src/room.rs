@@ -12,8 +12,8 @@ use crate::db::{Db, Error, Outside, Result};
 use crate::files::{Desk, Key, Use, save_uses, write_uses};
 use crate::json::{Object, Raw, length};
 use crate::protocol::{
-    CANCELS, DATA_BYTES, DATA_DEPTH, FILES, KEEP_MS, MAX_SAFE, PAGE_BYTES, PAGE_ROWS, SHOWN, Scope, Status, is_file_id, is_group_id,
-    is_hash, is_item_id, is_service, owner_of,
+    CANCELS, DATA_BYTES, DATA_DEPTH, FILES, KEEP_MS, MAX_SAFE, PAGE_BYTES, PAGE_ROWS, SHOWN, Scope, Status, WAIT_MS, is_file_id,
+    is_group_id, is_hash, is_item_id, is_service, owner_of,
 };
 
 /// 受け取り済みの印を残す長さ。端末の最後の送信分は、これを過ぎても消さない
@@ -1288,13 +1288,17 @@ fn close_page(out: &mut String, next: Option<i64>) {
 pub fn restored(db: &Db, now: i64) -> Result<()> {
     db.tx(|| {
         db.run("UPDATE versions SET kept_at = ?", [now])?;
-        db.run("UPDATE files SET at = ?", [now])?;
-        db.run("UPDATE strays SET at = ?", [now])?;
+        // 待っていたものを先に尋ねられて記録に戻したファイルは、先の時刻になっている。縮めない
+        db.run("UPDATE files SET at = max(?1, min(at, ?2))", [now, now + WAIT_MS - KEEP_MS])?;
+        // 「すぐ消す」の途中だったものも、控えのあとで使われていたかもしれない
+        db.run("UPDATE strays SET till = ?, due = 0 WHERE whole = 1", [now + WAIT_MS])?;
         db.run("UPDATE ops SET at = ?", [now])?;
         // 送りかけは、控えに入れていない。ディスクに同じ名前のものがあっても、どの部分が書けているかは分からないので、はじめから送ってもらう
         db.run("DELETE FROM parts", [])?;
         // 作り直したあとで控えが見つかったのなら、端末は、作り直したサーバーの印を持っている
         take_over(db)?;
+        // 記録のないファイルは、起動のときに数える
+        db.run("INSERT OR IGNORE INTO meta VALUES ('uncounted', 1)", [])?;
         // 控えのあとに使った番号が、また使えるようにならないように
         db.run("DELETE FROM codes", [])?;
         // 時計が遅れていると、控えのあとに配った番号を、もう一度配ってしまう

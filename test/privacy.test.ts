@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { copyFileSync } from 'node:fs';
 import { test } from 'node:test';
 import type { CloudError } from '../src/client/index.ts';
 import { LIMITS, type Op } from '../src/shared/protocol.ts';
@@ -817,13 +816,9 @@ async function repliesWith(size: number | null, recover = false): Promise<string
   await phone.sync();
   await other.sync();
   const token = (await other.store.tx('readonly', (tx) => tx.get('meta', 'token')))!.v;
-  let turn = 0;
   if (recover) for (const rev of [1, old.rev, w.app.db.get<{ n: number }>('SELECT max(seq) AS n FROM items')!.n, Number(String(token).split(':')[2]), 9e15]) for (const born of new Set([1, rev])) for (const ver of [old.ver, 'made-up']) for (const stamp of [1, w.now]) {
     for (const deleted of [false, true]) for (const group of [unseen, shared]) {
-      // 控えのファイルは、戻すとそのまま使われる。開いているファイルの上には写さない（前の回の続きが混ざる）
-      const now = `${saved}-${turn++ % 2}`;
-      copyFileSync(saved, now);
-      w.restore(now);
+      w.restore(saved);
       const items = ['a', 'b', 'c', 'new', 'hidden', 'hidden2', 'nothing'].map((id) => ({
         group, id, deleted, data: deleted ? null : 1, ver: ver === old.ver ? ver : `${ver}-${id}`, was: deleted ? old.ver : null, stamp, rev, born, scope: 'family',
       }));
@@ -948,8 +943,7 @@ test('控えのあとの「自分だけ」の間に、書き直してから消�
     await phone.sync();
     const from = w.replies.length;
     for (let i = 0; i < times; i++) {
-      copyFileSync(saved, `${saved}-${i}`);
-      w.restore(`${saved}-${i}`);
+      w.restore(saved);
       w.now += 10 * MIN;
       other.offline = false;
       await settle(...(first === '家族' ? [other, phone] : [phone, other]));

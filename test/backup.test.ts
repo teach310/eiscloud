@@ -4,9 +4,13 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { DAY, Device, World } from './harness.ts';
-import { type BackupReport, tool } from './testkit.ts';
+import { Opener, rootOf } from './sealed.ts';
+import { type BackupReport, PART, tool } from './testkit.ts';
 
 const LONG = '長い中身'.repeat(9);
+const opener = new Opener();
+/** 控えの中のファイルを、別に書いた開け方で開ける */
+const opened = (path: string, name: string, text: string): string => opener.open('file', Buffer.from(name, 'hex'), rootOf(Buffer.from(text), PART), PART, readFileSync(path)).toString();
 
 interface Scene { w: World; to: string; one: Device; two: Device; g: string; ids: string[] }
 /** 2人の端末と、件、ファイル、前の版、ゴミ箱、送りかけのあるサーバー */
@@ -120,7 +124,7 @@ test('2回目からは、増えた分だけを写す。日ごとと週ごとに�
   // 期限で消えたファイルは、使う世代がなくなったら、控えからも消える
   assert.equal(readdirSync(join(to, 'files')).length, 3);
   assert.ok(ids.length === 3);
-  for (const name of tool.list(w.places(to)).names) assert.deepEqual({ ...tool.check(w.places(to), { name }), steps: 0 }, { error: null, name, newer: 0, files: 3, lacking: 0, badDb: false, bad: 0, unread: 0, steps: 0 });
+  for (const name of tool.list(w.places(to)).names) assert.deepEqual({ ...tool.check(w.places(to), { name }), steps: 0 }, { error: null, name, newer: 0, later: null, files: 3, lacking: 0, badDb: false, bad: 0, unread: 0, badMark: false, steps: 0 });
   w.end();
 });
 
@@ -253,7 +257,7 @@ test('前からあるファイルを順に読み直し、壊れていれば取�
   prepare(to);
   good(tool.backup(w.places(to), { new: true }));
   const [big] = w.app.db.all<{ name: string }>('SELECT name FROM files WHERE id = ?', ids[1]!);
-  const [here, there] = [join(w.dir, 'files/whole', big!.name), join(to, 'files', big!.name)];
+  const [here, there] = [join(w.dir, 'files/whole', big!.name), join(to, 'files', opener.name(big!.name))];
   const spoil = (path: string): void => {
     const bytes = readFileSync(path);
     bytes[bytes.length - 1]! ^= 1;
@@ -264,7 +268,7 @@ test('前からあるファイルを順に読み直し、壊れていれば取�
   spoil(there);
   const fixed = some();
   assert.deepEqual([fixed.filter((r) => r.repaired === 1).length, fixed.every((r) => r.ok)], [1, true]);
-  assert.equal(readFileSync(there, 'utf8'), LONG);
+  assert.equal(opened(there, big!.name, LONG), LONG);
   // 控えからなくなっていても同じ
   rmSync(there);
   assert.equal(good(some(1)[0]!).added, 1);
@@ -275,7 +279,7 @@ test('前からあるファイルを順に読み直し、壊れていれば取�
   const bad = found.filter((r) => !r.ok);
   assert.ok(bad.length >= 1 && bad.every((r) => r.saved && r.broken === 1), JSON.stringify(found));
   assert.ok(bad.every((r) => Date.parse(r.lastOk!) >= lastGood && r.lastOk !== r.at));
-  assert.equal(readFileSync(there, 'utf8'), LONG);
+  assert.equal(opened(there, big!.name, LONG), LONG);
   restoreElsewhere(w, to);
   // サーバーの側にしかなく、それが壊れていたら、控えには入れない
   rmSync(there);
@@ -409,8 +413,10 @@ test('控えの側が壊れていたら、戻さない。サーバーに良い�
   prepare(to);
   good(tool.backup(w.places(to), { new: true }));
   const [big] = w.app.db.all<{ name: string }>('SELECT name FROM files WHERE id = ?', ids[1]!);
-  const there = join(to, 'files', big!.name);
-  writeFileSync(there, LONG.replace('長', '短'));
+  const there = join(to, 'files', opener.name(big!.name));
+  const spoiled = readFileSync(there);
+  spoiled[100]! ^= 1;
+  writeFileSync(there, spoiled);
   assert.equal(tool.check(w.places(to)).bad, 1);
   const elsewhere = { path: join(w.dir, 'e/x.db'), files: join(w.dir, 'e/x.files'), to, now: w.now };
   mkdirSync(join(w.dir, 'e'));
@@ -734,7 +740,7 @@ test('一番新しい控えが壊れているか読めなくて、前のもの�
   // 控えを取ったときに、サーバーの側で中身がなかった
   const [big] = w.app.db.all<{ name: string }>('SELECT name FROM files WHERE id = ?', ids[1]!);
   rmSync(join(w.dir, 'files/whole', big!.name));
-  rmSync(join(to, 'files', big!.name));
+  rmSync(join(to, 'files', opener.name(big!.name)));
   w.now += DAY;
   const lacking = tool.backup(w.places(to));
   assert.deepEqual([lacking.ok, lacking.saved, lacking.broken, lacking.files], [false, true, 1, 2]);
@@ -781,4 +787,43 @@ test('時計が1度おかしくなっても、日ごとと週ごとの控えは�
     assert.ok(names.length > 7, `${names.join()}`);
     w.end();
   }
+});
+
+test('消した件に、書き直す前の版が生き返ったあと、消す前の控えに戻すと、控えの版がいまの版になり、生き返った版はファイルごと履歴から戻せる', async () => {
+  const w = new World();
+  w.restore(w.backup());
+  const [first, to] = [join(w.dir, 'first'), join(w.dir, 'to')];
+  mkdirSync(first);
+  mkdirSync(to);
+  const p = w.person('one');
+  const [phone, old] = [await w.device(p), await w.device(p)];
+  const back = (at: string) => { const places = w.places(at); w.app.close(); assert.equal(tool.restore(places).error, null); w.reopen(); };
+  const g = await phone.create('notes', 'private');
+  await all(phone);
+  assert.ok(tool.backup(w.places(first), { new: true }).ok);
+  const id = await phone.cloud.addFile(g, new Blob(['Aのファイル']));
+  await phone.cloud.write((x) => x.put(g, 'a', 'A', [id]));
+  await all(phone, old);
+  const born = () => w.app.db.get<{ data: string; born: number }>('SELECT data, born FROM items');
+  const made = born();
+  await phone.put(g, 'a', 'B');
+  await all(phone);
+  back(first); // 履歴の A が失われ、phone から B だけが戻る
+  await all(phone);
+  assert.ok(tool.backup(w.places(to), { new: true }).ok);
+  await phone.remove(g, 'a');
+  await all(phone);
+  await all(old, phone);
+  assert.deepEqual([await phone.view('notes'), await old.view('notes')], [{ [`${g}/a`]: 'A' }, { [`${g}/a`]: 'A' }]);
+  assert.deepEqual(born(), made, '生き返っても、いまの版になったときの番号は変わらない');
+  back(to);
+  await all(old, phone, old);
+  assert.deepEqual([await phone.view('notes'), await old.view('notes')], [{ [`${g}/a`]: 'B' }, { [`${g}/a`]: 'B' }]);
+  const { versions } = await phone.cloud.history(g, 'a');
+  assert.deepEqual(versions.map((v) => [v.data, v.lost, v.files?.map((f) => [f.id, f.missing])]), [['A', true, [[id, false]]]]);
+  await phone.cloud.restore(versions[0]!, 'private');
+  await all(phone, old);
+  assert.deepEqual(await old.view('notes'), { [`${g}/a`]: 'A' });
+  assert.equal(await (await old.cloud.openFile(g, id)).text(), 'Aのファイル');
+  w.end();
 });

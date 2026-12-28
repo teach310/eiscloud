@@ -1,8 +1,19 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { TEST_KEY } from './sealed.ts';
 import { BIN } from './testkit.ts';
 
 export { BIN, TESTKIT } from './testkit.ts';
+
+// 控えの鍵。データの場所の外に置く
+const keys = mkdtempSync(join(tmpdir(), 'eiscloud-key-'));
+process.on('exit', () => rmSync(keys, { recursive: true, force: true }));
+export const KEY_FILE = join(keys, 'backup.key');
+writeFileSync(KEY_FILE, `${TEST_KEY}\n`, { mode: 0o600 });
+process.env['EISCLOUD_BACKUP_KEY'] = KEY_FILE;
 
 export const cli = (db: string, ...args: string[]): string =>
   execFileSync(BIN, args, { env: { ...process.env, EISCLOUD_DB: db }, encoding: 'utf8' }).trim();

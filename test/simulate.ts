@@ -62,6 +62,9 @@ class SmallStore extends MemoryStore {
 const ownerOf = (group: string): string => group.split('.')[0]!;
 const flat = <T>(lists: Promise<T[]>[]): Promise<T[]> => Promise.all(lists).then((l) => l.flat());
 
+/** eased は、「消した件に生き返った版が、控えの版に負けて履歴に入ってよい」と認めた回数。resumed は、ファイルの送りかけを残したまま、サーバーを起動し直した回数 */
+export const tally = { eased: 0, resumed: 0 };
+
 class Simulation {
   readonly opts: SimOptions;
   readonly w: World;
@@ -92,6 +95,8 @@ class Simulation {
   /** 控えから戻したあとに届いた、利用者の削除（uid）と、押したとき画面に出ていた版。削除の変更は、利用者が押したときにしかできない */
   readonly removedLater = new Map<string, { at: string; rev: number; ver: string | null }>();
   rewound = false;
+  /** 「まとまり/件 版」ごとの、いまの版になったときに付いてよい番号。負けて履歴にあった版が、いまの版に戻ると、もう1つ増える */
+  readonly borns = new Map<string, Set<number>>();
   /** 断った共有（uid）と、そのうち、押した画面にある中身だけだったもの */
   readonly refused = new Set<string>();
   readonly tooStrict: string[] = [];
@@ -129,7 +134,7 @@ class Simulation {
   readonly outOfOrder: string[] = [];
   /** ファイルの置き場所まで、控えの時点に戻したことがある */
   lostDisk = false;
-  /** 最後に控えから戻した時刻と、そのあと30日のうちに使う版が届かず、期限で消えてよいファイルの、ディスクでの名前 */
+  /** 最後に控えから戻した時刻と、そのあと180日のうちに使う版が届かず、期限で消えてよいファイルの、ディスクでの名前 */
   restoredAt = Infinity;
   readonly expired = new Set<string>();
 
@@ -258,6 +263,7 @@ class Simulation {
     this.checkReplies();
     const kept = await this.onScreens();
     const [before, groups] = [this.live(), this.scopes()];
+    const borns = new Map(w.app.db.all<{ at: string; born: number }>("SELECT group_id || '/' || id AS at, born FROM items WHERE deleted = 0").map((i) => [i.at, i.born]));
     const vers = new Map(w.app.db.all<{ at: string; ver: string }>("SELECT group_id || '/' || id AS at, ver FROM items WHERE deleted = 0").map((i) => [i.at, i.ver]));
     if (r.chance(0.2)) {
       // 次の機械の時計は遅れている。端末の時計は、そのまま
@@ -284,6 +290,8 @@ class Simulation {
     if (still) {
       const now = this.scopes();
       const over = new Set(w.app.db.all<{ at: string }>("SELECT group_id || '/' || id || ' ' || data AS at FROM versions WHERE lost = 0").map((v) => v.at));
+      // 控えの、いまの版
+      const stood = new Map(w.app.db.all<{ at: string; ver: string; born: number }>("SELECT group_id || '/' || id AS at, ver, born FROM items WHERE deleted = 0").map((i) => [i.at, i]));
       const removed = new Map(w.app.db.all<{ at: string; was: string | null; known: string | null }>("SELECT group_id || '/' || id AS at, was, known FROM items WHERE deleted = 1").map((i) => [i.at, i]));
       for (let i = 0; i < 20; i++) await this.sync(r.pick(this.screens));
       await this.settle();
@@ -304,6 +312,18 @@ class Simulation {
         const [ver, mark] = [vers.get(at)!, removed.get(at)];
         if (after.get(at) === undefined && mark && (mark.was === ver || mark.known === ver)) {
           assert.ok(w.app.db.get('SELECT 1 FROM versions WHERE group_id = ? AND id = ? AND ver = ? AND trash > 0', g, at.split('/')[1]!, ver), `${at} がゴミ箱にない`);
+          continue;
+        }
+        // 消した件に、書き直される前の版が、つながっていなかった端末から生き返っていた。控えのいまの版が、消す前の、もっと新しい版なら、
+        // そちらがいまの版になる。生き返っていた版は、中身もファイルもそのまま、「同時に直して負けた版」として履歴に残る（docs/design.md）
+        const [group, id] = at.split('/') as [string, string];
+        const [stand, born] = [stood.get(at), borns.get(at)!];
+        const cur = w.app.db.get<{ ver: string }>('SELECT ver FROM items WHERE group_id = ? AND id = ? AND deleted = 0', group, id);
+        if (after.get(at) !== data && stand && cur?.ver === stand.ver && stand.born > born && this.borns.get(`${at} ${ver}`)?.has(born) && [...this.removed].some((v) => v.startsWith(`${at}/`))) {
+          assert.ok(w.app.db.get('SELECT 1 FROM versions WHERE group_id = ? AND id = ? AND ver = ? AND data = ? AND lost = 1', group, id, ver, data), `${at} が履歴にない`);
+          const files = w.app.db.all<{ id: string }>('SELECT id FROM uses WHERE group_id = ? AND item = ? AND ver = ? ORDER BY pos', group, id, ver).map((f) => f.id);
+          assert.deepEqual(files, this.uses.get(`${group} ${JSON.parse(data) as string}`) ?? [], `${at} の履歴の版の、使うファイルが違う`);
+          tally.eased++;
           continue;
         }
         assert.equal(after.get(at), data, `${at} は、だれも書いていないのに、戻すと変わった`);
@@ -395,6 +415,8 @@ class Simulation {
   reopenServer(limits: World['limits'] = this.w.limits): void {
     this.w.limits = limits;
     this.w.restore(this.w.backup());
+    // 起動し直しただけなら、届いた部分の記録は残り、端末は続きから送る
+    if (this.w.app.db.get('SELECT 1 FROM parts')) tally.resumed++;
   }
   /** ファイルの置き場所も写しておく。戻すときに使うかは、そのとき決める */
   backup(): { db: string; files: string } {
@@ -410,6 +432,8 @@ class Simulation {
       cpSync(files, this.w.files, { recursive: true, preserveTimestamps: true });
     }
     this.w.restore(db);
+    // 本番の戻すコマンド（server の room::restored）と同じく、送りかけは、はじめから送ってもらう。ディスクの送りかけは、別の時点のものかもしれない
+    this.w.app.db.run('DELETE FROM parts');
   }
 
   // ---- ファイル ----
@@ -597,10 +621,10 @@ class Simulation {
       assert.equal(results[0]!.status, 'no_file', '見えないファイルを、自分の件に付けられた');
     }
   }
-  /** 控えに記録のないファイルは、戻した日から30日だけ残る（docs/design.md の「片づける」） */
+  /** 控えに記録のないファイルは、戻した日から180日だけ残る（docs/design.md の「片づける」） */
   sweep(): void {
     const { w } = this;
-    if (w.now - this.restoredAt >= 30 * DAY) for (const { name } of w.app.db.all<{ name: string }>('SELECT name FROM strays WHERE whole = 1 AND at <= ?', w.now - 30 * DAY)) this.expired.add(name);
+    if (w.now - this.restoredAt >= 180 * DAY) for (const { name } of w.app.db.all<{ name: string }>('SELECT name FROM strays WHERE whole = 1 AND till <= ?', w.now)) this.expired.add(name);
     w.app.room.sweep();
   }
   /** 期限で消えてよいものか。名前は server/src/files.rs の whole_name と同じ */
@@ -655,7 +679,7 @@ class Simulation {
       }
       d.fault = fault;
     }
-    // 履歴とゴミ箱の版のファイルも、預かったなら取り出せる（中身がないのは、置き場所ごと戻したときと、戻してから30日たったものだけ）
+    // 履歴とゴミ箱の版のファイルも、預かったなら取り出せる（中身がないのは、置き場所ごと戻したときと、戻してから180日たったものだけ）
     const missing = this.w.app.db.all<{ group: string; id: string; size: number; hash: string }>('SELECT group_id AS "group", id, size, hash FROM uses WHERE file IS NULL');
     if (!this.lostDisk) assert.deepEqual(missing.filter((u) => !this.mayExpire(u)), []);
   }
@@ -697,6 +721,10 @@ class Simulation {
     }
     if (path !== '/v1/sync') return () => undefined;
     for (const op of body.ops) if (op.kind === 'put' && op.scope === 'family') this.meant.add(String(op.data));
+    const { db } = this.w.app;
+    const touched = [...new Map(body.ops.flatMap((op) => (op.kind === 'put' || op.kind === 'delete' ? [[`${op.group}/${op.id}`, op] as const] : [])))];
+    const uids = new Set(body.ops.map((op) => op.uid));
+    const losers = new Set<string>();
     const before = new Map<string, { family: boolean; seq: number | undefined; screen: Set<string> }>();
     for (const op of body.ops) {
       if (!before.has(op.group)) before.set(op.group, { family: false, seq: undefined, screen: await this.onScreen(d, op.group) });
@@ -705,9 +733,16 @@ class Simulation {
       b.family = isFamily(g);
       b.seq = now(g)?.seq;
     }
+    for (const [at, op] of touched) for (const v of db.all<{ ver: string }>('SELECT ver FROM versions WHERE group_id = ? AND id = ? AND lost = 1', op.group, op.id)) losers.add(`${at} ${v.ver}`);
     return (reply) => {
       const results = (reply as { results?: OpResult[] }).results;
       if (!results) return;
+      // 番号が付くのは、書いた版が入ったときと、負けて履歴にあった版が、消されていまの版に戻ったときだけ。送り直しでは覚えない
+      for (const [at, op] of touched) {
+        const i = db.get<{ ver: string; born: number }>('SELECT ver, born FROM items WHERE group_id = ? AND id = ? AND deleted = 0', op.group, op.id);
+        const key = `${at} ${i?.ver}`;
+        if (i && ((uids.has(i.ver) && !this.borns.has(key)) || (op.kind === 'delete' && losers.has(key)))) this.borns.set(key, (this.borns.get(key) ?? new Set()).add(i.born));
+      }
       body.ops.forEach((op, i) => {
         // 断りすぎない。断るのは、押した画面になかった中身が本当にあるときだけ（控えから戻したあとは、それだけで断ることがある）。
         // 断った返事が届かず、同じ共有がもう一度来たら、前と同じ結果を返すだけなので見ない。

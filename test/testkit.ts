@@ -4,6 +4,7 @@ import { closeSync, constants, mkdtempSync, openSync, readSync, rmSync, writeSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LIMITS } from '../src/shared/protocol.ts';
+import { TEST_KEY } from './sealed.ts';
 
 const ROOT = join(import.meta.dirname, '..');
 /** サーバーの実行ファイル。npm test の前に作る（npm run build:test） */
@@ -157,13 +158,16 @@ export interface Trouble {
   /** この回のときに、動いているサーバーに頼むこと */
   then?: { at: number; header: string; body?: string }[];
 }
+/** 控えのフォルダにあった、見慣れないもの */
+export interface Strange { kind: string; path: string }
 export interface BackupReport {
-  ok: boolean; saved: boolean; error: string | null; at: string; files: number; bytes: number; added: number; addedBytes: number;
-  checkedBytes: number; repaired: number; broken: number; damaged: number; unread: number; clock: boolean; dropped: number; total: number; lastOk: string | null;
+  ok: boolean; saved: boolean; error: string | null; strange: Strange | null; at: string; files: number; bytes: number; added: number; addedBytes: number;
+  checkedBytes: number; repaired: number; broken: number; damaged: number; unread: number; clock: boolean; dropped: number; total: number; lastOk: string | null; keyChecked: string | null;
 }
-interface Places { path: string; files: string; to: string; now: number }
+/** key は、控えの鍵の文字。省くと、試験用の鍵 */
+interface Places { path: string; files: string; to: string; now: number; key?: string; part?: number }
 function keep<T>(op: string, places: Places, more: object): T & { steps: number } {
-  const { status, text } = (pipe ??= new Pipe()).ask({ op, world: -1, part: PART, ...places, ...more }, Buffer.alloc(0));
+  const { status, text } = (pipe ??= new Pipe()).ask({ op, world: -1, part: PART, key: TEST_KEY, ...places, ...more }, Buffer.alloc(0));
   if (status !== 200) throw new Error(`${op}: ${text}`);
   const { steps, result } = JSON.parse(text) as { steps: number; result: T };
   return { ...result, steps };
@@ -172,10 +176,10 @@ function keep<T>(op: string, places: Places, more: object): T & { steps: number 
 export const tool = {
   backup: (p: Places, more: Trouble & { new?: boolean; limit?: number; days?: number; weeks?: number } = {}) => keep<BackupReport>('backup', p, more),
   restore: (p: Places, more: Trouble & { name?: string; lacking?: boolean } = {}) =>
-    keep<{ error: string | null; name: string; newer: number; files: number; lacking: number }>('restore', p, more),
+    keep<{ error: string | null; strange?: Strange; name: string; newer: number; later: string | null; files: number; lacking: number }>('restore', p, more),
   finish: (p: Places, more: Trouble = {}) => keep<{ error: string | null }>('finish', p, more),
   check: (p: Places, more: Trouble & { name?: string } = {}) =>
-    keep<{ error: string | null; name: string; newer: number; files: number; lacking: number; badDb: boolean; bad: number; unread: number }>('check', p, more),
+    keep<{ error: string | null; name: string; newer: number; later: string | null; files: number; lacking: number; badDb: boolean; bad: number; unread: number; badMark: boolean }>('check', p, more),
   list: (p: Places) => keep<{ error: string | null; names: string[]; damaged: number; unread: number }>('backups', p, {}),
 };
 

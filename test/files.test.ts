@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { type CloudError, NotSavedError } from '../src/client/index.ts';
@@ -1083,8 +1083,8 @@ test('送り終えたら消すはずのファイルを、また見えるよう�
   w.end();
 });
 
-test('控えのあとに届き、どの端末も中身を持たないファイルは、戻してから30日以内に件を送り直せば使える。過ぎれば、件は残り「中身がない」と分かる', async () => {
-  for (const days of [29, 31]) {
+test('控えのあとに届き、どの端末も中身を持たないファイルは、戻してから180日以内に件を送り直せば使える。過ぎれば、件は残り「中身がない」と分かる', async () => {
+  for (const days of [29, 31, 179, 181]) {
     const { w, phone, other } = await family();
     const g = await phone.create('things', 'family');
     await phone.sync();
@@ -1101,17 +1101,19 @@ test('控えのあとに届き、どの端末も中身を持たないファイ�
     w.app.room.sweep();
     w.now += days * DAY;
     w.app.room.sweep();
-    assert.equal(onDisk(w).length, days < 30 ? 1 : 0);
+    w.reopen(); // 途中で再起動しても、数え直さない
+    w.app.room.sweep();
+    assert.equal(onDisk(w).length, days < 180 ? 1 : 0);
     for (let i = 0; i < 2; i++) await phone.sync();
     const [item] = await phone.cloud.items('things');
     assert.equal(item!.data, `name of ${id}`);
-    assert.equal(item!.files![0]!.missing, days > 30);
-    if (days < 30) assert.equal(await open(phone, g, id), TEXT);
+    assert.equal(item!.files![0]!.missing, days > 180);
+    if (days < 180) assert.equal(await open(phone, g, id), TEXT);
     w.end();
   }
 });
 
-test('記録のないファイルが載った控えに、30日より長くたってから戻しても、起動したとたんには消えず、送り直された件が使える', async () => {
+test('記録のないファイルが載った控えに、180日より長くたってから戻しても、起動したとたんには消えず、戻してから179日の間に送り直された件が使える', async () => {
   const { w, phone, other } = await family();
   const g = await phone.create('things', 'family');
   await phone.sync();
@@ -1126,13 +1128,96 @@ test('記録のないファイルが載った控えに、30日より長くたっ
   const to = join(w.dir, 'to');
   mkdirSync(to);
   assert.equal(tool.backup(w.places(to), { new: true }).ok, true); // ファイルは、記録のないまま載っている
-  w.now += 40 * DAY;
+  w.now += 200 * DAY;
   w.app.close();
   assert.equal(tool.restore(w.places(to)).error, null);
   w.reopen();
+  w.now += 179 * DAY;
   w.app.room.sweep();
   for (let i = 0; i < 2; i++) await phone.sync();
   assert.equal((await phone.cloud.items('things'))[0]!.files![0]!.missing, false);
   assert.equal(await open(phone, g, id), TEXT);
   w.end();
+});
+
+test('控えから戻したあと、使う件より先にファイルだけを尋ねられても、180日の期限は縮まない。もう一度戻しても同じ', async () => {
+  for (const [days, again] of [[31, false], [179, false], [181, false], [100, true]] as const) {
+    const { w, phone } = await family();
+    const g = await phone.create('things', 'private');
+    await phone.sync();
+    const saved = w.backup();
+    const id = await attach(phone, g, 'a', TEXT);
+    await send(phone);
+    w.restore(saved);
+    // 件を送り直さずに、持っているファイルだけを尋ねる
+    const r = ask(w, phone, 'begin', { group: g, id, size: TEXT.length, hash: hashOf(TEXT), ask: true, lost: null });
+    assert.equal(r.status, 200);
+    assert.deepEqual(w.app.db.all('SELECT done FROM files'), [{ done: 1 }]);
+    if (again) {
+      // 尋ねられたあとに取った控えへ戻しても、30日にはならない
+      const to = join(w.dir, 'to');
+      mkdirSync(to);
+      assert.ok(tool.backup(w.places(to), { new: true }).ok);
+      w.app.close();
+      assert.equal(tool.restore(w.places(to)).error, null);
+      w.reopen();
+    }
+    for (let left: number = days; left > 0; left -= 30) {
+      w.now += Math.min(left, 30) * DAY;
+      w.app.room.sweep();
+    }
+    assert.equal(onDisk(w).length, days < 180 ? 1 : 0, `${days}日`);
+    if (days < 180) {
+      for (let i = 0; i < 2; i++) await phone.sync();
+      assert.equal((await phone.cloud.items('things'))[0]!.files![0]!.missing, false);
+      // 使われなくなったら、ふつうの30日に戻る
+      await phone.put(g, 'a', 'without');
+      await phone.sync();
+      for (let i = 0; i < 3; i++) {
+        w.now += 31 * DAY;
+        w.app.room.sweep();
+      }
+      assert.deepEqual(onDisk(w), []);
+    }
+    w.end();
+  }
+});
+
+test('待っているファイルを消す途中で止まっても、残ったものの期限は縮まない', async () => {
+  const { w, phone } = await family();
+  const g = await phone.create('things', 'private');
+  await phone.sync();
+  const saved = w.backup();
+  await attach(phone, g, 'a', TEXT);
+  await send(phone);
+  w.restore(saved);
+  const till = w.app.db.get<{ till: number }>('SELECT till FROM strays')!.till;
+  w.app.db.run('UPDATE strays SET due = 2');
+  w.now += DAY;
+  w.reopen();
+  assert.deepEqual(w.app.db.all('SELECT due, till FROM strays'), [{ due: 0, till }]);
+  w.end();
+});
+
+test('記録があるのに中身がなくなっていたら、次の起動で気づき、「預かっている」と答えず、中身を持つ端末が送り直す', async () => {
+  for (const state of ['使っている', '待っている', '待っている間に尋ねられた']) {
+    const { w, phone, mac } = await family();
+    const g = await phone.create('things', 'private');
+    await phone.sync();
+    const saved = w.backup();
+    const id = await attach(phone, g, 'a', TEXT);
+    await send(phone);
+    const begin = () => ask(w, phone, 'begin', { group: g, id, size: TEXT.length, hash: hashOf(TEXT), ask: false, lost: null });
+    w.restore(state === '使っている' ? w.backup() : saved);
+    if (state === '待っている間に尋ねられた') assert.deepEqual(begin().body, { done: true, have: [] });
+    // ディスクが壊れたか、人が消した
+    for (const name of onDisk(w)) rmSync(join(w.dir, 'files/whole', name));
+    w.reopen();
+    assert.equal(w.app.db.get<{ n: number }>('SELECT (SELECT count(*) FROM files) + (SELECT count(*) FROM strays) AS n')!.n, 0, state);
+    for (let i = 0; i < 2; i++) await send(phone);
+    assert.equal(onDisk(w).length, 1, state);
+    await mac.sync();
+    assert.equal(await open(mac, g, id), TEXT, state);
+    w.end();
+  }
 });

@@ -7,7 +7,7 @@
 //! 時間のかかる仕事なので、データベースのスレッドからも、HTTP のスレッドからも呼ばない（起動のときの `list` を除く）。
 
 use std::collections::HashMap;
-use std::fs::{DirBuilder, File, OpenOptions, read_dir, remove_file, rename};
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError, read_dir, remove_file, rename};
 use std::io::{ErrorKind, Result};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -38,6 +38,31 @@ fn sync_dir(dir: &Path) -> Result<()> {
     File::open(dir)?.sync_all()
 }
 
+/// 起動のときの突き合わせ（一覧を取ってから、記録に書くまで）と、`waiting drop` は、重ねない。
+/// 重なると、もう消えたファイルを、一覧にあるからと「預かっている」ことにしてしまう。
+/// 返したものを捨てるか、プロセスが終わるまで、順番を持つ。強制終了でも残らない。すぐに取れなければ、wait を呼んでから待つ
+pub fn alone(db: &str, wait: impl FnOnce()) -> Result<File> {
+    if let Some(file) = alone_now(db)? {
+        return Ok(file);
+    }
+    wait();
+    let file = order(db)?;
+    file.lock()?;
+    Ok(file)
+}
+/// すぐに順番を取れなければ、待たずに None
+pub fn alone_now(db: &str) -> Result<Option<File>> {
+    let file = order(db)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+fn order(db: &str) -> Result<File> {
+    OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(format!("{db}.waiting.lock"))
+}
+
 /// ディスクにあるものの一覧。名前と大きさ
 pub struct Listing {
     pub parts: HashMap<String, i64>,
@@ -63,7 +88,11 @@ impl Disk {
             let mut out = HashMap::new();
             for entry in read_dir(self.dir.join(sub))? {
                 let entry = entry?;
-                let meta = entry.metadata()?;
+                let meta = match entry.metadata() {
+                    // 一覧を取る間に消えた
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    meta => meta?,
+                };
                 // このサーバーが作る名前だけを見る。ほかのものは、数えも消しもしない
                 if let Some(name) = entry.file_name().to_str().filter(|n| meta.is_file() && is_name(n)) {
                     out.insert(name.into(), i64::try_from(meta.len()).unwrap_or(i64::MAX));
@@ -146,7 +175,7 @@ impl Disk {
         self.remove(whole, name).map(|()| None)
     }
     /// もうなければ、消えたことにする
-    fn remove(&self, whole: bool, name: &str) -> Result<()> {
+    pub fn remove(&self, whole: bool, name: &str) -> Result<()> {
         match remove_file(self.path(whole, name)) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
             _ => sync_dir(&self.dir.join(if whole { "whole" } else { "part" })),
@@ -250,4 +279,25 @@ pub fn read_at(file: &File, at: i64, size: usize) -> Result<Vec<u8>> {
     let mut out = vec![0; size];
     file.read_exact_at(&mut out, at.unsigned_abs())?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 一覧を取る間に消えたものがあっても続ける() {
+        let dir = std::env::temp_dir().join(format!("eiscloud-list-{}", std::process::id()));
+        let disk = Disk::open(&dir).unwrap();
+        let names: Vec<PathBuf> = (0..3000).map(|n| disk.path(true, &format!("{n:032x}"))).collect();
+        names.iter().for_each(|name| std::fs::write(name, "x").unwrap());
+        std::thread::scope(|s| {
+            let gone = s.spawn(|| names.iter().for_each(|name| remove_file(name).unwrap()));
+            while !gone.is_finished() {
+                disk.list().unwrap();
+            }
+        });
+        assert!(disk.list().unwrap().wholes.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

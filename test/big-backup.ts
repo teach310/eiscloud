@@ -11,7 +11,8 @@ import { parseArgs } from 'node:util';
 import { Cloud } from '../src/client/index.ts';
 import { MemoryStore } from '../src/client/store.ts';
 import { LIMITS } from '../src/shared/protocol.ts';
-import { BIN, cli, kill, serve } from './process.ts';
+import { BIN, children, cli, kill, serve } from './process.ts';
+import { TEST_KEY } from './sealed.ts';
 import type { BackupReport } from './testkit.ts';
 
 const { values } = parseArgs({ options: { gb: { type: 'string', default: '2' }, items: { type: 'string', default: '10000' } } });
@@ -20,7 +21,10 @@ const MB = 1e6;
 const base = join(import.meta.dirname, '../target');
 mkdirSync(base, { recursive: true });
 const dir = mkdtempSync(join(base, 'big-'));
-process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
+process.on('exit', () => {
+  for (const c of children) c.kill('SIGKILL'); // 途中で失敗しても、サーバーを残さない
+  rmSync(dir, { recursive: true, force: true });
+});
 for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => process.exit(1));
 
 /** root は、部分ごとのハッシュをつなげたもののハッシュ */
@@ -44,7 +48,7 @@ async function make(size: number): Promise<Made> {
   return { blob: await openAsBlob(path), hash: hash.digest('hex'), root: sha(parts) };
 }
 const seconds = (from: number): string => `${((performance.now() - from) / 1000).toFixed(1)} 秒`;
-const [db, to, other] = [join(dir, 'x.db'), join(dir, 'backup'), join(dir, 'other', 'x.db')];
+const [db, to, other] = [join(dir, 'data', 'x.db'), join(dir, 'backup'), join(dir, 'other', 'x.db')];
 mkdirSync(to);
 const person = cli(db, 'person', 'add', 'one', '--admin');
 let s = await serve(db, 0, { EISCLOUD_FREE_GB: '1' });
@@ -58,7 +62,8 @@ async function device(at: string, port: number): Promise<{ cloud: Cloud; key: st
 /** コマンドを動かし、いちばん多く使ったメモリ（RSS）を測る */
 async function run(at: string, ...args: string[]): Promise<{ out: string; code: number | null; peak: number; ms: number }> {
   const from = performance.now();
-  const child = spawn(BIN, args, { env: { ...process.env, EISCLOUD_DB: at }, stdio: ['ignore', 'pipe', 'inherit'] });
+  const child = spawn(BIN, args, { env: { ...process.env, EISCLOUD_DB: at, ...(args.includes('--key-stdin') ? { EISCLOUD_BACKUP_KEY: '' } : {}) }, stdio: ['pipe', 'pipe', 'inherit'] });
+  child.stdin.end(TEST_KEY); // 使うのは --key-stdin のときだけ
   let [out, peak] = ['', 0];
   child.stdout.on('data', (d) => (out += d));
   const look = setInterval(() => {
@@ -106,8 +111,9 @@ for (let i = 0; i < count; i += 500) {
   await one.cloud.write((w) => {
     for (let k = i; k < Math.min(count, i + 500); k++) w.put(notes, `n${k}`, { title: `件 ${k}`, body: randomBytes(100 + (k % 7) * 100).toString('hex') });
   });
+  // 作り終えるまで黙っていると10秒を超え、サーバーが接続を閉じるのと、はじめの送信が重なることがある
+  assert.equal(await one.cloud.sync(), 'ok');
 }
-assert.equal(await one.cloud.sync(), 'ok');
 async function add(size: number): Promise<void> {
   const file = await make(size);
   const id = await one.cloud.addFile(notes, file.blob);
@@ -133,7 +139,7 @@ assert.equal(third.addedBytes, 0);
 
 await kill(s.child, 'SIGTERM');
 mkdirSync(join(dir, 'other'));
-const done = await run(other, 'restore', to);
+const done = await run(other, 'restore', to, '--key-stdin');
 assert.equal(done.code, 0);
 console.log(`別の場所へ戻す: ${(done.ms / 1000).toFixed(1)} 秒、メモリ（RSS）の最大 ${done.peak.toFixed(1)} MB`);
 const from = performance.now();

@@ -8,3 +8,5 @@ coverage/
 .tmp/
 data/
 target/
+# 試験用の、作り置きの控え
+!test/backup-v1/*.db

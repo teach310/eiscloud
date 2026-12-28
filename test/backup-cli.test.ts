@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
 import { Cloud } from '../src/client/index.ts';
 import { MemoryStore } from '../src/client/store.ts';
-import { BIN, children, cli, kill, serve } from './process.ts';
+import { BIN, KEY_FILE, children, cli, kill, serve, side } from './process.ts';
 import type { BackupReport } from './testkit.ts';
 
 // 控えの下位コマンドを、本番の実行ファイルで動かす。中の決まりは test/backup.test.ts で見る
@@ -45,7 +45,7 @@ async function device(port: number, code?: string, store = new MemoryStore()): P
 }
 
 test('動いているサーバーの控えを、強制終了をはさみながら取り、別の場所に戻して起動すると、受け取ったと返したものが全部ある', { timeout: 60_000 }, async () => {
-  const [db, to] = [join(dir, 'a.db'), join(dir, 'a-backup')];
+  const [db, to] = [join(dir, 'a', 'a.db'), join(dir, 'a-backup')];
   const person = cli(db, 'person', 'add', 'ひみつの名前', '--admin');
   let s = await serve(db, 0, { EISCLOUD_FREE_GB: '0' });
   const d = await device(s.port, cli(db, 'code', person));
@@ -141,8 +141,8 @@ test('動いているサーバーの控えを、強制終了をはさみなが�
   await kill(s.child, 'SIGTERM');
 });
 
-test('書く先が止まったら、待ち続けずに失敗として終わる。同時には1つしか控えを取らない', async () => {
-  const [db, to] = [join(dir, 'c.db'), join(dir, 'c-backup')];
+test('読み書きが止まったら、待ち続けずに失敗として終わる。同時には1つしか控えを取らない', async () => {
+  const [db, to] = [join(dir, 'c', 'c.db'), join(dir, 'c-backup')];
   cli(db, 'person', 'add', 'one');
   mkdirSync(to);
   // 一度も動かしていないサーバーには、控えるものがない
@@ -150,9 +150,10 @@ test('書く先が止まったら、待ち続けずに失敗として終わる�
   await begin(db);
   const first = report(await run(db, ['backup', to, '--new']));
   assert.equal(first.lastOk, first.at);
-  // 読んでも書いても返ってこないファイル
-  rmSync(join(to, 'eiscloud-backup'));
-  execFileSync('mkfifo', [join(to, 'eiscloud-backup')]);
+  // 読んでも返ってこないファイル。控えの側のパイプは、待たずに断る（guarded.test.ts）ので、同じ見張りを、サーバーの側で見る
+  const name = 'ab'.repeat(16);
+  execFileSync('mkfifo', [join(dir, 'c/c.files/whole', name)]);
+  side(db).run('INSERT INTO strays VALUES (?, 1, 1, ?, 0)', name, Date.now() + 1e9);
   const from = performance.now();
   const stuck = run(db, ['backup', to], { EISCLOUD_BACKUP_STALL: '2' });
   await wait(700);
@@ -163,6 +164,69 @@ test('書く先が止まったら、待ち続けずに失敗として終わる�
   assert.ok(performance.now() - from < 10_000);
   // サーバーのほうは、使い続けられる
   assert.match(cli(db, 'person', 'list'), /one/);
+});
+
+test('サーバーが写しを作っている間に、控えのフォルダを、データのフォルダへのリンクに替えられても、データベースは消えない', async () => {
+  const [home, share] = [join(dir, 'swap'), join(dir, 'share')];
+  const [db, to, away] = [join(home, 'x.db'), join(share, 'to'), join(share, 'away')];
+  mkdirSync(to, { recursive: true });
+  cli(db, 'person', 'add', 'one');
+  await begin(db);
+  side(db).run("CREATE TABLE big AS WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 3000) SELECT randomblob(10000) AS b FROM n");
+  assert.ok(report(await run(db, ['backup', to, '--new'])).ok);
+  const { ended } = start(db, ['backup', to]);
+  while (!existsSync(`${db}.copy`)) await new Promise((done) => setImmediate(done));
+  renameSync(to, away);
+  symlinkSync(home, to);
+  assert.equal(report(await ended).ok, true);
+  assert.deepEqual(readdirSync(home).filter((n) => !n.startsWith('x.')), [], '控えを、データのフォルダに書かない');
+  assert.match(cli(db, 'person', 'list'), /one/);
+  assert.equal(readdirSync(away).filter((n) => n.endsWith('.list')).length, 2);
+  // 次の回は、はじめに気づく
+  assert.equal(report(await run(db, ['backup', to])).error, 'backup_place');
+});
+
+test('控えのフォルダが、データのフォルダと同じか、その中か、外側なら、どのコマンドも使わない。道の書き方にはよらない', async () => {
+  const root = join(dir, 'place');
+  const [db, files] = [join(root, 'data', 'x.db'), join(root, 'big', 'files')];
+  const more = { EISCLOUD_FILES: files };
+  cli(db, 'person', 'add', 'one');
+  await kill((await serve(db, 0, more)).child, 'SIGTERM');
+  const good = join(root, 'good');
+  mkdirSync(good);
+  assert.ok(report(await run(db, ['backup', good, '--new'], more)).ok);
+  const refuses = async (to: string, commands = [['backup', to], ['backup', to, '--new'], ['backups', to], ['check', to], ['restore', to], ['backup-key', 'check', to, '--key-file', KEY_FILE]], env: object = more) => {
+    const before = readdirSync(to);
+    for (const args of commands) {
+      const r = await run(db, args, env);
+      assert.equal(r.code, 1, args.join(' '));
+      if (args[0] === 'backup') assert.equal(report(r).error, 'backup_place', to);
+      else assert.match(r.err, /データのフォルダと同じか、その中か、その外側/, args.join(' '));
+    }
+    assert.deepEqual(readdirSync(to), before);
+  };
+  mkdirSync(join(root, 'data', 'deep', 'in'), { recursive: true });
+  mkdirSync(join(files, 'in'));
+  symlinkSync(join(root, 'data'), join(root, 'link'));
+  symlinkSync(join(root, 'data', 'deep', 'in'), join(root, 'far'));
+  for (const to of [join(root, 'data'), join(root, 'data', 'deep', 'in'), files, join(files, 'whole'), join(files, 'in'), join(root, 'big'), root, dir, '/', join(root, 'link'), join(root, 'far'), join(root, 'good', '..', 'data')]) await refuses(to);
+  // 隣は使える。道にリンクがあってもよい
+  symlinkSync(good, join(root, 'way'));
+  assert.ok(report(await run(db, ['backup', join(root, 'way')], more)).ok);
+
+  // 新しい機械で、まだないデータのフォルダを、控えの中に作らせない。見るだけなら、どこからでもできる
+  const cwd = process.cwd();
+  process.chdir(good);
+  try {
+    assert.equal((await run('', ['check', '.'])).code, 0);
+    assert.match((await run('', ['restore', '.'])).err, /データのフォルダと同じか/);
+  } finally {
+    process.chdir(cwd);
+  }
+  const fresh = join(root, 'fresh', 'x.db');
+  assert.match((await run(fresh, ['restore', good], { EISCLOUD_FILES: join(good, 'new', 'files') })).err, /データのフォルダと同じか/);
+  assert.deepEqual(readdirSync(good).filter((n) => !/^(2\d{7}-|files$|eiscloud-backup$)/.test(n)), []);
+  assert.equal((await run(fresh, ['restore', good])).code, 0);
 });
 
 test('控えなしで作り直したサーバーに、HTTP でつなぎ直す。端末は、外されたのではなく作り直されたと分かる', async () => {
