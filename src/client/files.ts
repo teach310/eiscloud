@@ -36,6 +36,8 @@ export interface Host {
   call(path: string, body: unknown, key: string): Promise<Reply>;
   /** 登録が key のままのときだけ書く */
   writeAs<T>(key: string, fn: (tx: Tx) => Promise<T>): Promise<T>;
+  /** まとまりが、いま見えているか */
+  visible(tx: Tx, group: string): Promise<boolean>;
   emit(): void;
 }
 
@@ -86,7 +88,14 @@ export class FileRoom {
   /** 受け取り始められる残りの数と、順番を待っているもの */
   #slots = RECEIVING;
   readonly #queue = new Set<() => void>();
-  readonly #receiving = new Map<string, { result: Promise<Blob>; done: number; size: number; watchers: Set<(done: number, size: number) => void> }>();
+  readonly #receiving = new Map<string, {
+    result: Promise<Blob>;
+    done: number;
+    watchers: Set<(done: number, size: number) => void>;
+    /** 待っている呼び出しの数。みんながやめたら、stop で受け取るのも止める */
+    waiting: number;
+    stop: AbortController;
+  }>();
 
   constructor(host: Host) {
     this.#host = host;
@@ -105,7 +114,7 @@ export class FileRoom {
     };
     await this.#host.writeAs(key, async (tx) => tx.put('files', row));
     try {
-      if (!(await this.#keepBody(pieceKey(row.body, 0), blob))) throw new CloudError('device_full');
+      if (!(await this.#keepBody(pieceKey(row.body, 0), blob, true))) throw new CloudError('device_full');
       await this.#host.writeAs(key, async (tx) => {
         // 待つ間に、端末から全部消したかもしれない
         if (!(await tx.get('files', k))) throw new CloudError('unregistered');
@@ -119,32 +128,36 @@ export class FileRoom {
     this.#host.emit();
     return id;
   }
-  /** 端末の置き場がいっぱいなら、サーバーから取り直せるものを、古い順に捨てる。それでも入らなければ false */
-  async #keepBody(k: string, blob: Blob): Promise<boolean> {
+  /**
+   * 端末の置き場がいっぱいなら、サーバーから取り直せるものを、古い順に捨てる。それでも入らなければ false。
+   * mine: 本人が足すもの。受け取っている最中のものも捨てる。捨てても、受け取っている呼び出しには中身を渡せる
+   */
+  async #keepBody(k: string, blob: Blob, mine: boolean): Promise<boolean> {
     for (;;) {
       try {
         await this.#host.store.bodies.put(k, blob);
         return true;
       } catch (e) {
         if (!isFull(e)) throw e;
-        if (!(await this.#evict(k))) return false;
+        if (!(await this.#evict(k, mine))) return false;
       }
     }
   }
-  async #evict(keep: string): Promise<boolean> {
+  async #evict(keep: string, mine: boolean): Promise<boolean> {
     const dropped = await this.#host.store.tx('readwrite', async (tx) => {
       const { all } = await filesInUse(tx);
+      const busy = (f: StoredFile): number => Number(this.#receiving.has(f.k));
       const [oldest] = (await tx.all('files'))
-        .filter((f) => (f.state === 'here' || f.state === 'getting') && !f.lost && !all.has(f.k) && !keep.startsWith(`${f.body}#`))
-        .sort((a, b) => a.at - b.at);
+        .filter((f) => (f.state === 'here' || f.state === 'getting') && (mine || !busy(f)) && !f.lost && !all.has(f.k) && !keep.startsWith(`${f.body}#`))
+        .sort((a, b) => busy(a) - busy(b) || a.at - b.at);
       if (oldest) tx.del('files', oldest.k);
       return oldest !== undefined;
     });
-    if (dropped) await this.collect();
-    return dropped;
+    // 捨てるものがなくても、記録のない中身が残っていれば、空く
+    return (await this.collect()) || dropped;
   }
-  /** どのファイルからも指されていない中身を消す */
-  async collect(): Promise<void> {
+  /** どのファイルからも指されていない中身を消す。1つでも消したら true */
+  async collect(): Promise<boolean> {
     const { bodies } = this.#host.store;
     // 先に中身の一覧を取る。逆だと、間に足されたファイルの中身を消してしまう
     const keys = await bodies.keys();
@@ -155,6 +168,7 @@ export class FileRoom {
     });
     const unused = keys.filter((k) => !used.has(k.slice(0, k.lastIndexOf('#'))));
     if (unused.length > 0) await bodies.del(unused);
+    return unused.length > 0;
   }
   /** 開いたときの片づけ */
   async tidy(): Promise<void> {
@@ -400,25 +414,38 @@ export class FileRoom {
     if (body) return body;
     if (ref.missing) throw new CloudError('no_file');
 
+    if (o.signal?.aborted) throw new CloudError('offline');
+
     // 同じファイルを2回開いたら、1回だけ受け取る
     let going = this.#receiving.get(k);
     if (!going) {
-      const now = { done: 0, size: ref.size, watchers: new Set<(done: number, size: number) => void>(), result: null as unknown as Promise<Blob> };
       const stop = new AbortController();
-      o.signal?.addEventListener('abort', () => stop.abort());
+      const now = { done: 0, watchers: new Set<(done: number, size: number) => void>(), waiting: 0, stop, result: null as unknown as Promise<Blob> };
       now.result = this.#inTurn(stop.signal, () => this.#receive(key, group, ref, stop.signal, (done) => {
         now.done = done;
         for (const watch of now.watchers) watch(done, ref.size);
         this.#host.emit();
-      })).finally(() => this.#receiving.delete(k));
+      })).finally(() => {
+        if (this.#receiving.get(k) === now) this.#receiving.delete(k);
+      });
       this.#receiving.set(k, (going = now));
     }
-    const { watchers } = going;
-    if (o.onProgress) watchers.add(o.onProgress);
+    const now = going;
+    if (o.onProgress) now.watchers.add(o.onProgress);
+    now.waiting++;
+    let leave = (): void => undefined;
+    const left = new Promise<never>((_, fail) => (leave = () => fail(new CloudError('offline'))));
+    o.signal?.addEventListener('abort', leave);
     try {
-      return await going.result;
+      return await Promise.race([now.result, left]);
     } finally {
-      if (o.onProgress) watchers.delete(o.onProgress);
+      o.signal?.removeEventListener('abort', leave);
+      if (o.onProgress) now.watchers.delete(o.onProgress);
+      // やめたのがこの呼び出しだけなら、ほかの呼び出しのために続ける
+      if (--now.waiting === 0 && this.#receiving.get(k) === now) {
+        this.#receiving.delete(k);
+        now.stop.abort();
+      }
     }
   }
   /** 同時に受け取る数を絞る。待っている間に止めたら、つながらないときと同じに終わる */
@@ -488,9 +515,15 @@ export class FileRoom {
       hashes.push(await sha256(new Uint8Array(await piece.arrayBuffer())));
       const n = pieces.push(piece) - 1;
       if (!keeping) return;
-      keeping = await this.#keepBody(pieceKey(body, n), piece);
+      keeping = await this.#keepBody(pieceKey(body, n), piece, false);
       if (!keeping) return drop();
-      await writeAs(key, async (tx) => tx.put('hashes', { k: body, list: hashes }));
+      keeping = await writeAs(key, async (tx) => {
+        // 置き場を空けるために捨てられたか、まとまりが見えなくなった。あとは残さない
+        if ((await tx.get('files', k))?.body !== body) return false;
+        tx.put('hashes', { k: body, list: hashes });
+        return true;
+      });
+      if (!keeping) return void (await this.collect());
       // 端末に置いたほうを使う。受け取った分が、メモリにたまらないように
       pieces[n] = (await store.bodies.get(pieceKey(body, n))) ?? piece;
     };
@@ -531,16 +564,17 @@ export class FileRoom {
       await drop();
       throw new CloudError('server');
     }
-    if (keeping) {
-      await writeAs(key, async (tx) => {
-        const f = await tx.get('files', k);
-        // 待つ間に、まとまりが見えなくなった
-        if (!f) throw new CloudError('not_found');
-        if (f.state === 'getting') tx.put('files', { ...f, state: 'here' });
-      }).catch(async (e: unknown) => {
-        await this.collect();
-        throw e;
+    let kept = false;
+    try {
+      kept = await writeAs(key, async (tx) => {
+        const f = keeping ? await tx.get('files', k) : undefined;
+        if (f?.state === 'getting') tx.put('files', { ...f, state: 'here' });
+        // 端末に残せなかった。置き場が足りないだけなら渡す。待つ間に、まとまりが見えなくなったのなら、渡さない
+        if (!f && !(await this.#host.visible(tx, group))) throw new CloudError('not_found');
+        return f !== undefined;
       });
+    } finally {
+      if (!kept) await this.collect();
     }
     return new Blob(pieces);
   }
