@@ -30,4 +30,5 @@ pub use bodies::Body;
 pub use cloud::{Cloud, GroupView, Held, ItemFile, ItemView, NewFile, Options, Outcome, Writer};
 pub use error::{Code, Error, Result};
 pub use files::{FileState, FileView, Progress};
+pub use store::Forgot;
 pub use wire::{Device, FileRef, History, Me, Person, Trash, Trashed, Usage, Version};

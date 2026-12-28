@@ -2,7 +2,7 @@
 -- 形を変えたら、store.rs の VERSION を上げ、前の形から移す
 
 -- me（登録）、token、seen（画面がどこまで届いているか）、n（送信待ちの番号）、mark、sweep、
--- sending（ファイルを送っているものと、その期限）。値は JSON
+-- sending（ファイルを送っているものと、その期限）、erasing（store.rs の ERASING）。値は JSON
 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT;
 
 CREATE TABLE groups (
@@ -18,10 +18,10 @@ CREATE TABLE groups (
 ) STRICT;
 
 CREATE TABLE items (
+  n INTEGER PRIMARY KEY,
   group_id TEXT NOT NULL,
   id TEXT NOT NULL,
   deleted INTEGER NOT NULL,
-  data TEXT NOT NULL,        -- JSON
   ver TEXT NOT NULL,
   stamp INTEGER NOT NULL,
   rev INTEGER NOT NULL,
@@ -31,7 +31,12 @@ CREATE TABLE items (
   known TEXT,
   mark INTEGER NOT NULL,
   other INTEGER NOT NULL,    -- 前に登録していた、別のサーバーから受け取った。番号は比べられない
-  PRIMARY KEY (group_id, id)
+  UNIQUE (group_id, id)
+) STRICT;
+-- 件の中身。印だけを変えるとき（受け取り直しなど）に、中身まで書き直さないように分けてある
+CREATE TABLE contents (
+  n INTEGER PRIMARY KEY REFERENCES items ON DELETE CASCADE,
+  data TEXT NOT NULL         -- JSON
 ) STRICT;
 -- いまの版が使うファイル
 CREATE TABLE refs (

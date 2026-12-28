@@ -268,8 +268,10 @@ export class RustCloud implements Client {
   register(code: string, name: string): Promise<void> {
     return this.#do('register', { code, name });
   }
-  forget(): Promise<void> {
-    return this.#do('forget');
+  /** 最後の forget で、ディスクからも消し切れたか */
+  erased: boolean | null = null;
+  async forget(): Promise<void> {
+    this.erased = await this.#do<boolean>('forget');
   }
   groups: Client['groups'] = (service) => this.#do('groups', { service });
   items: Client['items'] = (service, group) => this.#do('items', { service, ...(group !== undefined && { group }) });

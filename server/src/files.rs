@@ -511,6 +511,11 @@ impl Desk<'_> {
     pub fn take_over(&self) -> Result<()> {
         self.db.run("UPDATE strays SET due = 1 WHERE due = 2", []).map(drop)
     }
+    /// すぐ消してよいものがあるか。待っていたファイルを記録に戻すと、同じファイルの送りかけが要らなくなる。
+    /// 次の片づけまで置くと、もうないものを、使っている量に数え続ける
+    pub fn has_due(&self) -> Result<bool> {
+        self.db.has("SELECT 1 FROM strays WHERE due = 1", [])
+    }
     /// いますぐディスクから消すもの。消したら removed に渡す
     pub fn due(&self) -> Result<Vec<(bool, String)>> {
         self.db.all("SELECT whole, name FROM strays WHERE due = 1 ORDER BY name", [], |r| Ok((r.get(0)?, r.get(1)?)))

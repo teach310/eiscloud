@@ -26,7 +26,7 @@ class SmallStore extends MemoryStore {
     const { put, get, keys } = this.bodies;
     this.bodies.put = async (k, body) => {
       let total = body.size;
-      for (const key of await keys()) if (key !== k) total += (await get(key))!.size;
+      for (const key of await keys()) if (key !== k) total += (await get(key))?.size ?? 0;
       if (total > limit) throw new DOMException('full', 'QuotaExceededError');
       return put(k, body);
     };

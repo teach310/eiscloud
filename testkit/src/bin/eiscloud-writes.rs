@@ -1,6 +1,7 @@
 //! 端末の同期の部品に、2件ずつまとめて書かせ続ける。書けたと返るたびに、その番号を出す。
 //! 3つ目に大きさを渡すと、代わりに、その大きさのファイルを足し続け、足せたと返るたびに、その ID と、中身の1文字を出す。
-//! test/rust.test.ts が、途中で強制終了する。書く速さを測るのにも使う
+//! 回数の代わりに forget を渡すと、全部消す。held を渡すと、送れなかった分を読み、100 個目を持ったまま、標準入力が閉じるのを待つ。
+//! test/rust.test.ts が、途中で強制終了したり、書ける大きさを絞ったり、使うメモリを見たりする。書く速さを測るのにも使う
 
 #![forbid(unsafe_code)]
 
@@ -14,7 +15,7 @@ use eiscloud_client::Body;
 use eiscloud_client::outside::{Later, Net, Offline, Outside, PartInfo, Received, Reply, Wanted, clock, entropy};
 use eiscloud_client::protocol::Scope;
 use eiscloud_client::store::Store;
-use eiscloud_client::{Cloud, Options};
+use eiscloud_client::{Cloud, Held, Options};
 
 /// 登録だけを受け付ける
 struct Fake;
@@ -63,12 +64,31 @@ fn now<T>(work: impl Future<Output = T>) -> T {
     }
 }
 
+fn hold(cloud: &Cloud) {
+    let (mut count, mut size) = (0, 0);
+    let each = |h: Held| {
+        count += 1;
+        size += h.data.len();
+        if count == 100 {
+            println!("{size}");
+            let _ = std::io::stdin().read(&mut [0]);
+        }
+    };
+    cloud.each_held(None, each).expect("読む");
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let dir = args.next().expect("フォルダ");
-    let count: u64 = args.next().and_then(|n| n.parse().ok()).expect("回数");
+    let what = args.next().expect("回数か、すること");
     let store = Rc::new(Store::open(Path::new(&dir)).expect("開く"));
     let cloud = now(Cloud::open(store, Rc::new(Fake), Rc::new(Real), Options { merge_ms: 0, ..Options::default() })).expect("開く");
+    match what.as_str() {
+        "forget" => return println!("{:?}", now(cloud.forget()).expect("消す")),
+        "held" => return hold(&cloud),
+        _ => {}
+    }
+    let count: u64 = what.parse().expect("回数");
     if cloud.person().is_none() {
         now(cloud.register("x", "x")).expect("登録");
     }

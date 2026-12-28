@@ -265,6 +265,10 @@ impl Shelf for Faulty<'_, '_> {
         self.whole()?;
         Ok(None)
     }
+    fn in_place(&self) -> std::io::Result<bool> {
+        self.whole()?;
+        self.folder.in_place()
+    }
 }
 
 /// 控え、戻し、続き、確認。どれもサーバーの外の仕事で、データベースの場所だけを受け取る
@@ -381,11 +385,16 @@ impl Kit {
             let random = whole(h, "random").and_then(|n| u32::try_from(n).ok());
             outside.with(|s| *s = (whole(h, "now").unwrap_or_default(), random, whole(h, "free").unwrap_or(i64::MAX)));
         };
-        // 控えの途中で、置き場所に書けるほかの人が、path を to へのリンクに替える。前のものは away によける
+        // 控えの途中で、置き場所に書けるほかの人が、path を to へのリンクに替える。前のものは away によける。
+        // to がなければ名前を変えるだけ、空の文字なら、空のフォルダを代わりに置く
         if op == "swap" {
-            let [path, to, away] = ["path", "to", "away"].map(|key| text(h, key).unwrap_or_default());
+            let [path, away] = ["path", "away"].map(|key| text(h, key).unwrap_or_default());
             if std::fs::rename(&path, away).is_ok() {
-                std::os::unix::fs::symlink(to, path).expect("リンク");
+                match text(h, "to") {
+                    Some(to) if to.is_empty() => std::fs::create_dir(path).expect("フォルダ"),
+                    Some(to) => std::os::unix::fs::symlink(to, path).expect("リンク"),
+                    None => {}
+                }
             }
             return done("null".into());
         }
