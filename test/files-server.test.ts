@@ -176,6 +176,8 @@ test('どこで強制終了しても、「預かった」と返したファイ�
     for (const f of accepted) assert.ok(done.has(f), '預かったのに、ない');
   }
   assert.equal(await cloud.sendFiles(), 'ok');
+  // 預かった直後、使う件を送る前に止まっていると、送るファイルはもうなく、sendFiles は同期しない。件は、次の同期で送られる
+  assert.equal(await cloud.sync(), 'ok');
   assert.equal(await cloud.pendingCount(), 0);
   assert.ok(accepted.size > 10);
   const { used } = await cloud.fileUsage();
