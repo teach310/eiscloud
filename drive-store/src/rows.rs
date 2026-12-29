@@ -6,9 +6,9 @@ use eisdrive::state::{Blob, Row, Rows, Spot, Stat};
 use eisdrive_disk::write::Old;
 use rusqlite::{Connection, params};
 
+use crate::Left;
 use crate::codec::{read_strings, strings};
 use crate::error::{Error, Result};
-use crate::Left;
 
 pub(crate) fn hash(bytes: Vec<u8>) -> Result<Hash> {
     bytes.try_into().map_err(|_| Error::Corrupt)
@@ -120,18 +120,10 @@ pub(crate) fn read(db: &Connection, space: i64) -> Result<Rows> {
 
 pub(crate) fn put_old(db: &Connection, space: i64, left: &Left) -> Result<()> {
     let Left { old, id, at } = left;
-    db.prepare_cached("INSERT OR REPLACE INTO olds (space, name, hash, ino, size, mtime, ctime, id, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")?
-        .execute(params![
-            space,
-            old.name,
-            old.hash,
-            old.stat.ino as i64,
-            old.stat.size as i64,
-            old.stat.mtime,
-            old.stat.ctime,
-            id,
-            at
-        ])?;
+    db.prepare_cached(
+        "INSERT OR REPLACE INTO olds (space, name, hash, ino, size, mtime, ctime, id, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )?
+    .execute(params![space, old.name, old.hash, old.stat.ino as i64, old.stat.size as i64, old.stat.mtime, old.stat.ctime, id, at])?;
     Ok(())
 }
 

@@ -40,7 +40,9 @@ impl From<rusqlite::Error> for Error {
         use rusqlite::Error as E;
         use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
         match e {
-            E::FromSqlConversionFailure(..) | E::IntegralValueOutOfRange(..) | E::InvalidColumnType(..) | E::Utf8Error(..) => Error::Corrupt,
+            E::FromSqlConversionFailure(..) | E::IntegralValueOutOfRange(..) | E::InvalidColumnType(..) | E::Utf8Error(..) => {
+                Error::Corrupt
+            }
             e => match e.sqlite_error_code() {
                 Some(DatabaseCorrupt | NotADatabase) => Error::Corrupt,
                 code => Error::Db(code),
