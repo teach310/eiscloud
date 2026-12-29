@@ -1,0 +1,433 @@
+//! フォルダを持ち、見直し1回を順に進める。
+
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+
+use eisdrive::gate::{self, Gate, Health, Question};
+use eisdrive::plan::{self, Act, Input, Moving, Plan, Settings};
+use eisdrive::ports::{Ask, Bin, Disk};
+use eisdrive::state::{Rows, Scan, Server, Sort, Stat};
+use eisdrive::{Hash, Id};
+use eisdrive_disk::local::OWN;
+use eisdrive_disk::write::{Marked, Writer};
+use eisdrive_store::{Area, Change, Store};
+
+use crate::Remote;
+
+/// 本人に見せること。道の名前が入るので、ログには出さない
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Note {
+    pub area: Area,
+    /// そろえるフォルダからの道。分からなければ空
+    pub path: String,
+    pub why: Why,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Why {
+    NotSent,
+    Full,
+    Nearly,
+    TooLong,
+    Blocked,
+    NoBody,
+    Fighting,
+    Unreadable,
+    Spent,
+    Vanished,
+    /// 名前や場所を、サーバーに合わせられなかった
+    Stuck,
+    /// `old/` に残った本人のものを、まだフォルダに戻せない
+    NotRestored,
+    /// この件の動きがエラーになった。間を空けて、また試す
+    Failed(io::ErrorKind),
+}
+
+/// フォルダを止めている理由
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stop {
+    /// [`Engine::adopt`] をまだ呼んでいない
+    NotAdopted,
+    Missing,
+    Replaced,
+    Empty,
+    /// ほかの端末のフォルダになっている
+    OtherTerminal,
+    /// サーバーとの同期が、まだ終わっていない
+    NotReady,
+    /// 開き直したときの続きが、できていない
+    Recovery,
+    /// 手元の記録のエラー
+    Records,
+    /// ディスクがいっぱいなど、この回を続けられないエラー
+    Failed(io::ErrorKind),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Running,
+    Stopped(Stop),
+}
+
+/// 見直し1回の結果
+#[derive(Debug, Default)]
+pub struct Report {
+    /// したことの数
+    pub done: usize,
+    /// 次に見るまでの時間の目安（ミリ秒）
+    pub next: i64,
+    pub folders: Vec<(Area, State)>,
+    pub notes: Vec<Note>,
+}
+
+#[derive(Debug)]
+pub enum AdoptError {
+    /// [`Engine::add`] していないまとまり
+    Unknown,
+    /// ほかの端末のフォルダか、分からない形の `.eisdrive/` がある
+    Taken,
+    Io(io::Error),
+    Records(eisdrive_store::Error),
+}
+
+impl std::fmt::Display for AdoptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AdoptError::Unknown => f.write_str("設定にないフォルダ"),
+            AdoptError::Taken => f.write_str("ほかの端末が使っているフォルダ"),
+            AdoptError::Io(e) => write!(f, "{}", e.kind()),
+            AdoptError::Records(e) => write!(f, "{e}"),
+        }
+    }
+}
+impl std::error::Error for AdoptError {}
+impl From<io::Error> for AdoptError {
+    fn from(e: io::Error) -> Self {
+        AdoptError::Io(e)
+    }
+}
+impl From<eisdrive_store::Error> for AdoptError {
+    fn from(e: eisdrive_store::Error) -> Self {
+        AdoptError::Records(e)
+    }
+}
+
+/// この回の途中で、続けられなくなった
+#[derive(Debug)]
+pub(crate) enum Halt {
+    /// このフォルダだけ止める
+    Folder(Stop),
+    /// この回を止める
+    Round(Stop),
+}
+
+impl From<eisdrive_store::Error> for Halt {
+    fn from(_: eisdrive_store::Error) -> Halt {
+        Halt::Round(Stop::Records)
+    }
+}
+
+/// 動きの失敗
+#[derive(Debug)]
+pub(crate) enum Fail {
+    /// この件だけを飛ばす
+    One(io::ErrorKind),
+    Halt(Halt),
+}
+
+impl From<io::Error> for Fail {
+    fn from(e: io::Error) -> Fail {
+        use io::ErrorKind::*;
+        if e.get_ref().is_some_and(|inner| inner.is::<eisdrive_store::Error>()) {
+            Fail::Halt(Halt::Round(Stop::Records))
+        } else if matches!(e.kind(), StorageFull | QuotaExceeded) {
+            Fail::Halt(Halt::Round(Stop::Failed(e.kind())))
+        } else {
+            Fail::One(e.kind())
+        }
+    }
+}
+impl From<eisdrive_store::Error> for Fail {
+    fn from(e: eisdrive_store::Error) -> Fail {
+        Fail::Halt(e.into())
+    }
+}
+
+/// 失敗した動きの、次に試す時刻
+pub(crate) struct Retry {
+    pub at: i64,
+    pub wait: i64,
+    /// 失敗したときの、相手の姿。変わったら、すぐ試す
+    pub sign: u64,
+}
+
+pub(crate) struct Folder<D> {
+    pub area: Area,
+    pub disk: D,
+    pub settings: Settings,
+    /// 読んだハッシュ。番号 → 姿とハッシュ
+    pub hashes: HashMap<u64, (Stat, Hash)>,
+    /// 件と動きの種類ごとの、失敗
+    pub retries: HashMap<(String, u8), Retry>,
+    pub recovered: bool,
+}
+
+/// この回で見たフォルダ
+pub(crate) struct View {
+    pub rows: Rows,
+    pub scan: Scan,
+}
+
+pub struct Engine<D: Disk, B: Bin, R: Remote, A: Ask> {
+    pub(crate) store: Store,
+    pub(crate) folders: Vec<Folder<D>>,
+    pub(crate) bin: B,
+    pub(crate) remote: R,
+    ask: A,
+    pub(crate) random: Box<dyn FnMut() -> [u8; 16]>,
+}
+
+pub(crate) fn hex(bytes: [u8; 16]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+const IDLE: i64 = 60_000;
+
+impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
+    /// `random` は、新しい件の ID、削除の番号、端末の番号に使う。使い回さない乱数を返す
+    pub fn new(store: Store, bin: B, remote: R, ask: A, random: Box<dyn FnMut() -> [u8; 16]>) -> Self {
+        Engine { store, folders: Vec::new(), bin, remote, ask, random }
+    }
+
+    /// そろえるフォルダを足す。まとまりごとに1つで、2度目は置き換える
+    pub fn add(&mut self, area: Area, disk: D, settings: Settings) {
+        self.folders.retain(|f| f.area != area);
+        self.folders.push(Folder { area, disk, settings, hashes: HashMap::new(), retries: HashMap::new(), recovered: false });
+        self.folders.sort_by_key(|f| f.area == Area::Family);
+    }
+
+    /// フォルダを使い始める。印（`.eisdrive/id`）のないフォルダだけ。印を書く前に落ちたら、もう一度呼ぶ。
+    /// 前のフォルダの控えは空にする（新しいフォルダにないものを、消したことにしない）
+    pub fn adopt(&mut self, area: Area) -> Result<(), AdoptError> {
+        let at = self.folders.iter().position(|f| f.area == area).ok_or(AdoptError::Unknown)?;
+        let random = (self.random)();
+        let folder = &mut self.folders[at];
+        let space = self.store.space(area);
+        let root = folder.disk.root()?;
+        if !root.there {
+            return Err(io::Error::from(io::ErrorKind::NotFound).into());
+        }
+        if folder.disk.stat(&Path::new(OWN).join("id"))?.is_some() {
+            let same = space.known()?.is_some_and(|k| {
+                (k.device, k.ino) == (root.device, root.ino) && root.mark.is_some_and(|(terminal, _)| terminal == k.mark.0)
+            });
+            return if same { Ok(()) } else { Err(AdoptError::Taken) };
+        }
+        space.clear()?;
+        let terminal = u64::from_le_bytes(random[..8].try_into().expect("8バイト"));
+        let known = space.adopt(root.device, root.ino, terminal)?;
+        let mut journal = space.journal();
+        let mut writer = Writer { disk: &folder.disk, journal: &mut journal, bin: &self.bin };
+        folder.recovered = false;
+        match writer.mark(known.terminal, known.count)? {
+            Marked::Written => Ok(()),
+            Marked::Other(_) => Err(AdoptError::Taken),
+        }
+    }
+
+    /// 見直し1回
+    pub fn look(&mut self, now: i64) -> Report {
+        let mut report = Report { next: IDLE, ..Report::default() };
+        let mut states: Vec<State> = vec![State::Running; self.folders.len()];
+        if let Err(stop) = self.round(now, &mut states, &mut report) {
+            for state in states.iter_mut().filter(|s| **s == State::Running) {
+                *state = State::Stopped(stop);
+            }
+        }
+        report.folders = self.folders.iter().zip(states).map(|(f, s)| (f.area, s)).collect();
+        // 質問は、保存してあるものを出す
+        let gates: Vec<Gate> = [Area::Mine, Area::Family].iter().filter_map(|&a| self.store.space(a).gate().ok()).collect();
+        let questions: Vec<&Question> = gates.iter().flat_map(|g| g.questions.values()).collect();
+        self.ask.show(&questions);
+        report
+    }
+
+    /// 答えを、番号の合う `Gate` に渡して、すぐ保存する
+    fn answers(&mut self) -> Result<(), Stop> {
+        let answers = self.ask.answers();
+        if answers.is_empty() {
+            return Ok(());
+        }
+        for area in [Area::Mine, Area::Family] {
+            let space = self.store.space(area);
+            let mut gate = space.gate().map_err(|_| Stop::Records)?;
+            let mut any = false;
+            for &(no, answer) in &answers {
+                any |= gate.answer(no, answer);
+            }
+            if any {
+                space.apply(&Change { gate: Some(&gate), ..Change::default() }).map_err(|_| Stop::Records)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `Err` は、この回の全部を止める理由
+    fn round(&mut self, now: i64, states: &mut [State], report: &mut Report) -> Result<(), Stop> {
+        self.answers()?;
+        let count = self.folders.len();
+        let mut views: Vec<Option<View>> = Vec::new();
+        for (i, state) in states.iter_mut().enumerate().take(count) {
+            views.push(match self.view(i, now) {
+                Ok(view) => Some(view),
+                Err(Halt::Folder(stop)) => {
+                    *state = State::Stopped(stop);
+                    None
+                }
+                Err(Halt::Round(stop)) => return Err(stop),
+            });
+        }
+        let moving: Vec<Option<Moving>> = views.iter().map(|v| v.as_ref().map(|v| Moving::of(&v.rows, &v.scan))).collect();
+        let empty = Moving::default();
+
+        let mut plans: Vec<Option<(Plan, Server)>> = Vec::new();
+        for i in 0..count {
+            let Some(view) = &views[i] else {
+                plans.push(None);
+                continue;
+            };
+            let area = self.folders[i].area;
+            let server = match self.remote.state(area) {
+                Ok(Some(server)) => server,
+                Ok(None) => {
+                    states[i] = State::Stopped(Stop::NotReady);
+                    plans.push(None);
+                    continue;
+                }
+                Err(e) => return Err(Stop::Failed(e.kind())),
+            };
+            // もう片方は、設定にあるものだけを数える
+            let other = (0..count).find(|&j| j != i);
+            let blind = other.is_some_and(|j| moving[j].is_none());
+            let other = other.and_then(|j| moving[j].as_ref()).unwrap_or(&empty);
+            let space = self.store.space(area);
+            let mut gate = space.gate().map_err(|_| Stop::Records)?;
+            self.store.number(&mut gate).map_err(|_| Stop::Records)?;
+            let input =
+                Input { now, settings: &self.folders[i].settings, rows: &view.rows, scan: &view.scan, server: &server, moving: other };
+            let random = &mut self.random;
+            let mut plan = plan::plan(&input, &mut gate, &mut || hex(random()));
+            space.apply(&Change { gate: Some(&gate), ..Change::default() }).map_err(|_| Stop::Records)?;
+            // 移した先が分からないので、消さない
+            if blind {
+                plan.acts.retain(|a| !matches!(a, Act::Delete { .. }));
+            }
+            plans.push(Some((plan, server)));
+        }
+
+        for i in 0..count {
+            let (Some(view), Some((plan, server))) = (&views[i], &plans[i]) else { continue };
+            self.notes(i, view, plan, server, report);
+            let done = self.carry_out(i, now, view, plan, server, report).and_then(|()| self.tidy_old(i, now, report));
+            // 途中で止めると記録が残る。次の見直しは、続きをしてから
+            if done.is_err() {
+                self.folders[i].recovered = false;
+            }
+            match done {
+                Ok(()) => {}
+                Err(Halt::Folder(stop)) => states[i] = State::Stopped(stop),
+                Err(Halt::Round(stop)) => return Err(stop),
+            }
+        }
+        if report.done > 0 {
+            report.next = report.next.min(1000);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn health(&self, i: usize) -> Result<Health, Halt> {
+        let folder = &self.folders[i];
+        let known = self.store.space(folder.area).known()?.ok_or(Halt::Folder(Stop::NotAdopted))?;
+        let root = folder.disk.root().map_err(|e| Halt::Folder(Stop::Failed(e.kind())))?;
+        Ok(gate::health(root, known))
+    }
+
+    /// 控えを進める前に、印を1つ先にする
+    pub(crate) fn advance(&mut self, i: usize) -> Result<(), Halt> {
+        let folder = &self.folders[i];
+        let space = self.store.space(folder.area);
+        let known = space.folder()?.ok_or(Halt::Folder(Stop::NotAdopted))?;
+        let mut journal = space.journal();
+        let mut writer = Writer { disk: &folder.disk, journal: &mut journal, bin: &self.bin };
+        match writer.mark(known.terminal, known.count.wrapping_add(1)) {
+            Ok(Marked::Written) => {}
+            Ok(Marked::Other(_)) => return Err(Halt::Folder(Stop::OtherTerminal)),
+            Err(e) => return Err(halt(e)),
+        }
+        space.advance()?;
+        Ok(())
+    }
+
+    /// 見てよいフォルダかを確認し、残った続きをして、控えと一覧を読む
+    fn view(&mut self, i: usize, now: i64) -> Result<View, Halt> {
+        let health = self.health(i)?;
+        match health {
+            Health::Good | Health::Rewound => {}
+            Health::Missing => return Err(Halt::Folder(Stop::Missing)),
+            Health::Replaced => return Err(Halt::Folder(Stop::Replaced)),
+            Health::Empty => return Err(Halt::Folder(Stop::Empty)),
+        }
+        if !self.folders[i].recovered {
+            self.recover(i, now)?;
+        }
+        let area = self.folders[i].area;
+        if health == Health::Rewound {
+            self.store.space(area).clear()?;
+            self.advance(i)?;
+        }
+        let folder = &mut self.folders[i];
+        let mut scan = folder.disk.scan().map_err(|e| Halt::Folder(Stop::Failed(e.kind())))?;
+        let mut kept = HashMap::new();
+        for entry in scan.iter_mut().filter(|e| e.sort == Sort::File) {
+            if let Some(&(stat, hash)) = folder.hashes.get(&entry.stat.ino).filter(|(stat, _)| *stat == entry.stat) {
+                entry.hash = Some(hash);
+                kept.insert(stat.ino, (stat, hash));
+            }
+        }
+        folder.hashes = kept;
+        Ok(View { rows: self.store.space(area).rows()?, scan })
+    }
+
+    fn notes(&self, i: usize, view: &View, plan: &Plan, server: &Server, report: &mut Report) {
+        use eisdrive::plan::Note as N;
+        let area = self.folders[i].area;
+        let entry = |e: usize| crate::act::entry_path(&view.scan, e).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let item = |id: &Id| match plan.item.iter().position(|x| x.as_ref() == Some(id)) {
+            Some(e) => entry(e),
+            None => server.get(id).and_then(|t| t.as_live()).map(|l| l.node.name.clone()).unwrap_or_default(),
+        };
+        for note in &plan.notes {
+            let (path, why) = match note {
+                N::NotSent(e) => (entry(*e), Why::NotSent),
+                N::Full(e) => (entry(*e), Why::Full),
+                N::Nearly => (String::new(), Why::Nearly),
+                N::TooLong(id) => (item(id), Why::TooLong),
+                N::Blocked(id) => (item(id), Why::Blocked),
+                N::NoBody(id) => (item(id), Why::NoBody),
+                N::Fighting(id) => (item(id), Why::Fighting),
+                N::Unreadable(id) => (item(id), Why::Unreadable),
+                N::Spent(id) => (item(id), Why::Spent),
+                N::Vanished(id) => (item(id), Why::Vanished),
+            };
+            report.notes.push(Note { area, path, why });
+        }
+    }
+}
+
+pub(crate) fn halt(e: io::Error) -> Halt {
+    match Fail::from(e) {
+        Fail::One(kind) => Halt::Folder(Stop::Failed(kind)),
+        Fail::Halt(halt) => halt,
+    }
+}

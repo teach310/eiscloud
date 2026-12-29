@@ -817,6 +817,63 @@ fn moving_between_groups_waits_for_the_new_copy() {
     assert_eq!(from.words(), "消す");
 }
 
+/// 両方のまとまりで、送った直後に消した同じ中身。届いたと分かれば、待ち合わずに両方消える
+#[test]
+fn two_unconfirmed_copies_do_not_wait_for_each_other() {
+    let gone = || {
+        let mut s = Set::new();
+        s.synced("x", Kind::File, None, "a.txt", 11);
+        s.rows.get_mut("x").unwrap().confirmed = false;
+        s.scan.clear();
+        s
+    };
+    let mut both = [gone(), gone()];
+    for want in ["知る", "消す"] {
+        let moving = [0, 1].map(|i| Moving::of(&both[1 - i].rows, &both[1 - i].scan));
+        for (s, moving) in both.iter_mut().zip(moving) {
+            s.moving = moving;
+            let plan = s.plan();
+            assert_eq!(plan.acts.iter().map(word).collect::<Vec<_>>(), [want]);
+            if let Act::Know { id, row } = &plan.acts[0] {
+                s.rows.insert(id.clone(), (**row).clone());
+            }
+        }
+    }
+
+    // まだ届いていない
+    let mut s = gone();
+    s.moving.contents.insert(hash(11));
+    s.there("x").pending = true;
+    assert_eq!(s.words(), "");
+    // 送ったものが断られ、サーバーは古い中身のまま
+    let mut s = gone();
+    s.moving.contents.insert(hash(12));
+    let row = s.rows.get_mut("x").unwrap();
+    (row.blob, row.node.content, row.node.past) = (blob(12), 2, vec![mark(&hash(11))]);
+    assert_eq!(s.words(), "");
+    // 名前だけが違うのは、中身が届いている
+    let mut s = gone();
+    s.moving.contents.insert(hash(11));
+    let row = s.rows.get_mut("x").unwrap();
+    (row.node.name, row.node.place) = ("b.txt".into(), 2);
+    assert_eq!(s.words(), "知る");
+}
+
+/// 届いたことを控えに書く回も、多く消えた質問は、同じ数で出る
+#[test]
+fn unconfirmed_deletions_are_counted_the_same() {
+    for (gone, asks) in [(9, false), (10, true)] {
+        let mut s = many(40);
+        s.rows.values_mut().for_each(|r| r.confirmed = false);
+        s.scan.truncate(40 - gone);
+        let plan = s.plan();
+        let count = |want: &str| plan.acts.iter().filter(|a| word(a) == want).count();
+        // 残っている件も「知る」になる
+        assert_eq!((count("消す"), count("知る")), if asks { (0, 40) } else { (gone, 40 - gone) });
+        assert_eq!(s.gate.questions.get(&Topic::DeletedHere).map(|q| q.ids.len()), asks.then_some(gone));
+    }
+}
+
 fn many(count: u64) -> Set {
     let mut s = Set::new();
     for i in 0..count {
@@ -1357,6 +1414,72 @@ fn an_answer_to_restore_waits_for_an_open_file() {
     }
     s.scan.iter_mut().for_each(|e| e.locked = false);
     assert_eq!(sent_or_trashed(&s.plan()), ["a", "b", "c", "d"]);
+}
+
+/// 開き直した直後のように、まだ読んでいない件がある回をはさんでも、「戻す」は効く
+#[test]
+fn an_answer_to_restore_changes_outlives_a_round_before_reading() {
+    let (mut s, no) = changed_here();
+    assert!(s.gate.answer(no, Answer::Restore));
+    s.scan[0].hash = None;
+    assert_eq!(s.words(), "読む ごみ箱 ごみ箱 ごみ箱");
+    s.edit(0, 21);
+    assert_eq!(s.words(), "ごみ箱 ごみ箱 ごみ箱 ごみ箱");
+}
+
+#[test]
+fn an_answer_to_restore_deletions_from_others_outlives_a_round_before_reading() {
+    let mut s = many(40);
+    for i in 0..20 {
+        s.server.insert(format!("f{i:03}"), There::gone("g", Some("7")));
+    }
+    assert!(s.plan().acts.is_empty());
+    let no = s.gate.questions[&Topic::DeletedThere].no;
+    assert!(s.gate.answer(no, Answer::Restore));
+    s.scan[0].stat.ctime = 200;
+    s.plan();
+    // 置き直した19件は、サーバーに届いた
+    for i in 1..20 {
+        let row = &s.rows[&format!("f{i:03}")];
+        let there = There::Live(Box::new(live(row.node.clone(), row.blob.clone())));
+        s.server.insert(format!("f{i:03}"), there);
+    }
+    s.scan[0].hash = Some(hash(1000));
+    let plan = s.plan();
+    assert_eq!(plan.acts.iter().filter(|a| matches!(a, Act::Put { .. })).count(), 1);
+    assert!(!plan.acts.iter().any(|a| matches!(a, Act::Trash { .. })), "{:?}", plan.acts);
+}
+
+/// 中の見えないフォルダがある回をはさむ
+#[test]
+fn an_answer_to_restore_deletions_here_outlives_a_round_without_seeing() {
+    let mut s = Set::new();
+    s.synced("d", Kind::Dir, None, "d", 1);
+    s.synced("in", Kind::File, Some(0), "in", 2);
+    for i in 0..20 {
+        s.synced(&format!("f{i:03}"), Kind::File, None, &format!("{i}.txt"), 1000 + i);
+    }
+    s.scan.truncate(1);
+    assert!(s.plan().acts.is_empty());
+    let no = s.gate.questions[&Topic::DeletedHere].no;
+    assert!(s.gate.answer(no, Answer::Restore));
+    s.scan[0].unread = true;
+    s.plan();
+    s.scan[0].unread = false;
+    let plan = s.plan();
+    assert!(plan.acts.iter().any(|a| matches!(a, Act::Forget { id } if id == "in")), "{:?}", plan.acts);
+    assert!(!plan.acts.iter().any(|a| matches!(a, Act::Delete { .. })), "{:?}", plan.acts);
+}
+
+/// 読んだら、答えたときと違う中身だった。「戻す」は効かない
+#[test]
+fn an_answer_to_restore_does_not_cover_what_is_read_later() {
+    let (mut s, no) = changed_here();
+    assert!(s.gate.answer(no, Answer::Restore));
+    s.scan[0].hash = None;
+    s.plan();
+    s.edit(0, 31);
+    assert_eq!(s.words(), "書く ごみ箱 ごみ箱 ごみ箱");
 }
 
 /// 開いているファイルは、名前も場所も印も変えない。鍵がなくなったら、する

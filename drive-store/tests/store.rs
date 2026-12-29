@@ -186,7 +186,7 @@ impl Rng {
     }
     fn left(&mut self, name: &str, at: i64) -> Left {
         let old = Old { name: name.into(), hash: self.maybe(Rng::hash), stat: self.stat() };
-        Left { old, id: self.maybe(Rng::text), at }
+        Left { old, id: self.maybe(Rng::text), at, was: self.text(), restore: self.below(2) == 0 }
     }
 }
 

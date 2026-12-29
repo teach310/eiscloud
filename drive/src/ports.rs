@@ -29,6 +29,9 @@ pub trait Disk {
     fn scan(&self) -> io::Result<Scan>;
     /// 読む前とあとで姿が違えば None
     fn hash(&self, path: &Path) -> io::Result<Option<(Hash, Stat)>>;
+    /// 本人のふつうのファイルを、読むためだけに開く。開き方は [`Disk::hash`] と同じで、リンクはたどらない。
+    /// 読む間に変わることがあるので、読んだ側が、中身と姿を確認する
+    fn read(&self, path: &Path) -> io::Result<Box<dyn io::Read>>;
     /// `.eisdrive/` と、その中の置き場を作る。あれば、そのまま使う
     fn prepare(&self) -> io::Result<()>;
     /// `.eisdrive/new` に書き終えた `new` を、印（`.eisdrive/id`）に付け替えて書き切る。前の印は上書きする。

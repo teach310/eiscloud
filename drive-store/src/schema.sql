@@ -67,6 +67,8 @@ CREATE TABLE olds (
   ctime INTEGER NOT NULL,
   id TEXT,
   at INTEGER NOT NULL,
+  was TEXT NOT NULL,
+  restore INTEGER NOT NULL,
   PRIMARY KEY (space, name)
 ) STRICT, WITHOUT ROWID;
 
