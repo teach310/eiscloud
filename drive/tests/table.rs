@@ -1482,6 +1482,103 @@ fn an_answer_to_restore_does_not_cover_what_is_read_later() {
     assert_eq!(s.words(), "書く ごみ箱 ごみ箱 ごみ箱");
 }
 
+/// サーバーの姿が分からない回。送れなかった分は `Strange`、まだ分からない件は一覧にない
+fn hide(s: &mut Set, id: &str, strange: bool) -> There {
+    let was = if strange { s.server.insert(id.into(), There::Strange) } else { s.server.remove(id) };
+    was.expect("ある件")
+}
+fn ids<'a>(plan: &'a Plan, what: &str) -> Vec<&'a str> {
+    let acts = plan.acts.iter().filter(|a| word(a) == what);
+    acts.filter_map(|a| match a {
+        Act::Put { id, .. } | Act::Delete { id, .. } | Act::Trash { id, .. } | Act::Forget { id } => Some(id.as_str()),
+        _ => None,
+    })
+    .collect()
+}
+
+/// 1件だけが分からなくなる。答えをなくすと、聞く数より少ないので、聞かずに進む
+#[test]
+fn an_answer_to_restore_deletions_from_others_outlives_a_round_without_the_server() {
+    for (strange, again) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (mut s, _) = gone_there();
+        assert!(s.plan().acts.is_empty());
+        let no = s.gate.questions[&Topic::DeletedThere].no;
+        assert!(s.gate.answer(no, Answer::Restore));
+        let was = hide(&mut s, "f000", strange);
+        s.plan();
+        // `again` は、分からない間に消し直された
+        s.server.insert("f000".into(), if again { There::gone("e", Some("7")) } else { was });
+        let plan = s.plan();
+        let want: &[&str] = if again { &["f000"] } else { &[] };
+        assert_eq!(ids(&plan, "ごみ箱"), want, "{strange} {again}");
+        assert_eq!(ids(&plan, "書く").len(), 20 - want.len(), "{strange} {again}");
+    }
+}
+
+#[test]
+fn an_answer_to_restore_deletions_here_outlives_a_round_without_the_server() {
+    for (strange, again) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut s = many(40);
+        s.scan.truncate(20);
+        assert!(s.plan().acts.is_empty());
+        let no = s.gate.questions[&Topic::DeletedHere].no;
+        assert!(s.gate.answer(no, Answer::Restore));
+        let was = hide(&mut s, "f039", strange);
+        s.plan();
+        s.server.insert("f039".into(), was);
+        // `again` は、分からない間に版が替わった
+        if again {
+            s.there("f039").ver = "8".into();
+        }
+        let plan = s.plan();
+        let want: &[&str] = if again { &["f039"] } else { &[] };
+        assert_eq!(ids(&plan, "消す"), want, "{strange} {again}");
+        assert_eq!(ids(&plan, "忘れる").len(), 20 - want.len(), "{strange} {again}");
+    }
+}
+
+#[test]
+fn an_answer_to_restore_changes_outlives_a_round_without_the_server() {
+    for (strange, again) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (mut s, no) = changed_here();
+        assert!(s.gate.answer(no, Answer::Restore));
+        let was = hide(&mut s, "a", strange);
+        s.plan();
+        s.server.insert("a".into(), was);
+        // `again` は、分からない間に直した
+        if again {
+            s.edit(0, 31);
+        }
+        let plan = s.plan();
+        let want: &[&str] = if again { &["a"] } else { &[] };
+        assert_eq!(ids(&plan, "書く"), want, "{strange} {again}");
+        assert_eq!(ids(&plan, "ごみ箱").len(), 4 - want.len(), "{strange} {again}");
+    }
+}
+
+/// 消した印の番号がないと、分からない間の別の削除を見分けられない。「消してよい」は残さず、もう一度聞く
+#[test]
+fn an_agreement_without_a_deletion_number_does_not_outlive_a_round_without_the_server() {
+    for (answer, strange) in [(Answer::Allow, true), (Answer::Allow, false), (Answer::Restore, true), (Answer::Restore, false)] {
+        let mut s = many(40);
+        for i in 0..20 {
+            s.server.insert(format!("f{i:03}"), There::Gone(None));
+        }
+        assert!(s.plan().acts.is_empty());
+        let no = s.gate.questions[&Topic::DeletedThere].no;
+        assert!(s.gate.answer(no, answer));
+        let was: Vec<There> = (0..20).map(|i| hide(&mut s, &format!("f{i:03}"), strange)).collect();
+        s.plan();
+        for (i, there) in was.into_iter().enumerate() {
+            s.server.insert(format!("f{i:03}"), there);
+        }
+        let plan = s.plan();
+        let allow = answer == Answer::Allow;
+        assert_eq!((ids(&plan, "ごみ箱").len(), s.gate.questions.len()), (0, usize::from(allow)), "{answer:?} {strange}");
+        assert_eq!(ids(&plan, "書く").len(), if allow { 0 } else { 20 }, "{answer:?} {strange}");
+    }
+}
+
 /// 開いているファイルは、名前も場所も印も変えない。鍵がなくなったら、する
 #[test]
 fn an_open_file_is_not_renamed() {

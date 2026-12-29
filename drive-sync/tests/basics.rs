@@ -675,3 +675,178 @@ fn deleting_a_copy_moved_before_it_arrived_reaches_the_others() {
         assert_eq!((d.read(M, "x"), d.read(Area::Family, "x")), (None, None));
     }
 }
+
+const FILES: [(&str, &str); 4] = [("a", "A"), ("b", "B"), ("dir/c", "C"), ("keep", "K")];
+
+/// 2台目が `topic` を聞いているところ。2台目だけ、3つで聞く
+fn asked(topic: Topic) -> (World, u64) {
+    let mut world = World::new(2, ONE);
+    for (path, text) in FILES {
+        world.devices[0].write(M, path, text);
+    }
+    world.settle();
+    world.devices[1].limits = Limits { few: 3, changed: 3, ..Limits::default() };
+    world.devices[1].open();
+    // `DeletedThere` は1台目で、ほかは2台目で手を動かす
+    let by = usize::from(topic != Topic::DeletedThere);
+    let root = world.devices[by].folder(M);
+    if topic == Topic::ChangedHere {
+        for (path, _) in &FILES[..3] {
+            world.devices[by].write(M, path, "changed");
+        }
+    } else {
+        for name in ["a", "b"] {
+            fs::remove_file(root.join(name)).unwrap();
+        }
+        fs::remove_dir_all(root.join("dir")).unwrap();
+    }
+    for _ in 0..2 {
+        world.offset += 40_000;
+        world.run(by);
+    }
+    world.run(1);
+    world.offset += 130_000;
+    world.run(1);
+    let no = world.devices[1].screen.borrow().shown.iter().find(|q| q.topic == topic).map(|q| q.no);
+    (world, no.expect("聞かれない"))
+}
+
+/// 2台目を、時間を進めながら何回か見る。出たままの質問には「戻す」と答える。戻り値は、新しく聞かれた数
+fn keep_restoring(world: &mut World, no: u64) -> usize {
+    let mut again = std::collections::BTreeSet::new();
+    for _ in 0..12 {
+        world.offset += 40_000;
+        world.devices[1].sync();
+        let now = world.now();
+        world.devices[1].look(now);
+        world.devices[1].sync();
+        let mut screen = world.devices[1].screen.borrow_mut();
+        again.extend(screen.shown.iter().map(|q| q.no).filter(|&n| n != no));
+        let same = screen.shown.iter().any(|q| q.no == no);
+        screen.answers = if same { vec![(no, Answer::Restore)] } else { Vec::new() };
+    }
+    again.len()
+}
+
+/// 「戻す」と答える。`crash` 回目の呼び出しで落ちるか、`fail` の呼び出しがエラーになる。
+/// 戻り値は、答えてからの呼び出しの数、`fail` の名前の呼び出しの数、足りなかったもの
+fn answered_restore(topic: Topic, crash: Option<(u64, bool)>, fail: Option<(&'static str, u32)>) -> (u64, u32, Vec<String>) {
+    let (mut world, no) = asked(topic);
+    world.devices[1].screen.borrow_mut().answers = vec![(no, Answer::Restore)];
+    {
+        let mut control = world.devices[1].control.borrow_mut();
+        control.calls = 0;
+        control.crash = crash;
+        control.fail_some = fail;
+    }
+    let again = keep_restoring(&mut world, no);
+    let (calls, named) = {
+        let mut control = world.devices[1].control.borrow_mut();
+        control.fail_some = None;
+        (control.calls, control.named)
+    };
+    world.settle();
+    let mut lost = Vec::new();
+    if again > 0 {
+        lost.push(format!("もう一度聞いた {again} 回"));
+    }
+    for (d, device) in world.devices.iter().enumerate() {
+        for (path, text) in FILES {
+            let got = device.read(M, path);
+            if got.as_deref() != Some(text) {
+                lost.push(format!("端末{d} {path}={got:?}"));
+            }
+        }
+    }
+    let gone = world.cloud.borrow()[0].items.values().filter(|v| v.is_none()).count();
+    if gone > 0 {
+        lost.push(format!("サーバーで消えた {gone} 件"));
+    }
+    (calls, named, lost)
+}
+
+/// `names` のそれぞれで、はじめの4回のうちの、どの組み合わせがエラーになっても戻る
+fn some_calls_fail(topic: Topic, names: &[&'static str]) {
+    let (mut tried, mut failed) = (0, Vec::new());
+    for &name in names {
+        let (_, named, lost) = answered_restore(topic, None, Some((name, 0)));
+        assert!(named > 0 && lost.is_empty(), "{name} {named} {lost:?}");
+        for mask in 1..1 << named.min(4) {
+            tried += 1;
+            let (.., lost) = answered_restore(topic, None, Some((name, mask)));
+            if !lost.is_empty() {
+                failed.push((name, mask, lost));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{tried} 通り中 {} 通りで失った: {failed:#?}", failed.len());
+}
+
+fn every_call_crashes(topic: Topic) {
+    let (calls, _, lost) = answered_restore(topic, None, None);
+    assert!(calls > 20 && lost.is_empty(), "{calls} {lost:?}");
+    let mut failed = Vec::new();
+    for n in 1..=calls {
+        for after in [false, true] {
+            let (.., lost) = answered_restore(topic, Some((n, after)), None);
+            if !lost.is_empty() {
+                failed.push((n, after, lost));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} 通り中 {} 通りで失った: {failed:#?}", calls * 2, failed.len());
+}
+
+#[test]
+fn a_restore_of_files_deleted_there_survives_failed_writes() {
+    some_calls_fail(Topic::DeletedThere, &["version", "upload", "put"]);
+}
+
+#[test]
+fn crash_while_restoring_files_deleted_there() {
+    every_call_crashes(Topic::DeletedThere);
+}
+
+#[test]
+fn a_restore_of_files_deleted_here_survives_failed_writes() {
+    some_calls_fail(Topic::DeletedHere, &["fetch"]);
+}
+
+#[test]
+fn crash_while_restoring_files_deleted_here() {
+    every_call_crashes(Topic::DeletedHere);
+}
+
+#[test]
+fn a_restore_of_changed_files_survives_failed_writes() {
+    some_calls_fail(Topic::ChangedHere, &["fetch", "bin"]);
+}
+
+/// 戻し終わったあとに、同じことがもう一度起きたら、前の答えは使わずに聞く
+#[test]
+fn an_answer_is_not_used_for_a_later_change() {
+    for topic in [Topic::DeletedThere, Topic::DeletedHere, Topic::ChangedHere] {
+        let (mut world, no) = asked(topic);
+        world.devices[1].screen.borrow_mut().answers = vec![(no, Answer::Restore)];
+        assert_eq!(keep_restoring(&mut world, no), 0);
+        world.settle();
+        let by = usize::from(topic != Topic::DeletedThere);
+        for (path, _) in &FILES[..3] {
+            match topic {
+                Topic::ChangedHere => world.devices[by].write(M, path, "changed"),
+                _ => fs::remove_file(world.devices[by].folder(M).join(path)).unwrap(),
+            }
+        }
+        // 1時間の合計に、前の分を入れない
+        world.offset += 3_700_000;
+        for _ in 0..2 {
+            world.offset += 40_000;
+            world.run(by);
+        }
+        world.run(1);
+        world.offset += 130_000;
+        world.run(1);
+        let asked: Vec<Topic> = world.devices[1].screen.borrow().shown.iter().map(|q| q.topic).collect();
+        assert_eq!(asked, [topic]);
+    }
+}
