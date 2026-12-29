@@ -342,7 +342,9 @@ impl Device {
             }
             same
         };
-        self.moves(plan, inos, scan, &dirs, clock);
+        if self.moves(plan, inos, scan, &dirs, clock, stop) {
+            return;
+        }
         for (n, a) in plan.acts.iter().enumerate() {
             let crash = stop == Some(n);
             if stop.is_some_and(|s| n > s) {
@@ -494,18 +496,20 @@ impl Device {
             self.rows.insert(id.clone(), row);
         }
     }
-    /// 名前の変更は、まとめてする。互いの場所へ動くものは、仮の場所を通す
-    fn moves(&mut self, plan: &Plan, inos: &[u64], scan: &Scan, dirs: &HashMap<Id, u64>, now: i64) {
+    /// 名前の変更は、まとめてする。互いの場所へ動くものは、仮の場所を通す。
+    /// `stop` 番目が名前の変更なら、動かしたが控えを進める前に落ちる（true）
+    fn moves(&mut self, plan: &Plan, inos: &[u64], scan: &Scan, dirs: &HashMap<Id, u64>, now: i64, stop: Option<usize>) -> bool {
         let list: Vec<_> = plan
             .acts
             .iter()
-            .filter_map(|a| match a {
-                Act::Move { id, entry, row } => Some((id, inos[*entry], *entry, row)),
+            .enumerate()
+            .filter_map(|(n, a)| match a {
+                Act::Move { id, entry, row } => Some((n, id, inos[*entry], *entry, row)),
                 _ => None,
             })
             .collect();
-        let mut left: HashSet<u64> = list.iter().map(|m| m.1).collect();
-        for (id, ino, entry, row) in list {
+        let mut left: HashSet<u64> = list.iter().map(|m| m.2).collect();
+        for (n, id, ino, entry, row) in list {
             left.remove(&ino);
             let Some(f) = self.fs.files.get(&ino) else { continue };
             let parked = f.up == PARK;
@@ -522,7 +526,12 @@ impl Device {
                 }
                 let f = self.fs.files.get_mut(&ino).unwrap();
                 (f.up, f.name, f.ctime) = (up.unwrap(), row.spot.name.clone(), now);
-                self.save(id, row, ino, now, false);
+                // 仮の場所に残る形は、ディスクの側の記録が続きをするので、ここでは作らない
+                let crash = stop == Some(n) && self.fs.files.values().all(|f| f.up != PARK);
+                self.save(id, row, ino, now, crash);
+                if crash {
+                    return true;
+                }
             } else if parked {
                 // 動かせなかった。空いている名前で戻す
                 let back = scan[entry].up.map(|u| inos[u]).filter(|u| self.fs.files.contains_key(u) && !self.fs.within(ino, Some(*u)));
@@ -537,6 +546,7 @@ impl Device {
             }
         }
         assert!(self.fs.files.values().all(|f| f.up != PARK), "仮の場所に残った");
+        false
     }
     /// 答えのない分が、多く消えたのに、聞かずにゴミ箱へ行くことはない。プログラムの数え方とは別に、ここで数える
     fn asked(&self, plan: &Plan, cloud: &Cloud) {
