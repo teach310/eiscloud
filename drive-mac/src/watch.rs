@@ -4,6 +4,7 @@ use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::fs::MetadataExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
@@ -15,6 +16,9 @@ use std::time::{Duration, Instant, SystemTime};
 pub const MOST_PLACES: usize = 256;
 /// 寝て起きたかと、フォルダが替わったかを見る間
 const EVERY: Duration = Duration::from_secs(30);
+/// 見る間の下限と上限。0 だと休まず回り、大きすぎると次の時刻があふれる
+const SHORTEST: Duration = Duration::from_millis(10);
+const LONGEST: Duration = Duration::from_secs(60 * 60);
 /// 2つの時計の進み方が、これより大きくずれたら、寝ていたとみなす
 const SLEPT: Duration = Duration::from_secs(5);
 
@@ -36,6 +40,8 @@ struct Shared {
     pending: Mutex<Option<Look>>,
     wake: Box<dyn Fn() + Send + Sync>,
     stop: AtomicBool,
+    /// `wake` が panic したので、見回りで呼び直す
+    panicked: AtomicBool,
 }
 
 impl Shared {
@@ -47,8 +53,23 @@ impl Shared {
             change(pending.get_or_insert_with(|| Look::Under(BTreeSet::new())));
             was_empty
         };
-        if was_empty && !self.stop.load(Ordering::Acquire) {
-            (self.wake)();
+        if was_empty {
+            self.ring();
+        }
+    }
+
+    /// 起こす。`wake` が panic しても、呼んだスレッドは続ける
+    fn ring(&self) {
+        if !self.stop.load(Ordering::Acquire) && catch_unwind(AssertUnwindSafe(|| (self.wake)())).is_err() {
+            self.panicked.store(true, Ordering::Release);
+        }
+    }
+
+    /// 前の `wake` が panic して、合図がまだ残っていれば、もう一度だけ起こす。
+    /// 残っていると、次の合図では起こさないため
+    fn ring_again(&self) {
+        if self.panicked.swap(false, Ordering::AcqRel) && self.pending.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+            self.ring();
         }
     }
 
@@ -119,6 +140,10 @@ pub fn jumped(before: (SystemTime, Instant), now: (SystemTime, Instant)) -> bool
     }
 }
 
+fn bounded(every: Duration) -> Duration {
+    every.clamp(SHORTEST, LONGEST)
+}
+
 struct Keeper {
     root: PathBuf,
     shared: Arc<Shared>,
@@ -183,6 +208,8 @@ impl Keeper {
                 before = now;
                 next = now.1 + every;
             }
+            // `check` より先に。逆だと、`check` の中で panic した分を、すぐに呼び直す
+            self.shared.ring_again();
             self.check();
         }
     }
@@ -201,15 +228,23 @@ impl Watch {
     /// `wake` は、たまっていなかった合図がたまったときに呼ぶ。起きた側は [`Watch::take`] する。
     /// 見張りのスレッド（はじめの1回は、この関数の中）から呼ぶので、すぐ返ること。
     /// `wake` の中で `Watch` を捨てない（止まらなくなる）。
+    /// `wake` が panic しても見張りは続き、合図が残っていれば、次の見回りで呼び直す。
     ///
     /// エラーになるのは、道が空のときと、スレッドを作れないときだけ。
     pub fn start(root: &Path, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
         Self::start_every(root, EVERY, wake)
     }
 
-    /// フォルダと時計を見る間を決めて始める。ふつうは [`Watch::start`] の30秒を使う
+    /// フォルダと時計を見る間を決めて始める。ふつうは [`Watch::start`] の30秒を使う。
+    /// 間は、10ミリ秒から1時間の中に丸める
     pub fn start_every(root: &Path, every: Duration, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
-        let shared = Arc::new(Shared { pending: Mutex::new(None), wake: Box::new(wake), stop: AtomicBool::new(false) });
+        let shared = Arc::new(Shared {
+            pending: Mutex::new(None),
+            wake: Box::new(wake),
+            stop: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
+        });
+        let every = bounded(every);
         let (poke, poked) = sync_channel(1);
         let mut keeper = Keeper { root: std::path::absolute(root)?, shared: shared.clone(), poke: poke.clone(), seen: None, watcher: None };
         keeper.check();
@@ -232,5 +267,17 @@ impl Drop for Watch {
         if let Some(keeper) = self.keeper.take() {
             let _ = keeper.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_interval_is_kept_in_range() {
+        assert_eq!(bounded(Duration::ZERO), SHORTEST);
+        assert_eq!(bounded(EVERY), EVERY);
+        assert_eq!(bounded(Duration::MAX), LONGEST);
     }
 }

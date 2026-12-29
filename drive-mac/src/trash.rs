@@ -38,11 +38,12 @@ impl Bin for TrashBin {
         if text.contains('\0') {
             return Err(refuse("not a plain path"));
         }
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        // 順番を待つ間に替わることがあるので、待ったあとに見る
         let meta = std::fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
             return Err(refuse("a symbolic link"));
         }
-        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         autoreleasepool(|_| {
             let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(text), meta.is_dir());
             let mut moved = None;

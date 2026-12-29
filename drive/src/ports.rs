@@ -25,7 +25,7 @@ pub trait Disk {
     fn clone_file(&self, from: &Path, to: &Path) -> io::Result<Option<Stat>>;
 }
 
-/// ゴミ箱。移せなければ失敗を返し、元のままにする
+/// ゴミ箱。失敗でも、元がもうないことがある。使う側は、失敗のあとに元の道を見直す
 pub trait Bin {
     /// 移した先を返す。同じ名前があると、名前が変わる。ゴミ箱の中を探して見つける作りにはしない
     fn put(&self, path: &Path) -> io::Result<PathBuf>;

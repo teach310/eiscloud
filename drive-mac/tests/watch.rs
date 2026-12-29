@@ -7,6 +7,7 @@ use eisdrive_mac::{Look, MOST_PLACES, Watch, jumped};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -268,6 +269,85 @@ fn nothing_after_drop() {
     fs::write(temp.path().join("f"), "1").unwrap();
     // `wake` ごと捨てられている
     assert_eq!(woken.recv_timeout(LIMIT), Err(RecvTimeoutError::Disconnected));
+}
+
+/// `panics(何回目か)` が true なら panic する `wake`。panic する回も、呼ばれたことは送る
+fn panicking(root: &Path, every: Duration, panics: fn(usize) -> bool) -> Seen {
+    let (wake, woken) = channel();
+    let calls = AtomicUsize::new(0);
+    let watch = Watch::start_every(root, every, move || {
+        let _ = wake.send(());
+        assert!(!panics(calls.fetch_add(1, Ordering::Relaxed)), "wake panics on purpose");
+    })
+    .unwrap();
+    Seen { watch, woken }
+}
+
+/// 捨てるのが終わらなければ失敗
+fn drop_in_time(watch: Watch) {
+    let (done, finished) = channel();
+    std::thread::spawn(move || {
+        drop(watch);
+        let _ = done.send(());
+    });
+    finished.recv_timeout(LIMIT).expect("drop did not finish");
+}
+
+#[test]
+fn wake_that_panics_once_is_called_again() {
+    let temp = Temp::new();
+    let seen = panicking(temp.path(), Duration::from_millis(100), |n| n == 0);
+    seen.woken.recv_timeout(LIMIT).unwrap();
+    // 2回目。受け取らないうちに呼び直される
+    seen.woken.recv_timeout(LIMIT).expect("not woken again");
+    assert_eq!(seen.watch.take(), Some(Look::All));
+    drop_in_time(seen.watch);
+}
+
+#[test]
+fn wake_that_panics_on_the_notify_thread_is_called_again() {
+    let temp = Temp::new();
+    dirs(temp.path(), &["a"]);
+    // 1回目は始めるとき。2回目は通知のスレッドから
+    let seen = panicking(temp.path(), Duration::from_millis(100), |n| n == 1);
+    seen.woken.recv_timeout(LIMIT).unwrap();
+    assert_eq!(seen.watch.take(), Some(Look::All));
+    fs::write(temp.path().join("a/f"), "1").unwrap();
+    seen.woken.recv_timeout(LIMIT).unwrap();
+    seen.woken.recv_timeout(LIMIT).expect("not woken again");
+    assert!(seen.watch.take().is_some());
+    drop_in_time(seen.watch);
+}
+
+#[test]
+fn wake_that_always_panics_does_not_stop_the_watch() {
+    let temp = Temp::new();
+    dirs(temp.path(), &["a", "b"]);
+    let seen = panicking(temp.path(), Duration::from_millis(100), |_| true);
+    seen.woken.recv_timeout(LIMIT).unwrap();
+    assert_eq!(seen.watch.take(), Some(Look::All));
+    for dir in ["a", "b"] {
+        fs::write(temp.path().join(dir).join("f"), "1").unwrap();
+        seen.under(&[dir]);
+    }
+    drop_in_time(seen.watch);
+}
+
+#[test]
+fn extreme_intervals_keep_watching() {
+    let temp = Temp::new();
+    for (name, every) in [("zero", Duration::ZERO), ("max", Duration::MAX)] {
+        let root = temp.path().join(name);
+        dirs(&root, &["a", "b"]);
+        let seen = Seen::every(&root, every);
+        // 見回りのスレッドが死ぬと、見張りも捨てられる。死ぬまでの間を置いてから確認する
+        std::thread::sleep(Duration::from_millis(300));
+        for dir in ["a", "b"] {
+            fs::write(root.join(dir).join("f"), "1").unwrap();
+            seen.under(&[dir]);
+        }
+        drop_in_time(seen.watch);
+    }
 }
 
 #[test]
