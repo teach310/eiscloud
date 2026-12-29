@@ -1,0 +1,375 @@
+//! 試験の土台。本物の一時フォルダの上で、n 番目の手に「落ちる」と「本人の割り込み」を入れる。
+//!
+//! 中身は1つずつ違う印にする。印がどこに残っているかを、`outside/`（フォルダの外）も含めて数える。
+#![allow(dead_code)]
+
+use eisdrive::Hash;
+use eisdrive::gate::Root;
+use eisdrive::plan::Before;
+use eisdrive::ports::{Bin, Disk, Part};
+use eisdrive::state::{Scan, Sort, Stat};
+use eisdrive_disk::local::LocalDisk;
+use eisdrive_disk::write::{Did, Journal, Next, Old, Outcome, Record, Step, Writer};
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+
+pub fn hash(text: &str) -> Hash {
+    Sha256::digest(text.as_bytes()).into()
+}
+
+/// 一時フォルダ。`folder/` がそろえるフォルダ、`bin/` がゴミ箱、`outside/` は触ってはいけない所
+pub struct World {
+    pub base: PathBuf,
+    pub folder: PathBuf,
+    made: Cell<u32>,
+    /// 記録した「替える」の、書きかけの名前
+    spare: RefCell<Option<String>>,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn walk(dir: &Path, rel: &str, out: &mut BTreeMap<String, String>) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = format!("{rel}{}", entry.file_name().to_string_lossy());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            out.insert(format!("{name}/"), String::new());
+            walk(&entry.path(), &format!("{name}/"), out);
+        } else if kind.is_symlink() {
+            out.insert(name, "→".into());
+        } else {
+            out.insert(name, fs::read_to_string(entry.path()).unwrap());
+        }
+    }
+}
+
+impl World {
+    pub fn new() -> World {
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes).unwrap();
+        let base = std::env::temp_dir().join(format!("eisdrive-disk-{:x}", u64::from_le_bytes(bytes)));
+        let folder = base.join("folder");
+        for dir in ["folder", "bin", "outside/decoy"] {
+            fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        fs::write(base.join("outside/secret"), "secret").unwrap();
+        for name in ["a.txt", "b.txt", "new.txt", "keep.txt"] {
+            fs::write(base.join("outside/decoy").join(name), format!("decoy-{name}")).unwrap();
+        }
+        let world = World { base, folder, made: Cell::new(0), spare: RefCell::default() };
+        world.disk().prepare().unwrap();
+        world
+    }
+    pub fn disk(&self) -> LocalDisk {
+        let mut disk = LocalDisk::open(&self.folder).unwrap();
+        disk.quiet = 0;
+        disk
+    }
+    pub fn put(&self, path: &str, text: &str) {
+        let path = self.folder.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    pub fn mkdir(&self, path: &str) {
+        fs::create_dir_all(self.folder.join(path)).unwrap();
+    }
+    pub fn read(&self, path: &str) -> Option<String> {
+        fs::read_to_string(self.folder.join(path)).ok()
+    }
+    pub fn before(&self, path: &str) -> Before {
+        let disk = self.disk();
+        let (sort, stat) = disk.stat(Path::new(path)).unwrap().unwrap();
+        let hash = (sort == Sort::File).then(|| disk.hash(Path::new(path)).unwrap().unwrap().0);
+        Before { stat, hash }
+    }
+    /// `path` と、その中の全部の、いまの姿
+    pub fn all(&self, path: &str) -> Vec<(PathBuf, Before)> {
+        let mut out = vec![(PathBuf::from(path), self.before(path))];
+        if self.folder.join(path).is_dir() {
+            let mut inside = BTreeMap::new();
+            walk(&self.folder.join(path), "", &mut inside);
+            out.extend(inside.keys().map(|n| format!("{path}/{}", n.trim_end_matches('/'))).map(|p| (PathBuf::from(&p), self.before(&p))));
+        }
+        out
+    }
+    pub fn files(&self, dir: &str) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        walk(&self.base.join(dir), "", &mut out);
+        out
+    }
+    /// どこかに残っている中身の全部
+    pub fn contents(&self) -> BTreeSet<String> {
+        ["folder", "bin", "outside"].iter().flat_map(|d| self.files(d).into_values()).collect()
+    }
+    fn fresh(&self) -> u32 {
+        self.made.set(self.made.get() + 1);
+        self.made.get()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Meddle {
+    /// その場で書き直す
+    Edit,
+    /// 別名で書いて置き換える
+    AtomicSave,
+    Delete,
+    /// 外を指すリンクに替える
+    Link,
+    /// フォルダに替える
+    Dir,
+    /// 入っているフォルダをよそへ移して、外を指すリンクを置く
+    ParentLink,
+}
+pub const MEDDLES: [Meddle; 6] = [Meddle::Edit, Meddle::AtomicSave, Meddle::Delete, Meddle::Link, Meddle::Dir, Meddle::ParentLink];
+
+fn remove(path: &Path) {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        fs::remove_dir_all(path).unwrap();
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// 本人の操作。入っているフォルダがないなど、できないときは何もしない
+pub fn meddle(world: &World, kind: Meddle, target: &str) {
+    let path = world.folder.join(target);
+    let parent = path.parent().unwrap().to_path_buf();
+    if !fs::symlink_metadata(&parent).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let n = world.fresh();
+    let token = format!("user-{n}");
+    let meta = fs::symlink_metadata(&path).ok();
+    match kind {
+        Meddle::Edit if meta.as_ref().is_some_and(|m| m.is_file()) => fs::write(&path, token).unwrap(),
+        Meddle::Edit if meta.is_some() => {}
+        Meddle::Edit => fs::write(&path, token).unwrap(),
+        Meddle::AtomicSave => {
+            let temp = parent.join(format!("temp-{n}"));
+            fs::write(&temp, token).unwrap();
+            if meta.is_some_and(|m| m.is_dir()) {
+                remove(&path);
+            }
+            fs::rename(temp, &path).unwrap();
+        }
+        Meddle::Delete => remove(&path),
+        Meddle::Link => {
+            remove(&path);
+            symlink(world.base.join("outside/secret"), &path).unwrap();
+        }
+        Meddle::Dir => {
+            remove(&path);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("inner"), token).unwrap();
+        }
+        Meddle::ParentLink if parent != world.folder => {
+            fs::rename(&parent, world.base.join(format!("outside/moved-{n}"))).unwrap();
+            symlink(world.base.join("outside/decoy"), &parent).unwrap();
+        }
+        Meddle::ParentLink => {}
+    }
+}
+
+/// どの手で、何をするか
+#[derive(Default)]
+pub struct Control {
+    /// これまでの手の名前
+    pub steps: Vec<&'static str>,
+    pub dead: bool,
+    /// この番号の手の前（false）か、あと（true）で落ちる
+    pub crash: Option<(usize, bool)>,
+    /// この番号の手の直前に、本人が割り込む。`@old` は、替えるための書きかけを `old/` に置く所
+    pub meddle: Vec<(usize, Meddle, String)>,
+    /// 割り込んだ直後ごとの、中身と、フォルダの外
+    pub meddled: Vec<Meddled>,
+}
+
+pub struct Meddled {
+    pub before: BTreeSet<String>,
+    pub after: BTreeSet<String>,
+    pub outside: BTreeMap<String, String>,
+}
+
+pub struct Faulty<'a> {
+    pub world: &'a World,
+    pub disk: LocalDisk,
+    pub control: &'a RefCell<Control>,
+}
+
+fn crashed() -> io::Error {
+    io::Error::other("落ちた")
+}
+
+pub fn step<T>(world: &World, control: &RefCell<Control>, name: &'static str, act: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let (n, crash) = {
+        let mut c = control.borrow_mut();
+        if c.dead {
+            return Err(crashed());
+        }
+        let n = c.steps.len();
+        c.steps.push(name);
+        for (_, kind, target) in c.meddle.clone().into_iter().filter(|m| m.0 == n) {
+            let target = match &*world.spare.borrow() {
+                Some(name) if target == "@old" => format!(".eisdrive/old/{name}"),
+                _ => target,
+            };
+            let before = world.contents();
+            meddle(world, kind, &target);
+            c.meddled.push(Meddled { before, after: world.contents(), outside: world.files("outside") });
+        }
+        (n, c.crash)
+    };
+    if crash == Some((n, false)) {
+        control.borrow_mut().dead = true;
+        return Err(crashed());
+    }
+    let done = act();
+    if crash == Some((n, true)) {
+        control.borrow_mut().dead = true;
+        return Err(crashed());
+    }
+    done
+}
+
+macro_rules! wrap {
+    ($($name:ident($($arg:ident: $type:ty),*) -> $out:ty;)*) => {$(
+        fn $name(&self, $($arg: $type),*) -> io::Result<$out> {
+            step(self.world, self.control, stringify!($name), || self.disk.$name($($arg),*))
+        }
+    )*};
+}
+
+impl Disk for Faulty<'_> {
+    wrap! {
+        root() -> Root;
+        scan() -> Scan;
+        stat(path: &Path) -> Option<(Sort, Stat)>;
+        list(dir: &Path) -> Option<Vec<OsString>>;
+        hash(path: &Path) -> Option<(Hash, Stat)>;
+        keep_mode(new: &Path, like: &Path, exec: bool) -> ();
+        make_dir(path: &Path) -> Stat;
+        discard(part: Part, name: &str) -> ();
+        sync(dir: &Path) -> ();
+        full(path: &Path) -> PathBuf;
+        place(new: &Path, to: &Path) -> Stat;
+        swap(new: &Path, to: &Path) -> Stat;
+        rename(from: &Path, to: &Path) -> Stat;
+        clone_file(from: &Path, to: &Path) -> Option<Stat>;
+    }
+    fn create(&self, new: &Path, from: &mut dyn Read, mtime: i64, exec: bool) -> io::Result<(Hash, Stat)> {
+        step(self.world, self.control, "create", || self.disk.create(new, from, mtime, exec))
+    }
+}
+
+/// 落ちても残る記録
+#[derive(Default)]
+pub struct Book {
+    pub records: BTreeMap<u64, Record>,
+    last: u64,
+}
+
+pub struct Mem<'a> {
+    pub world: &'a World,
+    pub book: &'a RefCell<Book>,
+    pub control: &'a RefCell<Control>,
+}
+
+impl Journal for Mem<'_> {
+    fn put(&mut self, record: &Record) -> io::Result<u64> {
+        step(self.world, self.control, "journal.put", || {
+            let mut book = self.book.borrow_mut();
+            book.last += 1;
+            let no = book.last;
+            if let Step::Replace { file, .. } = &record.step {
+                *self.world.spare.borrow_mut() = Some(file.name.clone());
+            }
+            book.records.insert(no, record.clone());
+            Ok(no)
+        })
+    }
+    fn done(&mut self, no: u64) -> io::Result<()> {
+        step(self.world, self.control, "journal.done", || {
+            self.book.borrow_mut().records.remove(&no);
+            Ok(())
+        })
+    }
+    fn open(&self) -> io::Result<Vec<(u64, Record)>> {
+        step(self.world, self.control, "journal.open", || Ok(self.book.borrow().records.clone().into_iter().collect()))
+    }
+}
+
+pub struct TestBin<'a> {
+    pub world: &'a World,
+    pub control: &'a RefCell<Control>,
+}
+
+impl Bin for TestBin<'_> {
+    fn put(&self, path: &Path) -> io::Result<PathBuf> {
+        step(self.world, self.control, "bin.put", || {
+            let name = path.file_name().unwrap().to_string_lossy();
+            let to = self.world.base.join(format!("bin/{}-{name}", self.world.fresh()));
+            fs::rename(path, &to)?;
+            Ok(to)
+        })
+    }
+}
+
+pub type Faulted<'a, 'w> = Writer<'a, Faulty<'w>, Mem<'w>, TestBin<'w>>;
+
+/// 呼ぶ側に伝わったもの
+#[derive(Default)]
+pub struct Told {
+    pub done: Vec<Did>,
+    /// しなかったが、`old/` に残ったと伝わったもの
+    pub kept: Vec<Old>,
+}
+
+impl Told {
+    /// `old/` の中のこの名前が、伝わっている
+    pub fn knows(&self, name: &str) -> bool {
+        self.done.iter().filter_map(|d| d.old.as_ref()).chain(&self.kept).any(|o| o.name == name)
+    }
+    /// 本人の直しとして扱うように伝わっている
+    pub fn keeps(&self, name: &str) -> bool {
+        self.done.iter().any(|d| d.changed && d.old.as_ref().is_some_and(|o| o.name == name)) || self.kept.iter().any(|o| o.name == name)
+    }
+}
+
+/// 呼ぶ側のまね：伝わったものは控えに入れて（ここでは `told` に足して）、記録を消す
+pub fn take(writer: &mut Faulted, told: &mut Told, outcome: Outcome) -> io::Result<Option<Did>> {
+    match outcome {
+        Outcome::Done(did) => {
+            told.done.push(did.clone());
+            writer.finish(did.no)?;
+            Ok(Some(did))
+        }
+        Outcome::Differs(Some(kept)) => {
+            told.kept.push(kept.old);
+            writer.finish(kept.no)?;
+            Ok(None)
+        }
+        Outcome::Differs(None) => Ok(None),
+    }
+}
+
+pub fn recover(writer: &mut Faulted, told: &mut Told) -> io::Result<()> {
+    for (no, _, next) in writer.recover()? {
+        match next {
+            Next::Done(did) => told.done.push(did),
+            Next::Restored(old) | Next::Redecide(old) => told.kept.extend(old),
+        }
+        writer.finish(no)?;
+    }
+    Ok(())
+}

@@ -63,6 +63,10 @@ export class RustStore implements Store {
   readonly #temporary: boolean;
   /** 受け取ったものと、送り終えたものを、置き場に残すか */
   keepFiles = true;
+  /** 中身のファイルの場所。試験で、読めなくするのに使う */
+  bodyPath(name: string): string {
+    return join(this.#bodies, name);
+  }
   text(table: Table): string {
     return askClient('table', { id: this.id, table }).text;
   }

@@ -429,6 +429,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "eisdrive-disk"
+version = "0.1.0"
+dependencies = [
+ "eisdrive",
+ "getrandom 0.4.4",
+ "rustix 1.1.7",
+ "sha2",
+]
+
+[[package]]
 name = "eisdrive-menu"
 version = "0.1.0"
 dependencies = [

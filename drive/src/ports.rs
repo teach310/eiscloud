@@ -2,30 +2,58 @@
 
 use crate::Hash;
 use crate::gate::{Answer, Question, Root};
-use crate::state::{Scan, Stat};
+use crate::state::{Scan, Sort, Stat};
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// そろえるフォルダ。`.eisdrive/` の外のものを消す口は、ない
+/// `.eisdrive/` の中の置き場。消せるのは、この中の名前だけ
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    /// 書きかけ。控えの記録にないものは、消してよい
+    New,
+    /// 入れ替えて出てきたもの。記録になくても、勝手には消さない
+    Old,
+}
+
+/// そろえるフォルダ。`.eisdrive/` の外のものを消す口は、ない。
+/// 道は、そろえるフォルダからの相対だけ。`..`、絶対の道、途中がリンクや別のディスクの道は、断る
 pub trait Disk {
     fn root(&self) -> io::Result<Root>;
+    /// 1つのものの種類と姿。なければ None。途中に、ないフォルダがあるときも None
+    fn stat(&self, path: &Path) -> io::Result<Option<(Sort, Stat)>>;
+    /// フォルダの中の名前。読めないか、別のディスクなら None
+    fn list(&self, dir: &Path) -> io::Result<Option<Vec<OsString>>>;
     /// リンクはたどらない。読めない所は、`unread` にして続ける。
     /// 中のフォルダのディスクの番号が、そろえるフォルダと違えば、それも `unread` にする（中に別のディスクをつないである）
     fn scan(&self) -> io::Result<Scan>;
     /// 読む前とあとで姿が違えば None
     fn hash(&self, path: &Path) -> io::Result<Option<(Hash, Stat)>>;
+    /// `.eisdrive/` の中に、新しいファイルを作って `from` を書き、更新時刻と実行の印を付けて、書き切る。もうあれば失敗する
+    fn create(&self, new: &Path, from: &mut dyn io::Read, mtime: i64, exec: bool) -> io::Result<(Hash, Stat)>;
+    /// `new` の権限を `like` に合わせる（実行の印は `exec`）。替えたときに、本人が狭めた権限を広げない
+    fn keep_mode(&self, new: &Path, like: &Path, exec: bool) -> io::Result<()>;
+    /// フォルダを1つ作る。もうあれば失敗する
+    fn make_dir(&self, path: &Path) -> io::Result<Stat>;
+    /// `.eisdrive/` の中の1つを消す。フォルダは消さない
+    fn discard(&self, part: Part, name: &str) -> io::Result<()>;
+    /// フォルダの中の名前の変更を、書き切る
+    fn sync(&self, dir: &Path) -> io::Result<()>;
+    /// ゴミ箱へ渡すための、全部の道。途中にリンクがあれば失敗する
+    fn full(&self, path: &Path) -> io::Result<PathBuf>;
     /// 書き終えた `new` を置く。`new` は、毎回新しく作る（前のものを使い回すと、写している人に混ざった中身が渡る）。行き先に何かあれば、置かずに失敗する
     fn place(&self, new: &Path, to: &Path) -> io::Result<Stat>;
     /// 2つを入れ替える。`new` に出てきた、前のものの姿を返す
     fn swap(&self, new: &Path, to: &Path) -> io::Result<Stat>;
-    /// 名前を変える。行き先に別のものがあれば、変えずに失敗する。大文字小文字や濁点の表し方だけの変更も、この1回でする
+    /// 名前を変える。行き先に別のものがあれば、変えずに失敗する。大文字小文字や濁点の表し方だけの変更も、この1回でする。
+    /// 本人のものどうしか、`.eisdrive/` の置き場どうしだけ
     fn rename(&self, from: &Path, to: &Path) -> io::Result<Stat>;
-    /// 場所を増やさない写し。できない OS かディスクなら None。先に開いてから写す。
+    /// 場所を増やさない写し。`to` は `.eisdrive/` の置き場。できない OS かディスクなら None。先に開いてから写す。
     /// 道の名前で写すと、置き換えの最中に「ない」と返ることがある。「ない」を、本人が消したとは読まない
     fn clone_file(&self, from: &Path, to: &Path) -> io::Result<Option<Stat>>;
 }
 
-/// ゴミ箱。移せなければ失敗を返し、元のままにする
+/// ゴミ箱。移せなければ失敗を返し、元のままにする。渡すのは [`Disk::full`] の道
 pub trait Bin {
     /// 移した先を返す。同じ名前があると、名前が変わる。ゴミ箱の中を探して見つける作りにはしない
     fn put(&self, path: &Path) -> io::Result<PathBuf>;
