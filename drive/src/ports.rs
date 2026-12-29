@@ -63,6 +63,7 @@ pub trait Bin {
 pub trait Ask {
     /// 画面に出す数は、質問の `ids` と同じにする。番号が替わったら、出し直す（前の番号への答えは、効かない）
     fn show(&self, questions: &[&Question]);
-    /// 届いた答え。質問の番号と一緒に
+    /// 届いた答え。質問の番号と一緒に。
+    /// 取り出した答えは同じ番号では二度と届かないので、受けた側が Gate に渡すまでなくさない
     fn answers(&self) -> Vec<(u64, Answer)>;
 }

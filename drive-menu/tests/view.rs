@@ -186,8 +186,32 @@ fn 答えは1回だけ() {
     board.press(2, Answer::Restore);
     assert_eq!(board.view(true).picture, Picture::Synced);
     assert_eq!(board.answers(), [(2, Answer::Restore)]);
+    // 出し直しても、同じ番号は、答えを送ったまま
     board.show(&[&b]);
-    assert_eq!(board.view(true).picture, Picture::Asking);
+    assert_eq!(board.view(true).picture, Picture::Synced);
+    board.press(2, Answer::Allow);
+    assert_eq!(board.answers(), []);
+}
+
+#[test]
+fn 答えたあとに同じ質問を出し直しても_別の答えは届かない() {
+    let (a, b) = (question(1, Topic::DeletedHere, 12, 12, 10), question(2, Topic::ChangedHere, 60, 60, 10));
+    // 取り出す前に出し直す
+    let mut board = Board::default();
+    board.show(&[&a]);
+    board.press(1, Answer::Allow);
+    board.show(&[&a]);
+    assert!(!parts(&board.view(true).rows[1]).1, "押せないまま");
+    board.press(1, Answer::Restore);
+    assert_eq!(board.answers(), [(1, Answer::Allow)]);
+    // 取り出したあとに出し直す
+    board.show(&[&a, &b]);
+    board.press(1, Answer::Restore);
+    assert_eq!(board.answers(), []);
+    // 番号の違う質問は押せる
+    assert!(parts(&board.view(true).rows[2]).1);
+    board.press(2, Answer::Restore);
+    assert_eq!(board.answers(), [(2, Answer::Restore)]);
 }
 
 #[test]

@@ -50,7 +50,8 @@ impl Handle {
         self.0.board().set_status(status);
         self.0.wake();
     }
-    /// メニューを終える。[`App::run`] が戻る
+    /// メニューを終える。[`App::run`] が戻る。
+    /// メニューが開いている間は、閉じるまで `App::run` は戻らない。呼んだ側は、`run` が戻るのを期限なしで待たない
     pub fn quit(&self) {
         self.0.quit.store(true, SeqCst);
         self.0.wake();

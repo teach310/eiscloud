@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 pub struct Board {
     status: Status,
     questions: Vec<Question>,
-    /// 答えを送った番号。次に `show` されるまで
+    /// 答えを送った番号。`show` に、その番号がある間は残す
     sent: BTreeSet<u64>,
     inbox: Vec<(u64, Answer)>,
 }
@@ -25,7 +25,8 @@ impl Board {
     pub fn show(&mut self, questions: &[&Question]) {
         self.questions = questions.iter().map(|&q| q.clone()).collect();
         self.questions.sort_by_key(|q| q.no);
-        self.sent.clear();
+        // 受けた側が答えを使う前に出し直されても、もう一度は押せない。押せると、あとの答えは黙って捨てられる
+        self.sent.retain(|no| self.questions.iter().any(|q| q.no == *no));
     }
     /// 同じ番号への答えは、1回だけ受ける。もうない番号も、そのまま渡す（受けた側が、効かないものとする）
     pub fn press(&mut self, no: u64, answer: Answer) {
