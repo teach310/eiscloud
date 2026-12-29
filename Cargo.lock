@@ -229,6 +229,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "eisdrive-disk"
+version = "0.1.0"
+dependencies = [
+ "eisdrive",
+ "getrandom 0.4.4",
+ "rustix",
+ "sha2",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
