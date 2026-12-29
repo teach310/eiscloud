@@ -13,6 +13,7 @@ use crate::wire::{Fields, GroupRow, ItemRow, status};
 pub(crate) struct Receiver<'a> {
     pub tx: &'a Tx<'a>,
     pub person: &'a str,
+    pub now: i64,
     /// 消したファイルの中身が、まだ置き場にある
     pub dropped: &'a Cell<bool>,
 }
@@ -54,7 +55,7 @@ impl Receiver<'_> {
             }
         }
         tx.run("UPDATE groups SET ready = 1 WHERE ready = 0", [])?;
-        files::check(tx, self.dropped)?;
+        files::check(tx, self.now, self.dropped)?;
         if sweep {
             tx.run("DELETE FROM items WHERE mark <> ?", [mark])?;
             tx.set_flag("sweep", false)?;
@@ -169,7 +170,7 @@ impl Receiver<'_> {
     /// まとまりが見えなくなった
     fn drop_group(&self, group: &str) -> Result<()> {
         self.delete_group(group)?;
-        files::group_gone(self.tx, group, self.dropped)
+        files::group_gone(self.tx, group, self.now, self.dropped)
     }
     fn delete_group(&self, group: &str) -> Result<()> {
         self.tx.run("DELETE FROM items WHERE group_id = ?", [group])?;

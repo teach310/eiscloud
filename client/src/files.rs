@@ -142,6 +142,16 @@ fn status_error(status: u16) -> Code {
 }
 // ---- 同期の中で、ファイルの記録を直す ----
 
+/// まとまりが見える。オフラインで作ったまとまりは、送り終えるまで groups にない
+const VISIBLE: &str =
+    "(EXISTS (SELECT 1 FROM groups g WHERE g.k = files.group_id) OR EXISTS (SELECT 1 FROM outbox o WHERE o.group_id = files.group_id))";
+
+/// give_file で渡されて、まだサーバーが預かっていないもの。まとまりが見えなくなった時を覚え、また見えたら忘れる
+fn mark_unseen(tx: &Tx<'_>, now: i64) -> Result<()> {
+    tx.run(&format!("UPDATE files SET unseen = ? WHERE given = 1 AND unseen IS NULL AND NOT {VISIBLE}"), [now])?;
+    tx.run(&format!("UPDATE files SET unseen = NULL WHERE unseen IS NOT NULL AND {VISIBLE}"), []).map(drop)
+}
+
 /// 使う変更がなくなった、まだ送っていないファイル。すぐには消さず、ここから数えて 7 日残す。付け直すことがあるため。
 /// ids は、ファイルの ID を選ぶ SQL
 fn unlinked(tx: &Tx<'_>, group: &str, ids: &str, k: impl rusqlite::ToSql, now: i64) -> Result<()> {
@@ -155,7 +165,8 @@ pub(crate) fn unlink_op(tx: &Tx<'_>, group: &str, k: i64, now: i64) -> Result<()
 /// もう見えないファイルを、端末から消す。which は、どの行か
 fn drop_files(tx: &Tx<'_>, which: &str, args: &[&str], dropped: &Cell<bool>) -> Result<()> {
     // give_file が足している途中のものは、消さない。まとまりが見えなくなったら、give_file が元の場所に戻す
-    let which = format!("gone = 0 AND NOT (added = 0 AND state = 'adding') AND {which}");
+    // give_file で渡されたものは、サーバーが預かるまで、この端末にしかない。長く見えないときに tidy が消すだけ
+    let which = format!("gone = 0 AND NOT (added = 0 AND state = 'adding') AND NOT (given = 1 AND state = 'unsent') AND {which}");
     let args = || rusqlite::params_from_iter(args);
     // 控えから戻したあとは、中身を持つのがこの端末だけかもしれない。送り終えてから消す
     tx.run(&format!("UPDATE files SET state = 'unsent', resend = 1, gone = 1, checking = 0 WHERE lost IS NOT NULL AND {which}"), args())?;
@@ -165,7 +176,8 @@ fn drop_files(tx: &Tx<'_>, which: &str, args: &[&str], dropped: &Cell<bool>) -> 
     Ok(())
 }
 /// まとまりが見えなくなった。まだ送っていない、自分が足したものだけは残す
-pub(crate) fn group_gone(tx: &Tx<'_>, group: &str, dropped: &Cell<bool>) -> Result<()> {
+pub(crate) fn group_gone(tx: &Tx<'_>, group: &str, now: i64, dropped: &Cell<bool>) -> Result<()> {
+    mark_unseen(tx, now)?;
     drop_files(tx, &format!("group_id = ? AND NOT {ONLY_HERE} AND NOT (added = 1 AND {IN_USE})"), &[group], dropped)
 }
 /// まとまりを受け取り直す。受け取り終えてから、まだ使われているかを見る
@@ -173,11 +185,11 @@ pub(crate) fn group_again(tx: &Tx<'_>, group: &str) -> Result<()> {
     tx.run("UPDATE files SET checking = 1 WHERE group_id = ? AND gone = 0", [group]).map(drop)
 }
 /// 受け取り終えたあと、見えなくなったまとまりのものと、受け取り直したまとまりでもう使われていないものを、端末から消す
-pub(crate) fn check(tx: &Tx<'_>, dropped: &Cell<bool>) -> Result<()> {
-    // オフラインで作ったまとまりは、送り終えるまで groups にない
-    let keep =
-        "((EXISTS (SELECT 1 FROM groups g WHERE g.k = files.group_id) OR EXISTS (SELECT 1 FROM outbox o WHERE o.group_id = files.group_id))
-      AND (checking = 0 OR EXISTS (SELECT 1 FROM refs r WHERE r.group_id = files.group_id AND r.id = files.id AND r.hash = files.hash)))";
+pub(crate) fn check(tx: &Tx<'_>, now: i64, dropped: &Cell<bool>) -> Result<()> {
+    mark_unseen(tx, now)?;
+    let keep = format!(
+        "({VISIBLE} AND (checking = 0 OR EXISTS (SELECT 1 FROM refs r WHERE r.group_id = files.group_id AND r.id = files.id AND r.hash = files.hash)))"
+    );
     drop_files(tx, &format!("NOT {keep} AND NOT {ONLY_HERE} AND NOT (added = 1 AND {IN_USE})"), &[], dropped)?;
     tx.run("UPDATE files SET checking = 0 WHERE checking = 1 AND gone = 0", [])?;
     tx.run("UPDATE files SET denied = 0 WHERE denied = 1 AND gone = 0 AND EXISTS (SELECT 1 FROM groups g WHERE g.k = files.group_id)", [])
@@ -252,7 +264,7 @@ impl Cloud {
         let body = new_id(&*self.outside);
         self.write_as(&me.key, |tx| {
             tx.run(
-                "INSERT INTO files VALUES (?, ?, 0, NULL, 'adding', ?, 1, ?, 0, 0, 0, 0, NULL, 0, 0, NULL)",
+                "INSERT INTO files VALUES (?, ?, 0, NULL, 'adding', ?, 1, ?, 0, 0, 0, 0, NULL, 0, 0, NULL, 0, NULL)",
                 params![group, id, body, self.outside.now()],
             )
         })?;
@@ -400,8 +412,12 @@ impl Cloud {
         if !self.options.keep_files {
             self.let_go()?;
         }
-        let old = self.outside.now() - UNUSED_MS;
+        let now = self.outside.now();
+        let old = now - UNUSED_MS;
         self.store.tx(|tx| {
+            // 先に見直すので、また見えたものは消えない
+            mark_unseen(tx, now)?;
+            tx.run("DELETE FROM files WHERE given = 1 AND state = 'unsent' AND unseen <= ?", [old])?;
             tx.run(
                 &format!("DELETE FROM files WHERE (state = 'adding' OR (state = 'unsent' AND resend = 0)) AND at <= ? AND NOT {IN_USE}"),
                 [old],
@@ -758,7 +774,7 @@ impl Cloud {
             tx.run(
                 &format!(
                     "UPDATE files SET state = 'here', hash = coalesce(?5, hash), sent = size, resend = 0, ask = 0, denied = 0, lost = NULL,
-                     error = NULL WHERE {SAME}"
+                     error = NULL, given = 0, unseen = NULL WHERE {SAME}"
                 ),
                 params![f.group, f.id, f.resend, f.lost, hash],
             )?;
@@ -783,7 +799,8 @@ impl Cloud {
         self.write_as(key, |tx| {
             tx.run(
                 &format!(
-                    "UPDATE files SET state = iif(added, 'unsent', 'here'), resend = 0, ask = 0, lost = NULL, sent = 0, at = ?5
+                    "UPDATE files SET state = iif(added, 'unsent', 'here'), resend = 0, ask = 0, lost = NULL, sent = 0, at = ?5,
+                       given = 0, unseen = NULL
                      WHERE {SAME} AND gone = 0"
                 ),
                 params![f.group, f.id, f.resend, f.lost, self.outside.now()],
@@ -994,7 +1011,7 @@ impl Cloud {
                     return Ok(false);
                 }
                 tx.run(
-                    "INSERT OR REPLACE INTO files VALUES (?1, ?2, ?3, NULL, 'getting', ?4, 0, ?5, ?3, 0, 0, 0, NULL, 0, 0, NULL)",
+                    "INSERT OR REPLACE INTO files VALUES (?1, ?2, ?3, NULL, 'getting', ?4, 0, ?5, ?3, 0, 0, 0, NULL, 0, 0, NULL, 0, NULL)",
                     params![group, r.id, r.size, name, self.outside.now()],
                 )?;
                 Ok(true)

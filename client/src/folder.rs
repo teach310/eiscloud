@@ -261,6 +261,8 @@ impl Cloud {
         Ok(Added { id, size: hash.size(), hash: hash.root() })
     }
     /// サーバーが中身を失ったファイル（[`crate::ItemFile`] の missing）を、同じ ID のまま送り直す。path の扱いは [`Cloud::add_placed`] と同じ。
+    /// true は、送る順番に入れたということで、サーバーが預かるまで、中身はこの端末にしかない。まとまりが見えなくなっても残し、また見えたら送る。
+    /// 見えなくなったと気づいてから 7 日たって開いたときには消す。
     /// もう失われていないか、送り直すところなら、path を残して false。中身が違えば `Changed`、件が使っていなければ `NoFile`、
     /// 同じファイルを別の処理がいま渡していれば `Busy`。前に途中で終わっていれば、もう一度渡せる
     /// （ロックを使えない置き場では、途中で終わったかを見分けられないので `Local`。7日たって開き直すと渡せる）
@@ -313,7 +315,7 @@ impl Cloud {
                 }
             }
             tx.run(
-                "INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, 'adding', ?, ?, ?, 0, 0, 0, 0, NULL, 0, 0, NULL)",
+                "INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, 'adding', ?, ?, ?, 0, 0, 0, 0, NULL, 0, 0, NULL, 0, NULL)",
                 params![group, id, size, root, body, new, self.outside.now()],
             )?;
             Ok(Some(tx.meta(WIPED)?))
@@ -343,7 +345,8 @@ impl Cloud {
                 for (n, part) in hash.parts().iter().enumerate() {
                     tx.run("INSERT INTO hashes VALUES (?, ?, ?)", params![body, n as i64, part])?;
                 }
-                let sql = "UPDATE files SET state = 'unsent', resend = ? WHERE group_id = ? AND id = ? AND body = ?";
+                // 送り直しで渡されたものは、ここにしかないので、サーバーが預かるまで消さない
+                let sql = "UPDATE files SET state = 'unsent', resend = ?1, given = ?1 WHERE group_id = ?2 AND id = ?3 AND body = ?4";
                 if tx.run(sql, params![!new, group, id, body])? == 0 { Err(Code::Local.into()) } else { Ok(()) }
             })
         });
@@ -379,7 +382,7 @@ impl Cloud {
     ///
     /// **to に何かあれば（空のファイルやリンクも）、通信せず、さわらずに `Invalid`。** 途中のものは、to と同じフォルダの、
     /// `.eiscloud-` で始まる名前に書き、終わってから、上書きしない方法（hard_link）で to に付け替える。フォルダを見張る側は、この名前を無視すること。
-    /// 途中で終わったら、同じ to で、もう一度呼ぶと続きから受け取る。同じ to に同時に2回頼むと、あとのほうは `Busy`。
+    /// 途中で終わったら、同じ to で、もう一度呼ぶと続きから受け取る（全部そろっていたものは、中身を確認してから名前を付ける）。同じ to に同時に2回頼むと、あとのほうは `Busy`。
     /// 終わる途中で落ちると、to に全部そろったファイルがあって `Invalid` になることがある。そのときは [`crate::file_hash`] で確認する。
     /// まとまりが見えなくなったら `NotFound`、届いたもののハッシュが違えば `Server` で、どちらも途中のものを消す。
     /// 使われなくなった途中のものは、7 日たって開いたときと、[`Cloud::forget`] で消える。hard_link を使えない置き場では `Local`
@@ -420,8 +423,8 @@ impl Cloud {
             for (name, mine, done) in rows {
                 let temp = dir.join(&name);
                 if mine && found.is_none() {
-                    let at = temp.clone();
-                    if let Some(file) = away(&*self.outside, move || open_temp(&at, done, size)).await?? {
+                    let (at, part, hash) = (temp.clone(), self.options.part_bytes, r.hash.clone());
+                    if let Some(file) = away(&*self.outside, move || open_temp(&at, done, size, part, &hash)).await?? {
                         found = Some((name, file, done));
                         continue;
                     }
@@ -613,8 +616,9 @@ fn create_temp(temp: &Path) -> Result<File> {
     }
     Ok(file)
 }
-/// 前の書きかけを開く。続きに使えなければ None。まだだれかが書いていれば `Busy`
-fn open_temp(temp: &Path, done: bool, size: u64) -> Result<Option<File>> {
+/// 前の書きかけを開く。続きに使えなければ None。まだだれかが書いていれば `Busy`。
+/// そろったものは、名前を付ける前に中身を読み直す。途中のものは、受け取り終わってからハッシュを比べる
+fn open_temp(temp: &Path, done: bool, size: u64, part: u64, hash: &str) -> Result<Option<File>> {
     let _ = std::fs::remove_file(probe(temp));
     let there = match std::fs::symlink_metadata(temp) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -632,10 +636,18 @@ fn open_temp(temp: &Path, done: bool, size: u64) -> Result<Option<File>> {
             file => file?,
         }
     };
-    match file.try_lock() {
-        Err(TryLockError::WouldBlock) => Err(Code::Busy.into()),
-        _ => Ok(Some(file)),
+    if matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
+        return Err(Code::Busy.into());
     }
+    if done {
+        // 同じ大きさのまま書き換えられていないか。違えば、ここで閉じて、呼び出し元に消してもらう
+        let mut now = FileHash::with_part(part);
+        now.read(&mut &file)?;
+        if now.root() != hash {
+            return Ok(None);
+        }
+    }
+    Ok(Some(file))
 }
 /// そろった書きかけに、to の名前を付ける。上書きしない
 fn name_it(temp: &Path, to: &Path) -> Result<()> {

@@ -76,15 +76,17 @@ test('前の形の記録は、足りない表を足して開く', async () => {
   const { d, dir } = await onDisk(w, w.person('one'));
   const g = await d.create('notes', 'private');
   await d.put(g, 'x', 'まだ送っていない');
+  await d.cloud.addFile(g, new Blob(['file']));
   d.cloud.close();
   d.store.close();
   const db = new DatabaseSync(join(dir, 'cloud.db'));
-  db.exec('DROP TABLE saving; PRAGMA user_version = 1');
+  db.exec('DROP TABLE saving; ALTER TABLE files DROP COLUMN given; ALTER TABLE files DROP COLUMN unseen; PRAGMA user_version = 1');
   db.close();
   const again = await restart(d, dir);
   assert.deepEqual(await again.d.view(), { [`${g}/x`]: 'まだ送っていない' });
   const after = new DatabaseSync(join(dir, 'cloud.db'), { readOnly: true });
   assert.deepEqual(after.prepare('SELECT temp FROM saving').all(), []);
+  assert.deepEqual(after.prepare('SELECT given, unseen FROM files').all().map((r) => ({ ...r })), [{ given: 0, unseen: null }]);
   after.close();
   w.end();
 });

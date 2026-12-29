@@ -539,7 +539,9 @@ impl Cloud {
                 if let Some(new) = &new {
                     // 中身は写さず、同じものを指す
                     tx.run(
-                        &format!("INSERT INTO files SELECT ?, ?, size, hash, 'unsent', body, 1, ?, 0, 0, 0, 0, NULL, 0, 0, NULL {there}"),
+                        &format!(
+                            "INSERT INTO files SELECT ?, ?, size, hash, 'unsent', body, 1, ?, 0, 0, 0, 0, NULL, 0, 0, NULL, 0, NULL {there}"
+                        ),
                         params![group, new, self.outside.now(), h.group, old],
                     )?;
                 }
@@ -729,8 +731,9 @@ impl Cloud {
             }
             _ => return Err(Code::Server.into()),
         }
-        let received =
-            self.write_as(&me.key, |tx| Receiver { tx, person: &me.person, dropped: self.dropped() }.page(token.as_deref(), &res))?;
+        let received = self.write_as(&me.key, |tx| {
+            Receiver { tx, person: &me.person, now: self.outside.now(), dropped: self.dropped() }.page(token.as_deref(), &res)
+        })?;
         self.clean_up().await;
         let results = res.list("results")?.len();
         if results > 0 || !res.list("rows")?.is_empty() {

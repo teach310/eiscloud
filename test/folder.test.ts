@@ -706,3 +706,118 @@ test('まとまりが見えないか、受け取っている途中なら、全�
   assert.deepEqual(await c.cloud().states(g), { whole: false, states: [] });
   end(w, a, b, c, c2);
 });
+
+/** 家族の c が、サーバーが失った中身を渡し直して、まだ送っていない */
+async function given() {
+  const t = await family();
+  const { w, a, g, c, hide } = t;
+  const saved = w.backup();
+  const added = await a.cloud().addPlaced(g, await place(a, TEXT));
+  await use(a, g, 'x', added.id);
+  await send(a);
+  await c.d.sync();
+  lose(w, saved);
+  await a.d.sync();
+  await c.d.sync();
+  assert.equal(await c.cloud().giveFile(g, added.id, await place(c, TEXT)), true);
+  const show = async () => {
+    await a.d.share(g, 'family');
+    await a.d.sync();
+    await c.d.sync();
+  };
+  /** 開き直して、残っている行と中身の数 */
+  const left = async () => {
+    await c.d.reopen();
+    return [c.store.rows('files').length, c.bodies().length];
+  };
+  return { ...t, added, show, left, hide: async () => (await hide(), await c.d.sync()) };
+}
+
+test('渡し直した中身は、送る前にまとまりが見えなくなっても残り、また見えたら送る', async () => {
+  const { w, a, b, g, out, c, c2, added, hide, show, left } = await given();
+  await hide();
+  // 送ろうとしても断られるだけで、消さない
+  await c.d.cloud.sendFiles();
+  assert.deepEqual(await left(), [1, 1]);
+  await show();
+  assert.equal(await c.d.cloud.sendFiles(), 'ok');
+  assert.deepEqual(await left(), [0, 0]);
+  await a.d.sync();
+  assert.deepEqual(await missing(a), [false]);
+  assert.equal((await a.cloud().saveFile(g, added.id, join(out, 'to'))).hash, added.hash);
+  assert.equal(readFileSync(join(out, 'to'), 'utf8'), TEXT);
+  end(w, a, b, c, c2);
+});
+
+test('渡し直した中身は、見えなくなってから7日たつと消える。渡してからの日数では数えない', async () => {
+  const { w, a, b, c, c2, hide, left } = await given();
+  w.now += 8 * DAY;
+  assert.deepEqual(await left(), [1, 1]);
+  await hide();
+  assert.deepEqual(await left(), [1, 1]);
+  w.now += 6 * DAY;
+  assert.deepEqual(await left(), [1, 1]);
+  w.now += 2 * DAY;
+  assert.deepEqual(await left(), [0, 0]);
+  end(w, a, b, c, c2);
+});
+
+test('途中で一度また見えたら、7日は数え直す', async () => {
+  const { w, a, b, c, c2, hide, show, left } = await given();
+  await hide();
+  w.now += 6 * DAY;
+  await show();
+  await hide();
+  w.now += 6 * DAY;
+  assert.deepEqual(await left(), [1, 1]);
+  w.now += 2 * DAY;
+  assert.deepEqual(await left(), [0, 0]);
+  end(w, a, b, c, c2);
+});
+
+test('受け取っただけのものを送り直している途中なら、まとまりが見えなくなったら消す', async () => {
+  const { w, a, b, g, c, c2, hide } = await family();
+  c.store.keepFiles = true;
+  await c.d.reopen();
+  const saved = w.backup();
+  const added = await a.cloud().addPlaced(g, await place(a, TEXT));
+  await use(a, g, 'x', added.id);
+  await send(a);
+  await c.d.sync();
+  await c.d.cloud.openFile(g, added.id);
+  lose(w, saved);
+  await a.d.sync();
+  await c.d.sync();
+  assert.deepEqual(c.store.rows('files').map((f) => [f['state'], f['resend']]), [['unsent', true]]);
+  await hide();
+  await c.d.sync();
+  // 控えから戻したあとなので、画面からは外し、送り終えたら消す
+  assert.deepEqual(c.store.rows('files').map((f) => f['gone']), [true]);
+  assert.equal(await c.d.cloud.sendFiles(), 'ok');
+  assert.deepEqual([c.store.rows('files'), c.bodies()], [[], []]);
+  end(w, a, b, c, c2);
+});
+
+test('そろった書きかけが書き換わっていたら、名前を付けずに、受け取り直す', async () => {
+  const { w, a, b, g, out, added, to } = await sent();
+  const { receive } = b.d.files;
+  b.d.files.receive = async (...args) => {
+    const got = await receive(...args);
+    return { status: got.status, body: (async function* () {
+      yield* got.body!;
+      writeFileSync(to, 'mine');
+    })() };
+  };
+  // 名前を付ける所だけが失敗して、そろった印の付いた書きかけが残る
+  await assert.rejects(b.cloud().saveFile(g, added.id, to), code('invalid'));
+  b.d.files.receive = receive;
+  rmSync(to);
+  writeFileSync(join(out, temps(out)[0]!), TEXT.toUpperCase());
+  b.d.offline = true;
+  await assert.rejects(b.cloud().saveFile(g, added.id, to), code('offline'));
+  assert.ok(!existsSync(to));
+  b.d.offline = false;
+  assert.deepEqual(await b.cloud().saveFile(g, added.id, to), added);
+  assert.deepEqual([readFileSync(to, 'utf8'), added.hash, temps(out), saving(b)], [TEXT, hashOf(TEXT), [], []]);
+  end(w, a, b);
+});
