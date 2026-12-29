@@ -28,13 +28,30 @@ jobs:
             ~/.cargo/registry
             target
           key: rust-1.101.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', '*/Cargo.toml') }}
+          # Cargo.lock が変わっても前回の target から始める（完全一致しないと
+          # 毎回フルビルドになっていた）
+          restore-keys: |
+            rust-1.101.0-
       - run: npm run typecheck
       - run: npm run check
-      - run: npx playwright-core install --with-deps --only-shell chromium
+      # ここから下の重い試験（npm test が約7分）は PR でのみ走らせる。
+      # マージ後の main push では PR で確認済みのコードをもう一度試験しない。
+      # main へ直接 push した場合は試験なしになる点に注意。
+      - if: github.event_name == 'pull_request'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            playwright-
+      - if: github.event_name == 'pull_request'
+        run: npx playwright-core install --with-deps --only-shell chromium
       # 試験は何万回もディスクへ書き切る（fsync）ので、機械のディスクが遅い回は、それを待つだけで何分も延びる。
       # 止まったときの動きは、試験の側が起こす失敗で見ていて、本物のディスクかどうかにはよらない。置き場所をメモリの上にする
-      - run: npm test
+      - if: github.event_name == 'pull_request'
+        run: npm test
         env:
           TMPDIR: /dev/shm
       # 使い捨ての機械なので、deploy/README.md の手順で、本当に置いて動かす
-      - run: test/install.sh target/debug/eiscloud
+      - if: github.event_name == 'pull_request'
+        run: test/install.sh target/debug/eiscloud
