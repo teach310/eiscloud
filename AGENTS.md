@@ -27,7 +27,7 @@
 - `drive/` の決め方を変えたら、`DRIVE_SEEDS=20000 cargo test -p eisdrive --test random` も回す
 - `drive-disk/` は、ふつうの rename（上書き）を使わない（`.eisdrive/id` の `put_mark` だけは別）。`.eisdrive/new/` には、自分で書いたものしか置かない（記録になければ消すため）。変えたら `docs/eisdrive.md` の「フォルダに書く」も直す
 - `drive-sync/` を変えたら、`SYNC_SEEDS=2000 cargo test -p eisdrive-sync --test random` も回す。決まりは `docs/eisdrive.md` の「つなぐ部分」
-- `drive-link/` を変える前に、`docs/eisdrive.md` の「本物の通信」を読む。変えたら `node --test test/drive-link.test.ts` も回す。送れなかった分を捨てるのは、中身がほかにもあると分かるものだけ
+- `drive-link/` を変える前に、`docs/eisdrive.md` の「本物の通信」を読む。変えたら `node --test test/drive-link.test.ts` と `LINK_SEEDS=150 cargo test -p eisdrive-link --test random` も回す。送れなかった分を捨てるのは、中身がほかにもあると分かるものだけ
 - IndexedDB のトランザクションの中で、ほかのもの（fetch など）を await しない
 - `deploy/` の見本に、家の情報（アドレス、機器名、起こし方、通知の送り先）を書かない。手順を変えたら、`test/install.sh`（CI だけで動く）も合わせる
 - 出す前に `npm run typecheck`、`npm run check`、`npm test`。同期や共有を変えたら `npm run test:long` も回す。控えから戻したあとの決まり（`docs/design.md` の表）を変えたら、`npm run test:long -- --small 4` と `--small 3 --rebuild` も回す。ビルドとテストの並列は2まで
