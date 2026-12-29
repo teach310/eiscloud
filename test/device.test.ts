@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { type AddressInfo, connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
@@ -190,15 +191,32 @@ test('登録した端末でも、暗号にならない道でほかの機械に�
   const one = await s.device('one');
   await one.ask('stop');
   await one.kill();
-  let came = 0;
-  const other = createServer((_, res) => void (came++, res.end('{}'))).on('connection', () => came++);
+  // 受けた接続の、相手のポート
+  const came: (number | undefined)[] = [];
+  const other = createServer((_, res) => void res.end('{}')).on('connection', (c) => came.push(c.remotePort));
   await new Promise<void>((done) => other.listen(0, done));
   t.after(() => other.close());
   const { port } = other.address() as AddressInfo;
+  const input = join(s.dir, 'stdin');
+  writeFileSync(input, 'sync\n');
   for (const url of [`http://localhost:${port}`, `http://0.0.0.0:${port}`, `http://[::ffff:127.0.0.1]:${port}`, 'http://192.0.2.1:8080', 'http://example.com']) {
-    assert.equal(execFileSync(DEVICE, [join(s.dir, 'one'), url], { encoding: 'utf8', input: 'sync\n' }), 'Insecure\n', url);
+    // 断らずに始まったら同期するように、sync を渡す。読まずに終わるので、パイプに書くと EPIPE になることがある。ファイルにする
+    const stdin = openSync(input, 'r');
+    try {
+      assert.equal(execFileSync(DEVICE, [join(s.dir, 'one'), url], { encoding: 'utf8', stdio: [stdin, 'pipe', 'inherit'] }), 'Insecure\n', url);
+    } finally {
+      closeSync(stdin);
+    }
   }
-  assert.equal(came, 0);
+  // execFileSync の間はイベントが回らず、来た接続をまだ受け取っていない。接続は来た順に受け取るので、
+  // 目印の接続を受け取れば、その前のものは出そろっている
+  const mark = connect(port, '127.0.0.1');
+  t.after(() => mark.destroy());
+  await once(mark, 'connect');
+  const mine = mark.localPort;
+  await until(() => came.includes(mine));
+  mark.destroy();
+  assert.deepEqual(came, [mine]);
 });
 
 test('https でつなぐと、同じように同期とファイルのやりとりができる', async (t) => {

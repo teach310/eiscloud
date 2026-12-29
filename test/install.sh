@@ -7,6 +7,14 @@ if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-ho
   exit 2
 fi
 cd "$(dirname "$0")/.."
+# 控え（03:30）と見張り（09:00）の timer は Persistent なので、試験の途中でその時刻をまたぐと、始め直したときにすぐ動き、
+# 通知の順が変わる。timer を入れる前に、いまが 12 時台になる時間帯に替える（使い捨ての機械なので戻さない）。Etc/GMT の符号は、ずれと逆
+h=$(date -u +%H)
+off=$((12 - 10#$h))
+if [ $off -gt 0 ]; then zone=Etc/GMT-$off; elif [ $off -lt 0 ]; then zone=Etc/GMT+$((-off)); else zone=Etc/UTC; fi
+sudo timedatectl set-timezone "$zone"
+# 計算の間に時をまたいだら、13 時になる
+case $(date +%H) in 12 | 13) ;; *) echo "12 時台にならない: $zone $(date)"; exit 1 ;; esac
 BUILT=${1:?実行ファイル}
 URL=http://127.0.0.9:8787/v1/sync
 TO=/mnt/eiscloud-backup
