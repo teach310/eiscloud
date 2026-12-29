@@ -415,7 +415,11 @@ pub struct Port {
     /// 開いたときまでに終わっていた同期の回数。増えていなければ、開いてから一度も同期していない
     syncs_before: usize,
     die_after_write: Rc<Cell<bool>>,
+    sent: Sent,
 }
+
+/// 直後に落ちた書き込み（フォルダ、件の ID、中身）
+type Sent = Rc<RefCell<Option<(Area, String, String)>>>;
 
 macro_rules! forward {
     ($($name:ident($($arg:ident: $type:ty),*) -> $out:ty;)*) => {$(
@@ -440,10 +444,12 @@ impl Remote for Port {
         }
         Ok(got)
     }
-    /// 書いた直後（控えの行が、書く前に進んでいなければ困る所）で落ちる
+    /// ファイルを新しく送った直後（控えの行が、書く前に進んでいなければ困る所）で落ちる
     fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&str>, ver: Option<&str>) -> io::Result<bool> {
         let got = step(&self.control, "put", None, false, || self.link.borrow_mut().put(area, id, data, file, ver));
-        if self.die_after_write.take() {
+        // 名前をずらす書き込みと答えは、控えを進めない。確認するのは、ファイルを新しく送る書き込み
+        if ver.is_none() && file.is_some() && self.die_after_write.take() {
+            *self.sent.borrow_mut() = Some((area, id.to_owned(), data.to_owned()));
             self.faults.log.push(format!("{}: 書いた直後に落ちる", self.faults.name));
             resume_unwind(Box::new(Crash));
         }
@@ -484,6 +490,7 @@ pub struct Device {
     pub control: Shared,
     /// 次に件を書いた直後に落ちる
     pub die_after_write: Rc<Cell<bool>>,
+    sent: Sent,
     pub link: Option<Rc<RefCell<Link>>>,
     pub engine: Option<Sync>,
 }
@@ -520,6 +527,7 @@ impl Device {
             faults: self.faults.clone(),
             syncs_before,
             die_after_write: self.die_after_write.clone(),
+            sent: self.sent.clone(),
         };
         let random = Box::new(random_bytes);
         let mut engine = Engine::new(store, bin, port, Asker(self.screen.clone()), random);
@@ -538,9 +546,18 @@ impl Device {
         self.engine = None;
         self.link = None;
     }
+    /// 控えは、件を書く前に進める決まり。新しいファイルを送った直後に落ちても、控えの行は、送った中身になっている
+    fn check_sent(&self) {
+        let Some((area, id, data)) = self.sent.borrow_mut().take() else { return };
+        let store = Store::open(&self.base.join("state")).unwrap();
+        let rows = store.space(area).rows().unwrap();
+        let row = rows.iter().find(|(known, _)| known.as_str() == id).map(|(_, row)| eisdrive::node::write(&row.node));
+        assert_eq!(row, Some(data), "書いた直後に落ちたら、控えが進んでいない");
+    }
     /// 落ちて、開き直す
     pub fn restart(&mut self) {
         self.close();
+        self.check_sent();
         self.faults.dead.store(false, Ordering::SeqCst);
         *self.faults.crash.lock().unwrap() = None;
         self.control.borrow_mut().crash = None;
@@ -695,6 +712,7 @@ impl World {
                     screen: Rc::default(),
                     control: Rc::default(),
                     die_after_write: Rc::default(),
+                    sent: Rc::default(),
                     link: None,
                     engine: None,
                 }
