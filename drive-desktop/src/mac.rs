@@ -1,12 +1,15 @@
 //! `eisdrive run` の、Mac の部分。主スレッドはメニュー、別のスレッドで [`eisdrive_app::run`] を回す。
 //!
-//! 終わり方は1つだけ：同期のスレッドが片づけ終わったのを待ってから、プロセスを終える。
+//! 終わり方：同期のスレッドが片づけ終わったのを待ってから、プロセスを終える。
+//! [`CLEANUP`] たっても終わらないか、待っている間に終了の合図がもう一度来たら、待たずに値 1 で終える
+//! （途中で落ちても、開き直せば続きができる）。
 
 use std::collections::BTreeSet;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::task::Poll;
 use std::thread;
 use std::time::Duration;
 
@@ -14,9 +17,12 @@ use eisdrive::ports::Ask as _;
 use eisdrive_app::{Config, Front, Note, Options, Reason, Signals, Status, lock};
 use eisdrive_mac::{Look, TrashBin, Watch, utc_offset_ms};
 use eisdrive_menu::mac::{App, Handle};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 const NOT_SET_UP: &str = "使い始めていません。先に `eisdrive setup` を呼んでください";
+
+/// 終了を始めてから、片づけを待つ長さ
+const CLEANUP: Duration = Duration::from_secs(30);
 
 /// 様子と質問を、メニューに渡す
 struct Screen(Handle);
@@ -38,10 +44,22 @@ impl Done {
         *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(code);
         self.0.1.notify_all();
     }
-    fn wait(&self) -> i32 {
+    fn get(&self) -> Option<i32> {
+        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// None は、`limit` たっても終わっていない
+    fn wait(&self, limit: Duration) -> Option<i32> {
         let inner = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let inner = self.0.1.wait_while(inner, |code| code.is_none()).unwrap_or_else(PoisonError::into_inner);
-        inner.unwrap_or(1)
+        let (inner, _) = self.0.1.wait_timeout_while(inner, limit, |code| code.is_none()).unwrap_or_else(PoisonError::into_inner);
+        *inner
+    }
+    /// 片づけを待つ。[`CLEANUP`] で終わらなければ、ここでプロセスを終える
+    fn wait_or_exit(&self) -> i32 {
+        self.wait(CLEANUP).unwrap_or_else(|| {
+            // 出せなくても終える
+            let _ = writeln!(io::stderr(), "eisdrive: 片づけが終わらないので、そのまま終了します");
+            std::process::exit(1)
+        })
     }
 }
 
@@ -86,7 +104,16 @@ fn leave(handle: &Handle, code: i32) -> ! {
     std::process::exit(code)
 }
 
-/// SIGTERM と SIGINT で、同期を止めて、片づけを待ってから終える
+/// 次の SIGTERM か SIGINT を待つ
+async fn next(terminate: &mut Signal, interrupt: &mut Signal) {
+    std::future::poll_fn(|cx| {
+        if terminate.poll_recv(cx).is_ready() || interrupt.poll_recv(cx).is_ready() { Poll::Ready(()) } else { Poll::Pending }
+    })
+    .await;
+}
+
+/// SIGTERM と SIGINT で、同期を止めて、片づけを待ってから終える。
+/// 待っている間にもう一度来たら、待たずに値 1 で終える
 fn on_termination(signals: Signals, handle: Handle, done: Done) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let (mut terminate, mut interrupt) = {
@@ -94,16 +121,24 @@ fn on_termination(signals: Signals, handle: Handle, done: Done) -> io::Result<()
         (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?)
     };
     thread::Builder::new().name("eisdrive termination".into()).spawn(move || {
-        runtime.block_on(std::future::poll_fn(|cx| {
-            if terminate.poll_recv(cx).is_ready() || interrupt.poll_recv(cx).is_ready() {
-                std::task::Poll::Ready(())
-            } else {
-                std::task::Poll::Pending
-            }
-        }));
+        runtime.block_on(next(&mut terminate, &mut interrupt));
         signals.quit();
-        let code = done.wait();
-        leave(&handle, code);
+        let waited = done.clone();
+        // 待ちながら次の合図を受けるので、待つのは別のスレッド。起こせなければ、ここで待つ
+        let waiting = thread::Builder::new().name("eisdrive leaving".into()).spawn(move || {
+            let code = waited.wait_or_exit();
+            leave(&handle, code);
+        });
+        if waiting.is_err() {
+            std::process::exit(done.wait_or_exit());
+        }
+        loop {
+            runtime.block_on(next(&mut terminate, &mut interrupt));
+            // 片づけが済んでいれば、終わる途中なので、そのまま
+            if done.get().is_none() {
+                std::process::exit(1);
+            }
+        }
     })?;
     Ok(())
 }
@@ -158,7 +193,7 @@ fn start(config: &Config, data: &Path) -> Result<(), Box<dyn std::error::Error>>
     // 「終了」か、終了の合図で戻る。画面を出せなくなったときも戻るので、どれも同じに片づける
     let shown = app.run();
     signals.quit();
-    let code = done.wait();
+    let code = done.wait_or_exit();
     if shown.is_err() {
         return Err("メニューバーに出せません".into());
     }
@@ -187,10 +222,14 @@ mod tests {
     #[test]
     fn 片づけの終わりを待つ() {
         let done = Done::default();
+        // 終わらなければ、期限で戻る
+        assert_eq!(done.wait(Duration::from_millis(10)), None);
+        assert_eq!(done.get(), None);
         let other = done.clone();
-        let waiting = thread::spawn(move || other.wait());
+        let waiting = thread::spawn(move || other.wait(CLEANUP));
         done.set(1);
-        assert_eq!(waiting.join().unwrap(), 1);
-        assert_eq!(done.wait(), 1);
+        assert_eq!(waiting.join().unwrap(), Some(1));
+        assert_eq!(done.wait(Duration::ZERO), Some(1));
+        assert_eq!(done.get(), Some(1));
     }
 }
