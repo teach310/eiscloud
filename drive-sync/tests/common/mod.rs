@@ -186,6 +186,8 @@ pub struct Control {
     pub meddle: Option<Box<dyn FnMut(&'static str, Option<&Path>)>>,
     /// この名前の呼び出しは、エラーにする
     pub broken: HashSet<&'static str>,
+    /// この名前の呼び出しを、この道に対して1回だけ、手元の記録のエラーにする（この回が途中で止まる）
+    pub records_fail: Option<(&'static str, &'static str)>,
 }
 
 pub type Shared = Rc<RefCell<Control>>;
@@ -202,6 +204,11 @@ fn step<T>(control: &Shared, name: &'static str, path: Option<&Path>, disk: bool
             meddle(name, path);
             control.borrow_mut().meddle = Some(meddle);
         }
+    }
+    let fails = control.borrow().records_fail.is_some_and(|(n, end)| n == name && path.is_some_and(|p| p.ends_with(end)));
+    if fails {
+        control.borrow_mut().records_fail = None;
+        return Err(io::Error::other(eisdrive_store::Error::InUse));
     }
     if control.borrow().broken.contains(name) {
         return Err(io::Error::other("試験のエラー"));
@@ -245,7 +252,7 @@ impl Disk for Faulty {
         exchange(a: &Path, b: &Path) -> (), Some(a);
         make_dir(path: &Path) -> Stat, Some(path);
         discard(part: Part, name: &str) -> (), None;
-        sync(dir: &Path) -> (), None;
+        sync(dir: &Path) -> (), Some(dir);
         full(path: &Path) -> PathBuf, Some(path);
         place(new: &Path, to: &Path) -> Stat, Some(to);
         swap(new: &Path, to: &Path) -> Stat, Some(to);
