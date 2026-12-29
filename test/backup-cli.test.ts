@@ -342,7 +342,9 @@ test('動いている間に、ほかのコマンドを動かしても、サー�
   const locks = (): string[] => {
     const inodes = [db, `${db}-shm`].map((f) => `:${statSync(f).ino}`);
     const lines = readFileSync('/proc/locks', 'utf8').split('\n').map((l) => l.trim().split(/\s+/).slice(1));
-    return lines.filter((l) => l[3] === String(s.child.pid) && inodes.some((n) => l[4]!.endsWith(n))).map((l) => l.join(' ')).sort();
+    const ours = lines.filter((l) => l[3] === String(s.child.pid) && inodes.some((n) => l[4]!.endsWith(n)));
+    // 読んでいる間に一覧が変わると、同じ行が重なって出ることがある。見たいのは、外れたロックがないことだけ
+    return [...new Set(ours.map((l) => l.join(' ')))].sort();
   };
   const before = locks();
   assert.equal(new Set(before.map((l) => l.split(' ')[4])).size, 2, 'データベースと -shm の両方');
