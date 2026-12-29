@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -254,12 +254,6 @@ struct Seen {
 pub fn run<B: Bin, A: Ask, F: Front>(config: &Config, options: &Options, signals: &Signals, bin: B, ask: A, front: &F) {
     let (bin, ask) = (Rc::new(bin), Rc::new(ask));
     let mut shown = None;
-    let mut show = |now: Status| {
-        if shown != Some(now) {
-            shown = Some(now);
-            front.status(now);
-        }
-    };
     let start = Instant::now();
     let mono = move || i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
     let mut delay = options.retry.0;
@@ -269,7 +263,7 @@ pub fn run<B: Bin, A: Ask, F: Front>(config: &Config, options: &Options, signals
             Ok(link) => {
                 signals.inner().waker = Some(link.waker());
                 let session = Session { engine: None, link: Rc::new(RefCell::new(link)), busy: Rc::default() };
-                let ended = serve(session, config, options, signals, &bin, &ask, front, &mut show, &mono);
+                let ended = serve(session, config, options, signals, &bin, &ask, front, &mut shown, &mono);
                 signals.inner().waker = None;
                 ended
             }
@@ -277,7 +271,7 @@ pub fn run<B: Bin, A: Ask, F: Front>(config: &Config, options: &Options, signals
             Err(_) => Some(Reason::Restarting),
         };
         let Some(reason) = reason else { break };
-        show(Status::Stopped(reason));
+        show(&mut shown, front, Status::Stopped(reason));
         // 長く動いたあとなら、はじめの間から
         if mono() - began > options.retry.1 {
             delay = options.retry.0;
@@ -297,7 +291,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
     bin: &Rc<B>,
     ask: &Rc<A>,
     front: &F,
-    show: &mut impl FnMut(Status),
+    shown: &mut Option<Status>,
     mono: &impl Fn() -> i64,
 ) -> Option<Reason> {
     let expected = config.folders().len();
@@ -335,16 +329,11 @@ fn serve<B: Bin, A: Ask, F: Front>(
                 None => link.changes().recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match rang {
+                // 通信の合図でも、見直すまで「そろっています」のままにしない
                 Ok(()) => {
-                    let (folder, urgent) = signals.take();
-                    let now = mono();
-                    let first = waiting.signals.map_or(now, |s| s.0);
-                    waiting.signals = Some((first, now));
-                    waiting.urgent |= urgent;
-                    // 答えのあとも、確認し終えるまでは「そろっています」にしない
-                    if folder || urgent {
-                        changed = true;
-                        show_busy(&seen, show);
+                    changed |= heard(signals, mono(), &mut waiting);
+                    if *shown == Some(Status::Synced) {
+                        show(shown, front, Status::Checking);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -364,19 +353,13 @@ fn serve<B: Bin, A: Ask, F: Front>(
         // 見ている間に届いた合図は、次の回で
         let began = mono();
         session.busy.set(false);
-        let mut next = 60_000;
-        if let Some(engine) = session.engine.as_mut().filter(|_| !removed) {
+        let looked = session.engine.as_mut().filter(|_| !removed).map(|engine| {
             let report = engine.look((options.clock)());
-            next = report.next;
-            seen = Seen { folders: report.folders, unsynced: unsynced(&report.notes), done: report.done };
             front.looked(&report.notes);
-        }
+            (Seen { folders: report.folders, unsynced: unsynced(&report.notes), done: report.done }, report.next)
+        });
         let ended = mono();
-        waiting = Waiting { urgent: false, signals: None, last: Some((ended, ended - began)), at: Some(ended + next) };
-        // 続きがあるかもしれない
-        if seen.done > 0 {
-            waiting.signals = Some((ended, ended));
-        }
+        waiting = after_look(&mut seen, looked, ended, ended - began);
         quiet_at = quiet_at.filter(|&at| at > began);
         if seen.done == 0 {
             confirm_at = confirm_at.filter(|&at| at > began);
@@ -388,34 +371,94 @@ fn serve<B: Bin, A: Ask, F: Front>(
         let (Ok(outcome), pending, held) = (link.outcome(), link.pending(), link.held()) else {
             return Some(Reason::Restarting);
         };
-        let held: Vec<_> = held.unwrap_or_default().iter().map(|s| (s.reason, s.kept)).collect();
+        let held: Option<Vec<_>> = held.ok().map(|held| held.iter().map(|s| (s.reason, s.kept)).collect());
         let facts = Facts {
             outcome,
             unreachable: failing.is_some_and(|since| ended - since >= options.offline_after),
             folders: &seen.folders,
             expected,
             pending: pending.ok(),
-            held: &held,
+            held: held.as_deref(),
             unsynced: seen.unsynced,
             done: seen.done,
             settling: session.busy.get() || quiet_at.is_some() || confirm_at.is_some(),
         };
-        if session.engine.is_none() && outcome != Some(Outcome::Unregistered) {
-            show(Status::Stopped(Reason::FolderMissing));
+        let mut now = if session.engine.is_none() && outcome != Some(Outcome::Unregistered) {
+            Status::Stopped(Reason::FolderMissing)
         } else {
-            show(status(&facts));
+            status(&facts)
+        };
+        // 見ている間に合図が届いていれば、まだ確認していないことがある。合図の分は、次の回で見る
+        match link.changes().try_recv() {
+            Ok(()) => {
+                changed |= heard(signals, mono(), &mut waiting);
+                if now == Status::Synced {
+                    now = Status::Checking;
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => return Some(Reason::Restarting),
         }
+        show(shown, front, now);
     }
 }
 
-/// 変わったと分かったら、見直す前でも「そろっています」を下げる
-fn show_busy(seen: &Seen, show: &mut impl FnMut(Status)) {
-    if seen.unsynced == 0 && !seen.folders.is_empty() && seen.folders.iter().all(|f| f.1 == State::Running) {
-        show(Status::Checking);
+/// 見直しの回の結果を取り込んで、次の待ち方を決める。`looked` は、結果と次に見るまでの間。
+/// 見直しを飛ばした回（None）は、何もしていない。前の回の数を残すと、起き続ける
+fn after_look(seen: &mut Seen, looked: Option<(Seen, i64)>, ended: i64, took: i64) -> Waiting {
+    let next = match looked {
+        Some((now, next)) => {
+            *seen = now;
+            next
+        }
+        None => {
+            seen.done = 0;
+            60_000
+        }
+    };
+    // 何かしたなら、続きがあるかもしれない
+    let signals = (seen.done > 0).then_some((ended, ended));
+    Waiting { urgent: false, signals, last: Some((ended, took)), at: Some(ended + next) }
+}
+
+/// 届いた合図を取り込む。確認し直すもの（フォルダの変化と、本人の答え）があれば true
+fn heard(signals: &Signals, now: i64, waiting: &mut Waiting) -> bool {
+    let (folder, urgent) = signals.take();
+    let first = waiting.signals.map_or(now, |s| s.0);
+    waiting.signals = Some((first, now));
+    waiting.urgent |= urgent;
+    folder || urgent
+}
+
+/// 変わったときだけ見せる
+fn show<F: Front>(shown: &mut Option<Status>, front: &F, now: Status) {
+    if *shown != Some(now) {
+        *shown = Some(now);
+        front.status(now);
     }
 }
 
 /// `Nearly` は、上限に近いという知らせで、そろってはいる
 fn unsynced(notes: &[Note]) -> usize {
     notes.iter().filter(|n| n.why != Why::Nearly).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 見直しを飛ばした回は_続けて起きない() {
+        let times = Times::default();
+        let mut seen = Seen::default();
+        let did = Seen { done: 2, ..Seen::default() };
+        let waiting = after_look(&mut seen, Some((did, 1000)), 5000, 0);
+        assert_eq!(pace::wait(&times, 5000, &waiting), Some(times.gather), "続きを見る");
+        // 直後に登録が外れた
+        for ended in [6000, 66_000] {
+            let waiting = after_look(&mut seen, None, ended, 0);
+            assert_eq!(seen.done, 0);
+            assert_eq!(pace::wait(&times, ended, &waiting), Some(60_000));
+        }
+    }
 }

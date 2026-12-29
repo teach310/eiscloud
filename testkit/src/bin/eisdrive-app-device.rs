@@ -5,6 +5,7 @@
 //!
 //! <フォルダ> の中の `folders/` が、そろえる親のフォルダ。データは `data/`、ゴミ箱は `bin/`。
 //! フォルダの見張りは、短い間隔で一覧を比べて代わりにする。
+//! `run slow` は、合図から見直すまでを長くする（見直す前の様子を見る）。`history` は、前に聞いてから見せた様子。
 //! `run plain` は、間隔を本番の値にして、見張りを置かない（何もない間のメモリと CPU を測る）
 
 #![forbid(unsafe_code)]
@@ -93,6 +94,7 @@ impl Bin for Trash {
 #[derive(Default)]
 struct Shown {
     status: Option<Status>,
+    history: Vec<String>,
     looks: u64,
     notes: usize,
     questions: Vec<Question>,
@@ -102,7 +104,9 @@ struct Shown {
 struct Screen(Arc<Mutex<Shown>>);
 impl Front for Screen {
     fn status(&self, status: Status) {
-        self.0.lock().expect("ロック").status = Some(status);
+        let mut shown = self.0.lock().expect("ロック");
+        shown.status = Some(status);
+        shown.history.push(name(status));
     }
     fn looked(&self, notes: &[Note]) {
         let mut shown = self.0.lock().expect("ロック");
@@ -152,7 +156,8 @@ struct App {
     thread: Option<JoinHandle<()>>,
 }
 
-fn start(base: &Path, die: &Die, offset: &Arc<AtomicI64>, plain: bool) -> Result<App, String> {
+fn start(base: &Path, die: &Die, offset: &Arc<AtomicI64>, mode: &[&str]) -> Result<App, String> {
+    let (plain, slow) = (mode == ["plain"], mode == ["slow"]);
     let data = base.join("data");
     let config = Config::load(&data).map_err(|e| e.to_string())?.ok_or("使い始めていない")?;
     fs::create_dir_all(base.join("bin")).map_err(|e| e.to_string())?;
@@ -183,7 +188,7 @@ fn start(base: &Path, die: &Die, offset: &Arc<AtomicI64>, plain: bool) -> Result
             confirm: 1500,
             offline_after: 700,
             retry: (300, 1000),
-            times: Times { gather: 100, most: 1000, ..Times::default() },
+            times: Times { gather: if slow { 3000 } else { 100 }, most: if slow { 3000 } else { 1000 }, ..Times::default() },
             ..Options::new(data.clone())
         };
         let options = if plain { Options { connect: fast.connect, ..Options::new(data) } } else { fast };
@@ -193,9 +198,13 @@ fn start(base: &Path, die: &Die, offset: &Arc<AtomicI64>, plain: bool) -> Result
     Ok(App { signals, shown, thread: Some(thread) })
 }
 
+fn name(status: Status) -> String {
+    format!("{status:?}").replace(' ', "")
+}
+
 /// 様子、見直した回数、知らせの数、質問（番号:話題:件数）
 fn state(shown: &Shown) -> String {
-    let status = shown.status.map_or_else(|| "None".into(), |s| format!("{s:?}").replace(' ', ""));
+    let status = shown.status.map_or_else(|| "None".into(), name);
     let questions: Vec<String> = shown.questions.iter().map(|q| format!("{}:{:?}:{}", q.no, q.topic, q.ids.len())).collect();
     let questions = if questions.is_empty() { "-".into() } else { questions.join(",") };
     format!("{status} {} {} {questions}", shown.looks, shown.notes)
@@ -211,16 +220,26 @@ fn main() {
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         let words: Vec<&str> = line.split(' ').collect();
         let answer = match words[..] {
+            // サーバーの URL を替えて呼ぶ
+            ["setup-at", at, code] => {
+                let (folder, data) = (base.join("folders"), base.join("data"));
+                let request = Request { url: at, code, name: "device", folder: &folder, data: &data, create_family: false };
+                setup(&request, &connector(&die)).map(|_| "ok".into()).map_err(|e| e.to_string())
+            }
             ["setup", code, ref rest @ ..] => {
                 let (folder, data) = (base.join("folders"), base.join("data"));
                 let request = Request { url: &url, code, name: "device", folder: &folder, data: &data, create_family: rest == ["family"] };
                 setup(&request, &connector(&die)).map(|_| "ok".into()).map_err(|e| e.to_string())
             }
-            ["run", ref rest @ ..] => start(&base, &die, &offset, rest == ["plain"]).map(|started| {
+            ["run", ref rest @ ..] => start(&base, &die, &offset, rest).map(|started| {
                 app = Some(started);
                 "ok".into()
             }),
             ["state"] => Ok(state(&app.as_ref().expect("run").shown.lock().expect("ロック"))),
+            ["history"] => {
+                let mut shown = app.as_ref().expect("run").shown.lock().expect("ロック");
+                Ok(std::mem::take(&mut shown.history).join(";"))
+            }
             ["answer", no, answer] => {
                 let app = app.as_ref().expect("run");
                 let answer = if answer == "allow" { Answer::Allow } else { Answer::Restore };
