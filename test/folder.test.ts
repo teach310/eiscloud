@@ -821,3 +821,19 @@ test('そろった書きかけが書き換わっていたら、名前を付け�
   assert.deepEqual([readFileSync(to, 'utf8'), added.hash, temps(out), saving(b)], [TEXT, hashOf(TEXT), [], []]);
   end(w, a, b);
 });
+
+test('渡し直した中身を「送れなかった分」が使う間は、7日たっても消さない。捨てたあとに開くと消える', async () => {
+  const { w, a, b, g, c, c2, added, hide, left } = await given();
+  await c.d.cloud.write((t) => t.put(g, 'x', 'edited', [added.id]));
+  await hide();
+  // ファイルが断られたあとで、書き込みも断られる
+  await c.d.cloud.sendFiles();
+  await c.d.sync();
+  const held = await c.d.cloud.held();
+  assert.deepEqual(held.map((h) => [h.id, h.reason]), [['x', 'not_found']]);
+  w.now += 8 * DAY;
+  assert.deepEqual(await left(), [1, 1]);
+  await c.d.cloud.discardHeld(held[0]!.k);
+  assert.deepEqual(await left(), [0, 0]);
+  end(w, a, b, c, c2);
+});

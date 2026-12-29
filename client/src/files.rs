@@ -417,7 +417,8 @@ impl Cloud {
         self.store.tx(|tx| {
             // 先に見直すので、また見えたものは消えない
             mark_unseen(tx, now)?;
-            tx.run("DELETE FROM files WHERE given = 1 AND state = 'unsent' AND unseen <= ?", [old])?;
+            // 「送れなかった分」などが使う間は残す。本人が入れ直せるように
+            tx.run(&format!("DELETE FROM files WHERE given = 1 AND state = 'unsent' AND unseen <= ? AND NOT {IN_USE}"), [old])?;
             tx.run(
                 &format!("DELETE FROM files WHERE (state = 'adding' OR (state = 'unsent' AND resend = 0)) AND at <= ? AND NOT {IN_USE}"),
                 [old],
