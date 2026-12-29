@@ -21,6 +21,7 @@
 - `drive/` を変える前に `docs/eisdrive.md` を読む。決まりを変えたら、同じ PR で直す
 - `drive/` の決める所は、ディスク、通信、時計、乱数に触らない。迷うものは「見えない」にし、消したことにしない。OS に固有の処理は `ports.rs` の口の後ろに置く
 - `client/src/file_hash.rs` は `drive-disk/` も読む。ハッシュの決め方を変えたら、`file_hash_cases.rs` も直す
+- `drive-mac/` を変えたら、Mac で `cargo test -p eisdrive-mac` と `drive-mac/tests/on-image.sh` を回す（CI では回らない）。ゴミ箱の試験は、ディスクイメージの外で動かさない
 - `drive/names/` の表は、TypeScript 版でも使う。名前の決まりを変えたら `cases.json` に例を足す。使い始めたあとに変えると、端末の版によって答えが食い違う
 - `drive/` の決め方を変えたら、`DRIVE_SEEDS=20000 cargo test -p eisdrive --test random` も回す
 - `drive-disk/` は、ふつうの rename（上書き）を使わない（`.eisdrive/id` の `put_mark` だけは別）。`.eisdrive/new/` には、自分で書いたものしか置かない（記録になければ消すため）。変えたら `docs/eisdrive.md` の「フォルダに書く」も直す

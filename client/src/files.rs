@@ -685,9 +685,15 @@ impl Cloud {
                     self.changed();
                 };
                 let info = PartInfo { group: &f.group, id: &f.id, part: n, hash: &hashes[n] };
-                let reply = match first(self.net.send(key, info, piece, &sent), active.stopped.notified()).await {
+                let reply = match first(self.net.send(key, info, piece.clone(), &sent), active.stopped.notified()).await {
                     First::A(Ok(reply)) => reply,
-                    First::A(Err(_)) | First::B(()) => {
+                    First::A(Err(_)) => {
+                        self.go_on(key, f, active).await?;
+                        // 中身を読めなくても、通信は失敗する。端末の中だけで読み直して、つながらないのと分ける
+                        away(&*self.outside, move || piece.hash()).await??;
+                        return Err(Code::Offline.into());
+                    }
+                    First::B(()) => {
                         self.go_on(key, f, active).await?;
                         return Err(Code::Offline.into());
                     }
