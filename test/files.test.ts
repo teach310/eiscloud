@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { type CloudError, NotSavedError } from '../src/client/index.ts';
 import type { FileRef } from '../src/shared/protocol.ts';
 import { DAY, Device, testing, World } from './harness.ts';
+import { RustStore } from './rust-client.ts';
 import { PART, tool } from './testkit.ts';
 
 async function family() {
@@ -1443,5 +1444,147 @@ test('入れ直したファイルをまだ送っていないとき、元のフ�
   assert.deepEqual(await small.cloud.held(), []);
   await mac.sync();
   assert.equal(await open(mac, fresh, mine.id), text);
+  w.end();
+});
+
+/**
+ * 端末にある中身を、開くことはできても、読めなくできるようにする。
+ * TypeScript 版は、切り出した部分の arrayBuffer() を失敗させる。Rust 版は、開いたあとのファイルを空にする
+ */
+function unreadable(d: Device) {
+  const { slice } = Blob.prototype;
+  let size = -1;
+  let undo = (): void => undefined;
+  Blob.prototype.slice = function (this: Blob, ...args) {
+    const piece = slice.apply(this, args);
+    const whole = this.size;
+    const read = piece.arrayBuffer.bind(piece);
+    piece.arrayBuffer = () => (whole === size ? Promise.reject(new DOMException('unreadable', 'NotReadableError')) : read());
+    return piece;
+  };
+  const row = async (id: string) => (await d.store.tx('readonly', (tx) => tx.all('files'))).find((f) => f.id === id)!;
+  let path = '';
+  let had = Buffer.alloc(0);
+  return {
+    async spoil(id: string): Promise<void> {
+      const f = await row(id);
+      if (!(d.store instanceof RustStore)) return void (size = f.size);
+      path = d.store.bodyPath(f.body);
+      had = readFileSync(path);
+      truncateSync(path, 0);
+      undo = () => {
+        chmodSync(path, 0o600); // keep で開けなくしていると、書けない
+        writeFileSync(path, had);
+      };
+    },
+    /** Rust 版は、大きさが違うと「中身がない」になる。次に開く前に、開けないようにして戻しておく */
+    keep(): void {
+      if (!path) return;
+      writeFileSync(path, had);
+      chmodSync(path, 0);
+    },
+    mend(): void {
+      size = -1;
+      undo();
+      undo = () => undefined;
+    },
+    end(): void {
+      this.mend();
+      Blob.prototype.slice = slice;
+    },
+  };
+}
+
+for (const [name, resend] of [['一度送った部分を送り直すとき', true], ['はじめて送るとき', false]] as const) {
+  test(`${name}に中身を読めないファイルは飛ばして、後ろを送る。記録も中身も残り、読めるようになったら送る`, { skip: process.getuid?.() === 0 && '管理者は、いつでも読める' }, async (t) => {
+    const { w, phone, mac } = await family();
+    const g = await phone.create('things', 'private');
+    const texts = new Map<string, string>();
+    for (const [item, text] of [['a', 'first file'], ['b', 'the second, longer file']] as const) texts.set(await attach(phone, g, item, text), text);
+    await phone.sync();
+    const file = unreadable(phone);
+    t.after(() => file.end());
+
+    let bad = '';
+    const begun: string[] = [];
+    if (resend) {
+      // 全部の部分を送ってから finish の前で切り、サーバーの分を消す。端末には、部分のハッシュが残る
+      phone.onArrive = async (path, body) => {
+        if (path === '/v1/files/finish') {
+          bad = (body as { id: string }).id;
+          throw new Error('offline');
+        }
+        return () => undefined;
+      };
+      assert.equal(await phone.cloud.sendFiles(), 'offline');
+      assert.equal((await ask(w, phone, 'cancel', { group: g, id: bad })).status, 200);
+    }
+    phone.onArrive = async (path, body) => {
+      if (path === '/v1/files/begin') {
+        const { id } = body as { id: string };
+        bad ||= id;
+        if (id !== bad) file.keep();
+        else if (!resend && !begun.includes(id)) await file.spoil(id);
+        begun.push(id);
+      }
+      return () => undefined;
+    };
+    const real = phone.files.send;
+    let spoiled = false;
+    phone.files.send = async (key, info, ...rest) => {
+      if (resend && info.id === bad && !spoiled) {
+        spoiled = true;
+        await file.spoil(bad);
+        // TypeScript 版は、通り道が中身を読むところで失敗する。Rust 版は、読めなかったのと同じように、ここで失敗させる
+        if (phone.store instanceof RustStore) throw new Error('unreadable');
+      }
+      return real(key, info, ...rest);
+    };
+
+    assert.equal(await phone.cloud.sendFiles(), 'error');
+    const good = [...texts.keys()].find((id) => id !== bad)!;
+    assert.ok(begun.includes(good));
+    const left = await phone.cloud.files();
+    assert.deepEqual(left.map((f) => [f.id, f.state, f.error]).sort(), [[bad, 'waiting', null], [good, 'here', null]].sort());
+    await mac.sync();
+    assert.equal(await open(mac, g, good), texts.get(good));
+
+    file.mend();
+    assert.equal(await phone.cloud.sendFiles(), 'ok');
+    assert.equal(await phone.cloud.pendingCount(), 0);
+    await mac.sync();
+    assert.equal(await open(mac, g, bad), texts.get(bad));
+    w.end();
+  });
+}
+
+test('本当につながらないときは offline で止まり、読めないとは扱わない。読めないものしかなければ、くり返さずに終わる', { skip: process.getuid?.() === 0 && '管理者は、いつでも読める' }, async (t) => {
+  const { w, phone } = await family();
+  const g = await phone.create('things', 'private');
+  const id = await attach(phone, g, 'a', TEXT);
+  await phone.sync();
+  const file = unreadable(phone);
+  t.after(() => file.end());
+  const real = phone.files.send;
+  let tries = 0;
+  phone.files.send = async () => {
+    tries++;
+    throw new Error('offline');
+  };
+  assert.equal(await phone.cloud.sendFiles(), 'offline');
+  assert.equal(tries, 1);
+
+  phone.files.send = async (...args) => {
+    tries++;
+    await file.spoil(id);
+    if (phone.store instanceof RustStore) throw new Error('unreadable');
+    return real(...args);
+  };
+  assert.equal(await phone.cloud.sendFiles(), 'error');
+  assert.equal(tries, 2);
+  assert.deepEqual((await phone.cloud.files()).map((f) => [f.id, f.state, f.error]), [[id, 'waiting', null]]);
+  file.mend();
+  phone.files.send = real;
+  assert.equal(await phone.cloud.sendFiles(), 'ok');
   w.end();
 });
