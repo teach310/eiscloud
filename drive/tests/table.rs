@@ -1416,6 +1416,72 @@ fn an_answer_to_restore_waits_for_an_open_file() {
     assert_eq!(sent_or_trashed(&s.plan()), ["a", "b", "c", "d"]);
 }
 
+/// 開き直した直後のように、まだ読んでいない件がある回をはさんでも、「戻す」は効く
+#[test]
+fn an_answer_to_restore_changes_outlives_a_round_before_reading() {
+    let (mut s, no) = changed_here();
+    assert!(s.gate.answer(no, Answer::Restore));
+    s.scan[0].hash = None;
+    assert_eq!(s.words(), "読む ごみ箱 ごみ箱 ごみ箱");
+    s.edit(0, 21);
+    assert_eq!(s.words(), "ごみ箱 ごみ箱 ごみ箱 ごみ箱");
+}
+
+#[test]
+fn an_answer_to_restore_deletions_from_others_outlives_a_round_before_reading() {
+    let mut s = many(40);
+    for i in 0..20 {
+        s.server.insert(format!("f{i:03}"), There::gone("g", Some("7")));
+    }
+    assert!(s.plan().acts.is_empty());
+    let no = s.gate.questions[&Topic::DeletedThere].no;
+    assert!(s.gate.answer(no, Answer::Restore));
+    s.scan[0].stat.ctime = 200;
+    s.plan();
+    // 置き直した19件は、サーバーに届いた
+    for i in 1..20 {
+        let row = &s.rows[&format!("f{i:03}")];
+        let there = There::Live(Box::new(live(row.node.clone(), row.blob.clone())));
+        s.server.insert(format!("f{i:03}"), there);
+    }
+    s.scan[0].hash = Some(hash(1000));
+    let plan = s.plan();
+    assert_eq!(plan.acts.iter().filter(|a| matches!(a, Act::Put { .. })).count(), 1);
+    assert!(!plan.acts.iter().any(|a| matches!(a, Act::Trash { .. })), "{:?}", plan.acts);
+}
+
+/// 中の見えないフォルダがある回をはさむ
+#[test]
+fn an_answer_to_restore_deletions_here_outlives_a_round_without_seeing() {
+    let mut s = Set::new();
+    s.synced("d", Kind::Dir, None, "d", 1);
+    s.synced("in", Kind::File, Some(0), "in", 2);
+    for i in 0..20 {
+        s.synced(&format!("f{i:03}"), Kind::File, None, &format!("{i}.txt"), 1000 + i);
+    }
+    s.scan.truncate(1);
+    assert!(s.plan().acts.is_empty());
+    let no = s.gate.questions[&Topic::DeletedHere].no;
+    assert!(s.gate.answer(no, Answer::Restore));
+    s.scan[0].unread = true;
+    s.plan();
+    s.scan[0].unread = false;
+    let plan = s.plan();
+    assert!(plan.acts.iter().any(|a| matches!(a, Act::Forget { id } if id == "in")), "{:?}", plan.acts);
+    assert!(!plan.acts.iter().any(|a| matches!(a, Act::Delete { .. })), "{:?}", plan.acts);
+}
+
+/// 読んだら、答えたときと違う中身だった。「戻す」は効かない
+#[test]
+fn an_answer_to_restore_does_not_cover_what_is_read_later() {
+    let (mut s, no) = changed_here();
+    assert!(s.gate.answer(no, Answer::Restore));
+    s.scan[0].hash = None;
+    s.plan();
+    s.edit(0, 31);
+    assert_eq!(s.words(), "書く ごみ箱 ごみ箱 ごみ箱");
+}
+
 /// 開いているファイルは、名前も場所も印も変えない。鍵がなくなったら、する
 #[test]
 fn an_open_file_is_not_renamed() {

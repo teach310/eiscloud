@@ -821,6 +821,25 @@ impl<'a> Maker<'a, '_> {
     }
 
     /// 直した中身を送る。一度に多ければ聞く
+    /// この回で決められない件（まだ読んでいない、見えない）の答えは、捨てずに残す。
+    /// 捨てると、残りが聞く数より少ないときに、「戻す」と答えた分が、聞かずに進む
+    fn weigh(&mut self, topic: Topic, subjects: &[Subject]) -> BTreeSet<Id> {
+        let undecided = |id: &Id| {
+            let there = match self.i.server.get(id) {
+                Some(There::Gone(_)) => topic == Topic::DeletedThere,
+                Some(There::Live(_)) => topic != Topic::DeletedThere,
+                _ => false,
+            };
+            there && self.i.rows.contains_key(id) && matches!(self.here(id), Here::Hidden | Here::At { look: Look::Wait, .. })
+        };
+        let held: Vec<_> =
+            self.gate.answers.iter().filter(|((t, id), _)| *t == topic && undecided(id)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let total = self.files();
+        let pass = self.gate.weigh(topic, self.i.now, &self.i.settings.limits, subjects, total);
+        self.gate.answers.extend(held);
+        pass
+    }
+
     fn sends(&mut self) {
         let subjects: Vec<Subject> = self.sends.iter().map(|(s, _, _)| s.clone()).collect();
         let changed_back: Vec<Subject> = self
@@ -833,8 +852,7 @@ impl<'a> Maker<'a, '_> {
             })
             .collect();
         let all: Vec<Subject> = subjects.into_iter().chain(changed_back).collect();
-        let total = self.files();
-        let pass = self.gate.weigh(Topic::ChangedHere, self.i.now, &self.i.settings.limits, &all, total);
+        let pass = self.weigh(Topic::ChangedHere, &all);
         for (subject, _, act) in std::mem::take(&mut self.sends) {
             if pass.contains(&subject.id) {
                 self.acts.push(act);
@@ -1051,8 +1069,7 @@ impl<'a> Maker<'a, '_> {
                 }
             })
             .collect();
-        let total = self.files();
-        let mut pass = self.gate.weigh(Topic::DeletedHere, self.i.now, &self.i.settings.limits, &subjects, total);
+        let mut pass = self.weigh(Topic::DeletedHere, &subjects);
         pass.retain(|id| {
             let row = &self.i.rows[id];
             let moving = row.blob.as_ref().is_some_and(|b| self.i.moving.contents.contains(&b.hash));
@@ -1164,8 +1181,7 @@ impl<'a> Maker<'a, '_> {
                 }
             })
             .collect();
-        let total = self.files();
-        let mut pass = self.gate.weigh(Topic::DeletedThere, self.i.now, &self.i.settings.limits, &subjects, total);
+        let mut pass = self.weigh(Topic::DeletedThere, &subjects);
         pass.extend(self.trash.keys().filter(|id| self.live(id).is_some()).cloned());
         let mut list: Vec<(usize, Id)> = self.trash.iter().map(|(id, &e)| (e, id.clone())).collect();
         list.sort();
