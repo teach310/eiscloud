@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -288,6 +288,42 @@ test('前からあるファイルを順に読み直し、壊れていれば取�
   assert.ok(!existsSync(there));
   rmSync(here);
   assert.deepEqual(some(1).map((r) => [r.ok, r.saved, r.broken, r.files]), [[false, true, 1, 2]]);
+  w.end();
+});
+
+test('サーバーの側のファイルが読めないだけのときは、壊れているともなくなったとも言わず、読めるようになったら控えに入れる', async () => {
+  const { w, to } = await scene();
+  prepare(to);
+  good(tool.backup(w.places(to), { new: true }));
+  const places = w.places(to);
+  const names = readdirSync(join(places.files, 'whole')).map((name) => join(places.files, 'whole', name));
+  const big = names.find((path) => statSync(path).size > 40)!;
+  const some = (n: number): BackupReport[] => Array.from({ length: n }, () => ((w.now += 1000), tool.backup(places, { days: 99 })));
+  const seen = (r: BackupReport): unknown[] => [r.ok, r.saved, r.broken, r.damaged, r.unread, r.files];
+
+  // 控えに良いものがある。順に読み直す回だけが気づく
+  chmodSync(big, 0);
+  const found = some(6).filter((r) => !r.ok);
+  assert.ok(found.length >= 1);
+  for (const r of found) assert.deepEqual(seen(r), [false, true, 0, 0, 1, 3]);
+  // 控えにない
+  rmSync(join(to, 'files'), { recursive: true });
+  assert.deepEqual(some(1).map(seen), [[false, true, 0, 0, 1, 2]]);
+  chmodSync(big, 0o600);
+  const [r] = some(1);
+  assert.deepEqual([r!.saved, r!.broken, r!.unread, r!.files, r!.added], [true, 0, 0, 3, 1]);
+
+  // 記録のないファイル（控えから戻したあと）は、読んでハッシュを決める
+  const stray = join(places.files, 'whole', 'c'.repeat(32));
+  writeFileSync(stray, LONG, { mode: 0 });
+  w.app.db.run('INSERT INTO strays VALUES (?, 1, ?, ?, 0)', 'c'.repeat(32), statSync(stray).size, w.now + DAY);
+  assert.deepEqual(some(1).map(seen), [[false, true, 0, 0, 1, 3]]);
+  chmodSync(stray, 0o600);
+  assert.deepEqual(some(1).map(seen), [[true, true, 0, 0, 0, 4]]);
+  // 本当に短いものと、ないものは、いままでどおり
+  writeFileSync(stray, LONG.slice(1));
+  rmSync(join(to, 'files'), { recursive: true });
+  assert.deepEqual(some(1).map((r) => [r.broken, r.unread, r.files]), [[1, 0, 3]]);
   w.end();
 });
 

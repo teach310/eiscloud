@@ -260,7 +260,29 @@ test('置き場に消せないものがあっても、足すのも、受け取�
   await d.cloud.forget();
   assert.equal((d.cloud as unknown as RustCloud).erased, false);
   assert.deepEqual(readdirSync(join(dir, 'bodies')), ['0'.repeat(32)]);
+  // 消せるようになってからもう一度頼めば、全部消したと言う
+  rmSync(join(dir, 'bodies', '0'.repeat(32)), { recursive: true });
+  await d.cloud.forget();
+  assert.equal((d.cloud as unknown as RustCloud).erased, true);
   store.close();
+  w.end();
+});
+
+test('置き場所の親のフォルダが、通れて書けるだけで読めなくても、はじめから開ける', { skip: process.getuid?.() === 0 && '管理者は、いつでも読める' }, async () => {
+  const w = new World();
+  const parent = w.file();
+  mkdirSync(parent);
+  chmodSync(parent, 0o311);
+  try {
+    const { d, store } = await onDisk(w, w.person('one'), join(parent, 'cloud'));
+    const g = await d.create('notes', 'private');
+    const id = await d.cloud.addFile(g, new Blob(['text']));
+    await d.cloud.write((x) => x.put(g, 'x', 1, [id]));
+    assert.equal(await d.cloud.sendFiles(), 'ok');
+    store.close();
+  } finally {
+    chmodSync(parent, 0o700);
+  }
   w.end();
 });
 
