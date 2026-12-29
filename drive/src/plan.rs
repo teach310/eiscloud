@@ -820,7 +820,6 @@ impl<'a> Maker<'a, '_> {
         self.i.rows.values().filter(|r| r.node.kind == Kind::File).count()
     }
 
-    /// 直した中身を送る。一度に多ければ聞く
     /// この回で決められない件（まだ読んでいない、見えない）の答えは、捨てずに残す。
     /// 捨てると、残りが聞く数より少ないときに、「戻す」と答えた分が、聞かずに進む
     fn weigh(&mut self, topic: Topic, subjects: &[Subject]) -> BTreeSet<Id> {
@@ -840,6 +839,7 @@ impl<'a> Maker<'a, '_> {
         pass
     }
 
+    /// 直した中身を送る。一度に多ければ聞く
     fn sends(&mut self) {
         let subjects: Vec<Subject> = self.sends.iter().map(|(s, _, _)| s.clone()).collect();
         let changed_back: Vec<Subject> = self
