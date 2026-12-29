@@ -1,0 +1,13 @@
+[package]
+name = "eisdrive-mac"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+# 中身も依存も macOS のときだけ。版は = で固定する。足すときは、理由を PR に書く
+[target.'cfg(target_os = "macos")'.dependencies]
+eisdrive = { path = "../drive" }
+notify = { version = "=9.0.1", default-features = false, features = ["macos_fsevent"] }
+objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
