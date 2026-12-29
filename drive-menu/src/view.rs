@@ -1,0 +1,219 @@
+//! 様子と質問から、メニューの行、絵、重ねたときの説明を決める。
+
+use eisdrive::gate::{Answer, Health, Question, Topic};
+use std::collections::BTreeSet;
+
+/// そろえる部分の、いまの様子
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Synced,
+    /// 残りの数
+    Sending {
+        left: u64,
+    },
+    Stopped(Reason),
+}
+
+/// 止まっている理由
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reason {
+    Offline,
+    Unregistered,
+    ServerFull,
+    DiskFull,
+    FolderMissing,
+    FolderReplaced,
+    FolderEmpty,
+}
+
+impl Reason {
+    /// 止める様子でなければ None
+    pub fn of_health(health: Health) -> Option<Reason> {
+        match health {
+            Health::Good | Health::Rewound => None,
+            Health::Missing => Some(Reason::FolderMissing),
+            Health::Replaced => Some(Reason::FolderReplaced),
+            Health::Empty => Some(Reason::FolderEmpty),
+        }
+    }
+    fn text(self) -> &'static str {
+        match self {
+            Reason::Offline => "つながりません",
+            Reason::Unregistered => "このパソコンの登録が外れています",
+            Reason::ServerFull => "サーバーの置き場がいっぱいです",
+            Reason::DiskFull => "このパソコンの置き場がいっぱいです",
+            Reason::FolderMissing => "フォルダが見つかりません",
+            Reason::FolderReplaced => "フォルダが別のものに替わりました",
+            Reason::FolderEmpty => "フォルダが空になりました",
+        }
+    }
+}
+
+/// 絵は色ではなく形で分ける
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Picture {
+    Synced,
+    Sending,
+    Stopped,
+    /// 答えを待っている
+    Asking,
+}
+
+/// 押したときの動き
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    /// 質問の番号を付ける。出し直して番号が替わったあとに押されても、新しい質問の答えにはならない
+    Answer(u64, Answer),
+    OpenFolder,
+    Quit,
+}
+
+impl Action {
+    /// メニューの項目に付ける ID
+    pub fn id(self) -> String {
+        match self {
+            Action::Answer(no, Answer::Allow) => format!("allow:{no}"),
+            Action::Answer(no, Answer::Restore) => format!("restore:{no}"),
+            Action::OpenFolder => "open".into(),
+            Action::Quit => "quit".into(),
+        }
+    }
+    pub fn parse(id: &str) -> Option<Action> {
+        match id.split_once(':') {
+            Some(("allow", no)) => no.parse().ok().map(|no| Action::Answer(no, Answer::Allow)),
+            Some(("restore", no)) => no.parse().ok().map(|no| Action::Answer(no, Answer::Restore)),
+            None if id == "open" => Some(Action::OpenFolder),
+            None if id == "quit" => Some(Action::Quit),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Row {
+    /// `children` があれば、中の行を持つ
+    Line {
+        text: String,
+        enabled: bool,
+        action: Option<Action>,
+        children: Vec<Row>,
+    },
+    Separator,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct View {
+    pub rows: Vec<Row>,
+    pub picture: Picture,
+    pub tooltip: String,
+}
+
+fn note(text: impl Into<String>) -> Row {
+    Row::Line { text: text.into(), enabled: false, action: None, children: Vec::new() }
+}
+
+fn button(text: &str, enabled: bool, action: Action) -> Row {
+    Row::Line { text: text.into(), enabled, action: Some(action), children: Vec::new() }
+}
+
+/// `sent` は、答えを送った質問の番号。`folder` は、そろえるフォルダを開けるか
+pub fn view(status: Status, questions: &[Question], sent: &BTreeSet<u64>, folder: bool) -> View {
+    let asking = questions.iter().any(|q| !sent.contains(&q.no));
+    let now = match status {
+        Status::Stopped(reason) => format!("止まっています：{}", reason.text()),
+        Status::Sending { left } => format!("送っています（残り {} 件）", grouped(left)),
+        Status::Synced if asking => "答えを待っています".into(),
+        Status::Synced => "そろっています".into(),
+    };
+    let picture = match status {
+        _ if asking => Picture::Asking,
+        Status::Synced => Picture::Synced,
+        Status::Sending { .. } => Picture::Sending,
+        Status::Stopped(_) => Picture::Stopped,
+    };
+    let tooltip = if asking { "eisdrive：答えを待っています".into() } else { format!("eisdrive：{now}") };
+
+    let mut rows = vec![note(now)];
+    rows.extend(questions.iter().map(|q| question(q, sent.contains(&q.no))));
+    rows.push(Row::Separator);
+    rows.push(button("フォルダを開く", folder, Action::OpenFolder));
+    rows.push(button("eisdrive を終了", true, Action::Quit));
+    View { rows, picture, tooltip }
+}
+
+/// 質問は1行。答えは中の行にだけ置き、1回の押し間違いでは答えないようにする
+fn question(q: &Question, answered: bool) -> Row {
+    // 画面の数は、答えが効く数と同じにする
+    let count = grouped(q.ids.len() as u64);
+    let (title, done, allow, restore) = match q.topic {
+        Topic::DeletedHere => {
+            (format!("このパソコンのフォルダから {count} 件なくなりました"), "なくなった", "ほかの端末でも消す", "このパソコンに戻す")
+        }
+        Topic::DeletedThere => (format!("ほかの端末で {count} 件消されました"), "消された", "このパソコンでもゴミ箱へ移す", "消さずに戻す"),
+        Topic::ChangedHere => {
+            (format!("このパソコンで {count} 件の中身が一度に変わりました"), "変わった", "変わった中身を送る", "前の中身に戻す")
+        }
+    };
+    if answered {
+        return note(format!("{title}（答えを送りました）"));
+    }
+    let mut children = vec![note(format!("{done} {count} 件のうち、ファイルは {} 件", grouped(q.files as u64)))];
+    if q.files > 0 {
+        let folder = q.folder.as_deref().map_or_else(|| "（いちばん上）".into(), shorten);
+        children.push(note(format!("いちばん多いフォルダ：{folder}")));
+        children.push(note(format!("大きさ：{}", size(q.bytes))));
+    }
+    children.extend(q.examples.iter().take(EXAMPLES).map(|path| note(shorten(path))));
+    let more = q.files.saturating_sub(q.examples.len().min(EXAMPLES));
+    if more > 0 && !q.examples.is_empty() {
+        children.push(note(format!("ほか {} 件", grouped(more as u64))));
+    }
+    children.push(Row::Separator);
+    children.push(button(allow, true, Action::Answer(q.no, Answer::Allow)));
+    children.push(button(restore, true, Action::Answer(q.no, Answer::Restore)));
+    Row::Line { text: title, enabled: true, action: None, children }
+}
+
+const EXAMPLES: usize = 10;
+/// 道を出す長さ（文字の数）
+const LONGEST: usize = 48;
+
+/// 長ければ途中を省く。ファイル名の終わりが読めるように、後ろを多く残す。改行や、並びを逆にする文字は出さない
+fn shorten(path: &str) -> String {
+    let odd = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let chars: Vec<char> = path.chars().map(|c| if odd(c) { '\u{fffd}' } else { c }).collect();
+    if chars.len() <= LONGEST {
+        return chars.into_iter().collect();
+    }
+    let head = LONGEST / 3;
+    let tail = LONGEST - head - 1;
+    chars[..head].iter().chain(&['…']).chain(&chars[chars.len() - tail..]).collect()
+}
+
+/// 3桁ごとに区切る
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Finder と同じく、1000 で区切る
+fn size(bytes: u64) -> String {
+    if bytes < 1000 {
+        return format!("{bytes} バイト");
+    }
+    let mut value = bytes as f64 / 1000.0;
+    let mut unit = 0;
+    // 丸めると 1000.0 になる値は、次の単位にする
+    while value >= 999.95 && unit < 3 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", ["KB", "MB", "GB", "TB"][unit])
+}

@@ -1,0 +1,319 @@
+//! Mac のメニューバー。画面を変えるのは、主スレッドだけ。ほかのスレッドは [`Handle`] で様子と質問を渡す。
+
+use crate::{Action, Board, Picture, Row, Status, View, icon};
+use eisdrive::gate::{Answer, Question};
+use eisdrive::ports::Ask;
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::{Icon, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use winit::application::ApplicationHandler;
+use winit::event::{StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+use winit::window::WindowId;
+
+type Failure = Box<dyn Error>;
+
+struct Shared {
+    board: Mutex<Board>,
+    proxy: EventLoopProxy<()>,
+    /// 起こす合図が、まだ届いていない。何度替えても、合図は1つしか並べない
+    queued: AtomicBool,
+    quit: AtomicBool,
+    open: AtomicBool,
+    /// アイコンが押された。いまのメニューが開く
+    clicked: AtomicBool,
+}
+
+impl Shared {
+    fn board(&self) -> MutexGuard<'_, Board> {
+        self.board.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn wake(&self) {
+        if !self.queued.swap(true, SeqCst) {
+            // 画面がもう終わっていれば、合図はいらない
+            let _ = self.proxy.send_event(());
+        }
+    }
+}
+
+/// どのスレッドからでも使える口
+#[derive(Clone)]
+pub struct Handle(Arc<Shared>);
+
+impl Handle {
+    pub fn set_status(&self, status: Status) {
+        self.0.board().set_status(status);
+        self.0.wake();
+    }
+    /// メニューを終える。[`App::run`] が戻る
+    pub fn quit(&self) {
+        self.0.quit.store(true, SeqCst);
+        self.0.wake();
+    }
+    /// 試験用。メニューを開く。閉じるまで、画面は替わらない
+    pub fn open_menu(&self) {
+        self.0.open.store(true, SeqCst);
+        self.0.wake();
+    }
+}
+
+impl Ask for Handle {
+    fn show(&self, questions: &[&Question]) {
+        self.0.board().show(questions);
+        self.0.wake();
+    }
+    fn answers(&self) -> Vec<(u64, Answer)> {
+        self.0.board().answers()
+    }
+}
+
+pub struct App {
+    events: EventLoop<()>,
+    shared: Arc<Shared>,
+    folder: PathBuf,
+}
+
+impl App {
+    /// 主スレッドで呼ぶ。`folder` は、そろえるフォルダ。Dock には出さず、前に出ているアプリも変えない
+    pub fn new(folder: PathBuf) -> Result<App, Failure> {
+        let events = EventLoop::<()>::with_user_event()
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false)
+            .build()?;
+        let shared = Arc::new(Shared {
+            board: Mutex::default(),
+            proxy: events.create_proxy(),
+            queued: AtomicBool::new(false),
+            quit: AtomicBool::new(false),
+            open: AtomicBool::new(false),
+            clicked: AtomicBool::new(false),
+        });
+        Ok(App { events, shared, folder })
+    }
+
+    pub fn handle(&self) -> Handle {
+        Handle(self.shared.clone())
+    }
+
+    /// 終了が押されるか、[`Handle::quit`] まで戻らない
+    pub fn run(self) -> Result<(), Failure> {
+        let shared = self.shared.clone();
+        let folder = self.folder.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| match Action::parse(event.id().as_ref()) {
+            Some(Action::Answer(no, answer)) => {
+                shared.board().press(no, answer);
+                shared.wake();
+            }
+            Some(Action::OpenFolder) => open(&folder),
+            Some(Action::Quit) => Handle(shared.clone()).quit(),
+            None => {}
+        })));
+        let shared = self.shared.clone();
+        // メニューが開く直前に呼ばれる
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if let TrayIconEvent::Click { button_state: MouseButtonState::Down, .. } = event {
+                shared.clicked.store(true, SeqCst);
+            }
+        }));
+        let mut resident = Resident { shared: self.shared, folder: self.folder, screen: None, failed: None };
+        self.events.run_app(&mut resident)?;
+        resident.failed.map_or(Ok(()), Err)
+    }
+}
+
+/// 絶対の道の、ふつうのフォルダ（リンクではない）。`.app` は、開くと動いてしまうので除く
+fn openable(folder: &Path) -> bool {
+    folder.is_absolute()
+        && !folder.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        && folder.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+fn open(folder: &Path) {
+    if !openable(folder) {
+        return;
+    }
+    let child = Command::new("/usr/bin/open").arg(folder).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    if let Ok(mut child) = child {
+        // 終わったものを残さない
+        std::thread::spawn(move || child.wait());
+    }
+}
+
+struct Screen {
+    tray: TrayIcon,
+    view: View,
+    menu: Menu,
+    /// いちばん上の、様子の行
+    first: MenuItem,
+    /// 最後にアイコンを押したときのメニュー。開いているかもしれないので捨てない（捨てると、閉じてしまう）
+    shown: Option<Menu>,
+}
+
+struct Resident {
+    shared: Arc<Shared>,
+    folder: PathBuf,
+    screen: Option<Screen>,
+    failed: Option<Failure>,
+}
+
+/// `&` は、次の文字の下線の印として消される
+fn plain(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+fn append(menu: &dyn Fn(&dyn tray_icon::menu::IsMenuItem) -> tray_icon::menu::Result<()>, row: &Row) -> Result<Option<MenuItem>, Failure> {
+    match row {
+        Row::Separator => menu(&PredefinedMenuItem::separator())?,
+        Row::Line { text, enabled, children, .. } if !children.is_empty() => {
+            let inner = Submenu::new(plain(text), *enabled);
+            for child in children {
+                append(&|item| inner.append(item), child)?;
+            }
+            menu(&inner)?;
+        }
+        Row::Line { text, enabled, action, .. } => {
+            let item = match action {
+                Some(action) => MenuItem::with_id(action.id(), plain(text), *enabled, None),
+                None => MenuItem::new(plain(text), *enabled, None),
+            };
+            menu(&item)?;
+            return Ok(Some(item));
+        }
+    }
+    Ok(None)
+}
+
+/// 返すのは、メニューと、いちばん上の行
+fn build(rows: &[Row]) -> Result<(Menu, MenuItem), Failure> {
+    let menu = Menu::new();
+    let mut first = None;
+    for row in rows {
+        let item = append(&|item| menu.append(item), row)?;
+        first = first.or(item);
+    }
+    Ok((menu, first.ok_or("メニューに行がない")?))
+}
+
+fn image(picture: Picture) -> Result<Icon, Failure> {
+    Ok(Icon::from_rgba(icon::draw(picture), icon::SIZE, icon::SIZE)?)
+}
+
+impl Screen {
+    fn new(view: View) -> Result<Screen, Failure> {
+        let (menu, first) = build(&view.rows)?;
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu.clone()))
+            .with_icon_templated(image(view.picture)?)
+            .with_tooltip(&view.tooltip)
+            .build()?;
+        Ok(Screen { tray, view, menu, first, shown: None })
+    }
+
+    /// 変わった所だけを直す
+    fn update(&mut self, view: View) -> Result<(), Failure> {
+        if view == self.view {
+            return Ok(());
+        }
+        if view.picture != self.view.picture {
+            self.tray.set_icon_templated(Some(image(view.picture)?))?;
+        }
+        if view.tooltip != self.view.tooltip {
+            self.tray.set_tooltip(Some(&view.tooltip))?;
+        }
+        if view.rows != self.view.rows {
+            match (&view.rows[..], &self.view.rows[..]) {
+                // 残りの数のように、様子の行だけが替わったときは、作り直さない。開いているメニューの中でも替わる
+                ([Row::Line { text, .. }, rest @ ..], [_, old @ ..]) if rest == old => self.first.set_text(plain(text)),
+                _ => {
+                    let (menu, first) = build(&view.rows)?;
+                    self.tray.set_menu(Some(Box::new(menu.clone())));
+                    (self.menu, self.first) = (menu, first);
+                }
+            }
+        }
+        self.view = view;
+        Ok(())
+    }
+}
+
+impl Resident {
+    fn refresh(&mut self) -> Result<(), Failure> {
+        // いまのメニューを替えるのは、ここだけ。押されたあとに替える前なら、いまのものが開いている
+        if self.shared.clicked.swap(false, SeqCst)
+            && let Some(screen) = &mut self.screen
+        {
+            screen.shown = Some(screen.menu.clone());
+        }
+        let folder = openable(&self.folder);
+        let view = self.shared.board().view(folder);
+        match &mut self.screen {
+            Some(screen) => screen.update(view)?,
+            None => self.screen = Some(Screen::new(view)?),
+        }
+        Ok(())
+    }
+}
+
+impl ApplicationHandler<()> for Resident {
+    fn new_events(&mut self, events: &ActiveEventLoop, cause: StartCause) {
+        if cause == StartCause::Init {
+            events.set_control_flow(ControlFlow::Wait);
+            self.user_event(events, ());
+        }
+    }
+
+    fn resumed(&mut self, _: &ActiveEventLoop) {}
+
+    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+
+    fn user_event(&mut self, events: &ActiveEventLoop, (): ()) {
+        // 先に下ろす。ここから後に替わった分は、もう一度起こされる
+        self.shared.queued.store(false, SeqCst);
+        if self.shared.quit.load(SeqCst) {
+            events.exit();
+            return;
+        }
+        if let Err(e) = self.refresh() {
+            self.failed = Some(e);
+            events.exit();
+            return;
+        }
+        if self.shared.open.swap(false, SeqCst)
+            && let Some(screen) = &mut self.screen
+        {
+            screen.shown = Some(screen.menu.clone());
+            // 閉じるまで戻らない
+            screen.tray.show_menu();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 開くのは絶対の道のふつうのフォルダだけ() {
+        let dir = std::env::temp_dir().join(format!("eisdrive-menu-test-{}", std::process::id()));
+        let (folder, file, link, app) = (dir.join("folder"), dir.join("file"), dir.join("link"), dir.join("x.App"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(&file, b"").unwrap();
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        assert!(openable(&folder));
+        for bad in [&file, &link, &app, &dir.join("none"), Path::new("."), Path::new("")] {
+            assert!(!openable(bad));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn 名前の中の印は消されないようにする() {
+        assert_eq!(plain("A&B && C"), "A&&B &&&& C");
+    }
+}

@@ -8,6 +8,7 @@ iCloud のように使える、自宅サーバー。どのサービス（ファ�
 - **端末側のライブラリ**（`src/client/`、TypeScript）：ブラウザで動く。オフラインで書いた分をためて、つながったら送る
 - **端末側のライブラリの Rust 版**（`client/`）：ブラウザの外で使う。動きは TypeScript 版と同じ。ほかの機械のサーバーとは `https` だけでつなぐ
 - **eisdrive の決める所**（`drive/`、Rust）：パソコンのフォルダを eiscloud と同じにするために、何をするかを決める計算。ディスクにも通信にも触らない。まだアプリとしては動かない。決まりは [docs/eisdrive.md](docs/eisdrive.md)
+- **eisdrive のメニューバー**（`drive-menu/`、Rust）：様子と質問をメニューで見せ、答えを受ける。Mac だけ。まだ同期とはつながっていない
 - **やりとりの型と上限**（`src/shared/`）：端末側が使う。サーバーの `server/src/protocol.rs` は、これと同じにする
 
 ## しくみ
