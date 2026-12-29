@@ -67,6 +67,11 @@ export interface Writer {
   putIf(group: string, id: string, data: unknown, seen: string | null, files?: readonly string[]): string;
   /** 画面にある版が seen のままなら消す */
   removeIf(group: string, id: string, seen: string): void;
+  /**
+   * removeIf と同じで、変更の番号を uid にする。届くと、消した印の ver がこの番号になる。
+   * 番号は毎回新しく作る。形が違うか、送信待ちにあれば、write が invalid で断る
+   */
+  removeIfAs(group: string, id: string, seen: string, uid: string): void;
   /** 共有を切り替える。持ち主だけができる */
   share(group: string, scope: Scope): void;
 }
@@ -110,7 +115,7 @@ export interface CloudOptions {
 type Change =
   | { kind: 'group'; group: string; service: string }
   | { kind: 'put'; group: string; id: string; data: unknown; approved?: Scope; files?: readonly string[]; uid?: string; seen?: string | null }
-  | { kind: 'delete'; group: string; id: string; seen?: string }
+  | { kind: 'delete'; group: string; id: string; uid?: string; seen?: string }
   | { kind: 'share'; group: string; scope: Scope };
 
 /** crypto.randomUUID は http のページでは使えないので、自分で作る */
@@ -385,6 +390,48 @@ export class Cloud {
     });
   }
 
+  /**
+   * まとまりの中の消した印を、件の ID、印の番号（ver）、消された版の番号（was）で、1つずつ渡す。
+   * まだ送れていない削除も含む。was は、分からなければ null。
+   *
+   * true は、まとまりが見えていて、受け取りも終わっている。false なら、何も渡さないか、一部しか渡していないことがあるので、
+   * ここに出なかったものを、消えていないとみなさないこと
+   */
+  async eachRemoved(group: string, each: (id: string, ver: string, was: string | null) => void): Promise<boolean> {
+    const { whole, removed } = await this.#store.tx('readonly', async (tx) => {
+      const removed: [id: string, ver: string, was: string | null][] = [];
+      const pending = await tx.all('outbox');
+      if (!(await this.#view(tx, pending)).has(group)) return { whole: false, removed };
+      const token = await meta<string | null>(tx, 'token', null);
+      const whole = token !== null && token === (await meta<string | null>(tx, 'seen', null));
+      /** 件ごとの、最後の書き込みより後の、はじめの削除。続けて消した分は、サーバーでは何もしない */
+      const ops = new Map<string, { wrote: boolean; first?: DeleteOp }>();
+      for (const { op } of pending) {
+        if (!('id' in op) || op.group !== group) continue;
+        const o = ops.get(op.id) ?? { wrote: false };
+        ops.set(op.id, o);
+        if (op.kind === 'delete') o.first ??= op;
+        else {
+          o.wrote = true;
+          delete o.first;
+        }
+      }
+      for (const i of await tx.itemsOf(group)) if (i.deleted && !ops.has(i.id)) removed.push([i.id, i.ver, i.was]);
+      for (const [id, { wrote, first }] of ops) {
+        if (!first) continue;
+        const stored = wrote ? undefined : await tx.get('items', itemKey(group, id));
+        // もう印がある件を消しても、サーバーの印は変わらない
+        if (stored?.deleted) removed.push([id, stored.ver, stored.was]);
+        // 消した版が決まるのは、手元の版が、消すときに見ていた版のままのときだけ。
+        // online の動きは、送れなかった書き込みを取り消すので、サーバーに入っていても手元に残らず、決められない
+        else removed.push([id, first.uid, !this.#online && stored && stored.ver === first.baseVer ? stored.ver : null]);
+      }
+      return { whole, removed };
+    });
+    for (const r of removed) each(...r);
+    return whole;
+  }
+
   /** まだ送れていない変更の数 */
   async pendingCount(): Promise<number> {
     return this.#store.tx('readonly', async (tx) => (await tx.all('outbox')).length);
@@ -448,6 +495,10 @@ export class Cloud {
       removeIf: (group, id, seen) => {
         if (seen === undefined) throw new CloudError('invalid');
         changes.push({ kind: 'delete', group, id, seen });
+      },
+      removeIfAs: (group, id, seen, uid) => {
+        if (seen === undefined || !isItemId(uid)) throw new CloudError('invalid');
+        changes.push({ kind: 'delete', group, id, seen, uid });
       },
       share: (group, scope) => void changes.push({ kind: 'share', group, scope }),
     });
@@ -520,6 +571,7 @@ export class Cloud {
 
     for (const c of changes) {
       if (!isGroupId(c.group)) throw new CloudError('invalid');
+      if (c.kind === 'delete' && c.uid !== undefined && outbox.some((p) => p.op.uid === c.uid)) throw new CloudError('invalid');
       const common = { uid: ('uid' in c && c.uid) || this.#newId(), group: c.group, at };
       if (c.kind === 'group') {
         if (!isService(c.service)) throw new CloudError('invalid');

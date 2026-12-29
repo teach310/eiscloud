@@ -296,6 +296,11 @@ export class RustCloud implements Client {
   item: Client['item'] = (group, id) => this.#do('item', { group, id });
   /** Rust 版だけにある（each_state）。件の ID と、版か、消した印なら null */
   states = (group: string): Promise<{ whole: boolean; states: [id: string, ver: string | null][] }> => this.#do('states', { group });
+  eachRemoved: Client['eachRemoved'] = async (group, each) => {
+    const got = await this.#do<{ whole: boolean; removed: [id: string, ver: string, was: string | null][] }>('removed', { group });
+    for (const r of got.removed) each(...r);
+    return got.whole;
+  };
   pendingCount: Client['pendingCount'] = () => this.#do('pendingCount');
   onChange(fn: () => void): () => void {
     this.#listeners.add(fn);
@@ -312,6 +317,7 @@ export class RustCloud implements Client {
       putIf: (group, id, data, seen, files) =>
         (changes.push({ kind: 'putIf', group, id, data: JSON.stringify(data) ?? '', files: files ?? [], ...(seen !== null && { seen }) }), `#${made++}`),
       removeIf: (group, id, seen) => void changes.push({ kind: 'removeIf', group, id, seen }),
+      removeIfAs: (group, id, seen, uid) => void changes.push({ kind: 'removeIfAs', group, id, seen, uid }),
       remove: (group, id) => void changes.push({ kind: 'remove', group, id }),
       share: (group, scope) => void changes.push({ kind: 'share', group, scope }),
     });

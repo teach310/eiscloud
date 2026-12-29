@@ -442,6 +442,13 @@ fn start(cloud: Rc<Cloud>, store: &Rc<Store>, args: Object<'_>, task: i64, event
             let whole = cloud.each_state(&group, |id, ver| out.push(format!("[{},{}]", string(id), ver.map_or("null".into(), string))))?;
             Ok(format!(r#"{{"whole":{whole},"states":[{}]}}"#, out.join(",")))
         }),
+        "removed" => Box::pin(async move {
+            let mut out = Vec::new();
+            let whole = cloud.each_removed(&group, |id, ver, was| {
+                out.push(format!("[{},{},{}]", string(id), string(ver), was.map_or("null".into(), string)));
+            })?;
+            Ok(format!(r#"{{"whole":{whole},"removed":[{}]}}"#, out.join(",")))
+        }),
         "pendingCount" => Box::pin(async move { Ok(cloud.pending_count()?.to_string()) }),
         "write" => {
             let changes: Vec<Written> =
@@ -460,6 +467,7 @@ fn start(cloud: Rc<Cloud>, store: &Rc<Store>, args: Object<'_>, task: i64, event
                                 "put" => made.push(w.put(&group, &c.id, &c.data, &c.files)),
                                 "putIf" => made.push(w.put_if(&group, &c.id, &c.data, &c.files, seen.as_deref())),
                                 "removeIf" => w.remove_if(&group, &c.id, &seen.expect("版")),
+                                "removeIfAs" => w.remove_if_as(&group, &c.id, &seen.expect("版"), &c.uid),
                                 "remove" => w.remove(&group, &c.id),
                                 _ => w.share(&group, c.scope),
                             }
@@ -641,6 +649,7 @@ struct Written {
     scope: Scope,
     files: Vec<String>,
     seen: Option<String>,
+    uid: String,
 }
 fn written(v: Raw<'_>) -> Written {
     let o = v.object().expect("JSON");
@@ -655,6 +664,7 @@ fn written(v: Raw<'_>) -> Written {
         scope: Scope::parse(&get("scope")).unwrap_or(Scope::Private),
         files: texts(&o, "files"),
         seen: text(&o, "seen"),
+        uid: get("uid"),
     }
 }
 fn texts(o: &Object<'_>, key: &str) -> Vec<String> {
