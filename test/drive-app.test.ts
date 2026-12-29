@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -116,6 +116,19 @@ async function site(t: TestContext) {
   });
   return {
     db,
+    person,
+    /** 別の端末が、ID を決めて「自分だけ」のまとまりを作る */
+    async makeGroup(group: string): Promise<void> {
+      const post = async (path: string, body: object, key?: string): Promise<{ key: string; status: string }> => {
+        const headers = { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) };
+        const res = await fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+        assert.equal(res.status, 200, path);
+        return (await res.json()) as { key: string; status: string };
+      };
+      const { key } = await post('/v1/register', { code: cli(db, 'code', person), name: 'other' });
+      const op = { kind: 'group', uid: randomUUID(), group, at: Date.now(), service: 'drive' };
+      await post('/v1/sync', { token: null, tab: null, now: Date.now(), ops: [op] }, key);
+    },
     code: (): string => cli(db, 'code', person),
     async pc(name: string): Promise<Pc> {
       const base = join(dir, name);
@@ -260,6 +273,34 @@ test('「家族」は、頼まれたときだけ作り、見えていれば使�
   assert.deepEqual(Object.keys(two.files(FAMILY)), ['shared']);
   assert.deepEqual(Object.keys(two.files()), ['secret']);
   assert.deepEqual(s.groups(), ['family', 'private']);
+});
+
+test('決まったまとまりは、もっと小さい ID のものができても替えない', async (t) => {
+  const s = await site(t);
+  const one = await s.pc('one');
+  await one.begin(s.code());
+  for (const name of ['a', 'b', 'c']) writeFileSync(one.path(name), name);
+  await synced([one]);
+  await one.ok('quit');
+  const before = one.files();
+  const mine = (): string => /^mine (.*)$/m.exec(readFileSync(join(one.base, 'data', 'config'), 'utf8'))![1]!;
+  const used = mine();
+  // 2台がほぼ同時に使い始めたときのように、自分のまとまりがもう1つある
+  const smaller = `${s.person}.${'-'.repeat(32)}`;
+  assert.ok(smaller < used);
+  await s.makeGroup(smaller);
+  assert.deepEqual(s.groups(), ['private', 'private']);
+
+  await one.begin('used', 'family');
+  // 消すのを送る前に待つ時間などを越えても、フォルダは変わらない
+  for (let i = 0; i < 5; i++) {
+    await one.ok('later', 120_000);
+    await sleep(500);
+  }
+  await synced([one]);
+  assert.deepEqual(one.files(), before);
+  assert.equal(mine(), used);
+  assert.deepEqual(s.groups(), ['family', 'private', 'private']);
 });
 
 test('通信のスレッドが止まっても作り直して続く。登録が外れても、フォルダは変えない', async (t) => {

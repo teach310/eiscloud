@@ -294,8 +294,13 @@ pub fn setup(request: &Request<'_>, connect: &Connector) -> Result<Config, Error
         if cloud.person().is_none() || cloud.sync().await == Outcome::Unregistered {
             cloud.register(request.code, request.name).await?;
         }
-        config.mine = Some(group(&cloud, Scope::Private, true).await?.ok_or(Error::Cloud(Code::Server))?);
-        config.family = group(&cloud, Scope::Family, request.create_family).await?.or(config.family);
+        // 決まったまとまりは替えない。手元の記録は前のまとまりの件なので、替えると、ないものを消されたと読む
+        if config.mine.is_none() {
+            config.mine = Some(group(&cloud, Scope::Private, true).await?.ok_or(Error::Cloud(Code::Server))?);
+        }
+        if config.family.is_none() {
+            config.family = group(&cloud, Scope::Family, request.create_family).await?;
+        }
         Ok::<_, Error>(config)
     })?;
 
