@@ -112,6 +112,8 @@ struct Faults {
     /// 開き直しの中で
     again_crash: Option<(usize, bool)>,
     again_meddle: Vec<(usize, Meddle, String)>,
+    /// 行き先が、前の中身のまま
+    untouched: bool,
 }
 
 /// 手の名前（はじめの回と、開き直し）
@@ -191,6 +193,10 @@ fn run(case: &Case, faults: &Faults) -> (Vec<&'static str>, Vec<&'static str>) {
     // 4. したことは、呼ぶ側に伝わっている（控えを進められる）
     if (case.happened)(&world) && quiet {
         assert!(!told.done.is_empty(), "{}: 動かしたのに、伝わっていない", label());
+    }
+
+    if faults.untouched {
+        assert_eq!(world.read("d/a.txt").as_deref(), Some("a0"), "{}: 違うものを入れた", label());
     }
 
     // 5. 片づいている
@@ -322,7 +328,9 @@ fn meddle_in_old_before_the_swap() {
     let (moved, swap) = (at(&steps, "rename")[0], at(&steps, "swap")[0]);
     for kind in kinds {
         for n in moved + 1..=swap {
-            let base = Faults { meddle: vec![(n, kind, "@old".to_string())], ..Faults::default() };
+            // 入れ替える前の確認（姿と中身の2手）より前に替われば、行き先は変わらない
+            let untouched = n <= swap - 2;
+            let base = Faults { meddle: vec![(n, kind, "@old".to_string())], untouched, ..Faults::default() };
             let (steps, _) = run(case, &base);
             for crash in points(&steps).filter(|c| c.0 >= n) {
                 run(case, &Faults { crash: Some(crash), ..base.clone() });

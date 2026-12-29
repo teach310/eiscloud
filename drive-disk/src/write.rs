@@ -143,6 +143,9 @@ pub struct Writer<'a, D: Disk, J: Journal, B: Bin> {
     pub bin: &'a B,
 }
 
+/// 替えた結果。しなかったときは、`old/` に残ったもの
+type Swapped = Result<Did, Option<Old>>;
+
 fn parent(path: &Path) -> &Path {
     path.parent().unwrap_or(Path::new(""))
 }
@@ -208,20 +211,34 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         self.journal.put(&Record { note: note.into(), step })
     }
 
-    fn differs(&mut self, no: u64) -> io::Result<Outcome> {
-        self.finish(no)?;
-        Ok(Outcome::Differs(None))
+    /// `left` があれば、呼ぶ側が控えに入れるまで、記録を残す
+    fn differs(&mut self, no: u64, left: Option<Old>) -> io::Result<Outcome> {
+        if left.is_none() {
+            self.finish(no)?;
+        }
+        Ok(Outcome::Differs(left.map(|old| Kept { no, old })))
     }
 
-    /// 自分で書いたものだと確かめられたら消す。違っていたら（だれかが書いた）、そのまま残す
-    fn drop_ours(&mut self, part: Part, file: &Staged) -> io::Result<()> {
+    /// 自分で書いたものだと確かめられたら消す。違っていたら（だれかが書いた、替えた）、そのまま残し、
+    /// `old/` のものなら返す。呼ぶ側は、必ず伝える
+    fn drop_ours(&mut self, part: Part, file: &Staged) -> io::Result<Option<Old>> {
         let path = own(part, &file.name);
-        let ours = self.disk.stat(&path)?.is_some_and(|(sort, s)| sort == Sort::File && s.ino == file.stat.ino)
-            && self.content(&path)?.is_some_and(|(hash, _)| hash == file.hash);
-        if ours {
+        if self.ready(&path, file)? {
             self.disk.discard(part, &file.name)?;
+            return Ok(None);
         }
-        Ok(())
+        if part == Part::New {
+            return Ok(None);
+        }
+        self.kept(&file.name)
+    }
+
+    /// `old/` のいまの姿。なければ None
+    fn kept(&self, name: &str) -> io::Result<Option<Old>> {
+        let path = own(Part::Old, name);
+        let Some((sort, _)) = self.disk.stat(&path)? else { return Ok(None) };
+        let hash = if sort == Sort::File { self.content(&path)?.map(|(hash, _)| hash) } else { None };
+        Ok(self.disk.stat(&path)?.map(|(_, stat)| Old { name: name.into(), hash, stat }))
     }
 
     /// あるはずのものか。フォルダは番号だけ、ほかは姿と、分かれば中身
@@ -246,7 +263,7 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         let no = self.record(note, Step::Place { file: file.clone(), to: to.into() })?;
         match self.put_new(no, &file, to)? {
             Some(did) => Ok(Outcome::Done(did)),
-            None => self.differs(no),
+            None => self.differs(no, None),
         }
     }
 
@@ -259,7 +276,7 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
                 self.disk.sync(parent(&from))?;
                 Ok(Some(Did { no, stat: Some(stat), changed: false, old: None, trashed: None }))
             }
-            Err(e) if moved_away(&e) => self.drop_ours(Part::New, file).map(|()| None),
+            Err(e) if moved_away(&e) => self.drop_ours(Part::New, file).map(|_| None),
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                 self.drop_ours(Part::New, file)?;
                 self.finish(no)?;
@@ -273,17 +290,17 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
     pub fn replace(&mut self, note: &str, file: Staged, to: &Path, before: Before) -> io::Result<Outcome> {
         let no = self.record(note, Step::Replace { file: file.clone(), to: to.into(), before })?;
         match self.exchange(no, &file, to, &before)? {
-            Some(did) => Ok(Outcome::Done(did)),
-            None => self.differs(no),
+            Ok(did) => Ok(Outcome::Done(did)),
+            Err(left) => self.differs(no, left),
         }
     }
 
-    /// `new/` のものを `old/` へ移してから、`to` と入れ替える。しなかったら、書いたものを片づけて None
-    fn exchange(&mut self, no: u64, file: &Staged, to: &Path, before: &Before) -> io::Result<Option<Did>> {
+    /// `new/` のものを `old/` へ移してから、`to` と入れ替える。しなかったら、書いたものを片づける
+    fn exchange(&mut self, no: u64, file: &Staged, to: &Path, before: &Before) -> io::Result<Swapped> {
         let (fresh, spare) = (own(Part::New, &file.name), own(Part::Old, &file.name));
         let part = if self.disk.stat(&spare)?.is_some() { Part::Old } else { Part::New };
         if before.hash.is_none() || !self.matches(to, before)? {
-            return self.drop_ours(part, file).map(|()| None);
+            return self.drop_ours(part, file).map(Err);
         }
         let swapped = (|| {
             if part == Part::New {
@@ -299,6 +316,10 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
                     return Ok(false);
                 }
             }
+            // `old/` にあるのが、自分の書いたもののままか。違うものは、本人の場所へ入れない
+            if !self.ready(&spare, file)? {
+                return Ok(false);
+            }
             match self.disk.swap(&spare, to) {
                 Ok(_) => Ok(true),
                 Err(e) if moved_away(&e) => Ok(false),
@@ -308,27 +329,34 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         let part = if self.disk.stat(&spare)?.is_some() { Part::Old } else { Part::New };
         match swapped {
             Ok(true) => self.after_swap(no, file, to, before),
-            Ok(false) => self.drop_ours(part, file).map(|()| None),
+            Ok(false) => self.drop_ours(part, file).map(Err),
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                self.drop_ours(part, file)?;
-                self.finish(no)?;
+                // `old/` に何か残ったら、記録を残す。開き直したときに伝える
+                if self.drop_ours(part, file)?.is_none() {
+                    self.finish(no)?;
+                }
                 Err(e)
             }
             Err(e) => Err(e),
         }
     }
 
-    /// 入れ替えたあと。出てきた古いほうを見る。リンクやフォルダなら、入れ替え直して None
-    fn after_swap(&mut self, no: u64, file: &Staged, to: &Path, before: &Before) -> io::Result<Option<Did>> {
+    /// 入れ替えたあと。出てきた古いほうを見る。リンクやフォルダなら、入れ替え直す
+    fn after_swap(&mut self, no: u64, file: &Staged, to: &Path, before: &Before) -> io::Result<Swapped> {
         let spare = own(Part::Old, &file.name);
         let Some((sort, _)) = self.disk.stat(&spare)? else { return Err(io::ErrorKind::NotFound.into()) };
         let placed = self.disk.stat(to).ok().flatten().map(|(_, s)| s).filter(|s| s.ino == file.stat.ino);
         if sort != Sort::File && placed.is_some() {
-            self.disk.swap(&spare, to)?;
+            match self.disk.swap(&spare, to) {
+                Ok(_) => {}
+                // 戻す直前に、本人が消した。出てきたものは `old/` に残るので、下で返す
+                Err(e) if moved_away(&e) => {}
+                Err(e) => return Err(e),
+            }
             self.flush(parent(to))?;
             self.disk.sync(parent(&spare))?;
-            self.drop_ours(Part::Old, file)?;
-            return Ok(None);
+            // 戻す直前に本人が替えたり直したりしたものは、`old/` に出てくる。戻したあとに見る
+            return self.drop_ours(Part::Old, file).map(Err);
         }
         let hash = if sort == Sort::File { self.content(&spare)?.map(|(hash, _)| hash) } else { None };
         let Some((_, stat)) = self.disk.stat(&spare)? else { return Err(io::ErrorKind::NotFound.into()) };
@@ -336,7 +364,7 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         self.flush(parent(to))?;
         self.disk.sync(parent(&spare))?;
         let old = Old { name: file.name.clone(), hash, stat };
-        Ok(Some(Did { no, stat: placed, changed, old: Some(old), trashed: None }))
+        Ok(Ok(Did { no, stat: placed, changed, old: Some(old), trashed: None }))
     }
 
     /// 名前を変える、動かす
@@ -344,7 +372,7 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         let no = self.record(note, Step::Move { from: from.into(), to: to.into(), before })?;
         match self.shift(no, from, to, &before)? {
             Some(did) => Ok(Outcome::Done(did)),
-            None => self.differs(no),
+            None => self.differs(no, None),
         }
     }
 
@@ -381,7 +409,7 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         let no = self.record(note, Step::MakeDir { to: to.into() })?;
         match self.disk.make_dir(to) {
             Ok(stat) => Ok(Outcome::Done(Did { no, stat: Some(stat), changed: false, old: None, trashed: None })),
-            Err(e) if moved_away(&e) => self.differs(no),
+            Err(e) if moved_away(&e) => self.differs(no, None),
             Err(e) => Err(e),
         }
     }
@@ -431,11 +459,11 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
     pub fn trash(&mut self, note: &str, path: &Path, all: Vec<(PathBuf, Before)>) -> io::Result<Outcome> {
         let no = self.record(note, Step::Trash { path: path.into(), all: all.clone() })?;
         if !self.untouched(path, &all)? {
-            return self.differs(no);
+            return self.differs(no, None);
         }
         let full = match self.disk.full(path) {
             Ok(full) => full,
-            Err(e) if moved_away(&e) => return self.differs(no),
+            Err(e) if moved_away(&e) => return self.differs(no, None),
             Err(e) => return Err(e),
         };
         match self.bin.put(&full) {
@@ -532,20 +560,34 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
 
     fn recover_replace(&mut self, no: u64, file: &Staged, to: &Path, before: &Before) -> io::Result<Next> {
         let (fresh, spare) = (own(Part::New, &file.name), own(Part::Old, &file.name));
-        let waiting = match self.disk.stat(&spare)? {
-            // まだ入れ替えていない
-            Some((_, s)) if s.ino == file.stat.ino => &spare,
-            // 入れ替えた。`old/` にあるのは、前のもの
-            Some(_) => return Ok(self.after_swap(no, file, to, before)?.map_or(Next::Restored(None), Next::Done)),
-            None => &fresh,
-        };
-        if self.ready(waiting, file)? {
-            return Ok(self.exchange(no, file, to, before)?.map_or(Next::Redecide(None), Next::Done));
+        let placed = self.look(to)?.filter(|(_, s)| s.ino == file.stat.ino);
+        match self.disk.stat(&spare)? {
+            // まだ入れ替えていないか、戻した
+            Some((_, s)) if s.ino == file.stat.ino => {
+                if !self.ready(&spare, file)? {
+                    // その場で直された
+                    return Ok(Next::Redecide(self.kept(&file.name)?));
+                }
+            }
+            Some((sort, s)) => {
+                // 入れ替え済みと言えるのは、行き先に書いたものがあるか、`old/` にあるのが前のものだと分かるときだけ
+                let previous = s.ino == before.stat.ino
+                    || sort == Sort::File && self.content(&spare)?.is_some_and(|(hash, _)| Some(hash) == before.hash);
+                if placed.is_none() && !previous {
+                    return Ok(Next::Redecide(self.kept(&file.name)?));
+                }
+                return Ok(self.after_swap(no, file, to, before)?.map_or_else(Next::Restored, Next::Done));
+            }
+            None => {
+                if !self.ready(&fresh, file)? {
+                    return Ok(match placed {
+                        Some((_, stat)) => Next::Done(Did { no, stat: Some(stat), changed: false, old: None, trashed: None }),
+                        None => Next::Redecide(None),
+                    });
+                }
+            }
         }
-        Ok(match self.look(to)?.filter(|(_, s)| s.ino == file.stat.ino) {
-            Some((_, stat)) => Next::Done(Did { no, stat: Some(stat), changed: false, old: None, trashed: None }),
-            None => Next::Redecide(None),
-        })
+        Ok(self.exchange(no, file, to, before)?.map_or_else(Next::Redecide, Next::Done))
     }
 
     fn recover_move(&mut self, no: u64, from: &Path, to: &Path, before: &Before) -> io::Result<Next> {
