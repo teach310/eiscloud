@@ -382,14 +382,14 @@ fn serve<B: Bin, A: Ask, F: Front>(
         let (Ok(outcome), pending, held) = (link.outcome(), link.pending(), link.held()) else {
             return Some(Reason::Restarting);
         };
-        let held: Vec<_> = held.unwrap_or_default().iter().map(|s| (s.reason, s.kept)).collect();
+        let held: Option<Vec<_>> = held.ok().map(|held| held.iter().map(|s| (s.reason, s.kept)).collect());
         let facts = Facts {
             outcome,
             unreachable: failing.is_some_and(|since| ended - since >= options.offline_after),
             folders: &seen.folders,
             expected,
             pending: pending.ok(),
-            held: &held,
+            held: held.as_deref(),
             unsynced: seen.unsynced,
             done: seen.done,
             settling: session.busy.get() || quiet_at.is_some() || confirm_at.is_some(),
