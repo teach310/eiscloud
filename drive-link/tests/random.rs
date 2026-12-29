@@ -127,6 +127,12 @@ impl Run {
                             self.look(d, now);
                         }
                         self.world.server.start();
+                    } else if self.rng.one_in(2) {
+                        // 開き直して、同期を待たずに見る
+                        self.log.push(format!("{d}: 開き直す"));
+                        self.world.devices[d].restart();
+                        let now = self.world.now();
+                        self.look(d, now);
                     }
                 }
                 10 | 11 => self.world.devices[d].wait_sync(Duration::from_millis(100), |_| true),
@@ -147,7 +153,18 @@ impl Run {
                             self.log.push(format!("{d}: {n} 回目の通信で落ちる（あと {after}）"));
                         }
                     }
-                    self.look(d, now);
+                    if self.rng.one_in(5) {
+                        // 書いた直後に落ちて、次に見る前に、本人が何かする
+                        self.world.devices[d].die_after_write.set(true);
+                        self.look(d, now);
+                        if !self.world.devices[d].die_after_write.replace(false) {
+                            let roots = self.roots(d);
+                            self.book.borrow_mut().user(d, &roots);
+                            self.note();
+                        }
+                    } else {
+                        self.look(d, now);
+                    }
                 }
             }
         }
@@ -242,6 +259,17 @@ impl Run {
                 for j in i + 1..shapes.len() {
                     if (area == 1 || PEOPLE[i] == PEOPLE[j]) && shapes[i][area] != shapes[j][area] {
                         return Err(format!("{name}: {i} と {j} の形が違う\n{:?}\n{:?}", shapes[i][area], shapes[j][area]));
+                    }
+                }
+            }
+        }
+        // 本人が写していない中身が、1つのまとまりに2つ残らない（中身はどれも違うので、2つあれば、写しが勝手に増えた）
+        for (i, areas) in shapes.iter().enumerate() {
+            for shape in areas {
+                let mut seen = HashSet::new();
+                for (path, (body, _)) in shape {
+                    if !path.ends_with('/') && !seen.insert(body) && !self.book.borrow().copied.contains(body) {
+                        return Err(format!("{i}: 同じ中身が2つある {path}"));
                     }
                 }
             }

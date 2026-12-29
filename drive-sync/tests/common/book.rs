@@ -37,6 +37,8 @@ pub struct Book {
     pub next: HashMap<String, Vec<String>>,
     /// 本人が消した中身
     pub dead: HashSet<String>,
+    /// 本人が写した中身。2つあってよい
+    pub copied: HashSet<String>,
     pub log: Vec<String>,
 }
 
@@ -184,6 +186,9 @@ impl Book {
             17 if free => {
                 let Some(from) = self.rng.pick(&files).cloned() else { return };
                 fs::copy(&from, &to).unwrap();
+                if let Ok(text) = fs::read_to_string(&from) {
+                    self.copied.insert(label(&text).to_string());
+                }
                 format!("写す {from:?} → {to:?}")
             }
             18 => {

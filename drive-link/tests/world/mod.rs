@@ -7,7 +7,7 @@
 //! 通信。通信で落ちるときは、返事を待ったまま止まるので、そのあとのことは何も起きない。どちらも、`Engine`・`Link` を
 //! 捨てて開き直す。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -31,7 +31,7 @@ use eisdrive::Hash;
 use eisdrive::gate::Limits;
 use eisdrive::name::{Os, normal};
 use eisdrive::plan::Settings;
-use eisdrive::state::{Blob, Server as ServerView};
+use eisdrive::state::{Blob, Server as ServerView, There};
 use eisdrive::tree::Place;
 use eisdrive_disk::local::LocalDisk;
 use eisdrive_link::{Area, Config, Fetched, Link, Remote};
@@ -411,6 +411,10 @@ impl Drop for Server {
 pub struct Port {
     link: Rc<RefCell<Link>>,
     control: Shared,
+    faults: Arc<Faults>,
+    /// 開いたときまでに終わっていた同期の回数。増えていなければ、開いてから一度も同期していない
+    syncs_before: usize,
+    die_after_write: Rc<Cell<bool>>,
 }
 
 macro_rules! forward {
@@ -422,6 +426,29 @@ macro_rules! forward {
 }
 
 impl Remote for Port {
+    /// 渡す姿の決まりも、その場で確認する。破っても、最後の様子は同じになることがある
+    fn state(&mut self, area: Area) -> io::Result<Option<ServerView>> {
+        let held =
+            |link: &Link| -> io::Result<Vec<String>> { Ok(link.held()?.into_iter().filter(|h| h.area == area).map(|h| h.id).collect()) };
+        let before = held(&self.link.borrow())?;
+        let got = step(&self.control, "state", None, false, || self.link.borrow_mut().state(area))?;
+        if let Some(server) = &got {
+            assert!(self.faults.syncs.load(Ordering::SeqCst) > self.syncs_before, "はじめの同期の前に、姿を返した");
+            for id in held(&self.link.borrow())?.iter().filter(|id| before.contains(id)) {
+                assert!(matches!(server.get(id.as_str()), Some(There::Strange)), "送れなかった分がある件が「分からない」でない");
+            }
+        }
+        Ok(got)
+    }
+    /// 書いた直後（控えの行が、書く前に進んでいなければ困る所）で落ちる
+    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&str>, ver: Option<&str>) -> io::Result<bool> {
+        let got = step(&self.control, "put", None, false, || self.link.borrow_mut().put(area, id, data, file, ver));
+        if self.die_after_write.take() {
+            self.faults.log.push(format!("{}: 書いた直後に落ちる", self.faults.name));
+            resume_unwind(Box::new(Crash));
+        }
+        got
+    }
     /// 渡されたものは、その場で突き合わせる。フォルダに書く直前にも確認があるので、最後の様子だけでは気づけない
     fn fetch(&mut self, area: Area, id: &str, blob: &Blob) -> io::Result<Fetched> {
         let got = step(&self.control, "fetch", None, false, || self.link.borrow_mut().fetch(area, id, blob))?;
@@ -433,11 +460,9 @@ impl Remote for Port {
         Ok(got)
     }
     forward! {
-        state(area: Area) -> Option<ServerView>;
         version(area: Area, id: &str) -> Option<String>;
         spool(area: Area) -> PathBuf;
         upload(area: Area, copy: &Path, hash: Hash, size: u64) -> String;
-        put(area: Area, id: &str, data: &str, file: Option<&str>, ver: Option<&str>) -> bool;
         delete(area: Area, id: &str, ver: &str, mark: &str) -> bool;
         release(area: Area, path: &Path) -> ();
     }
@@ -457,6 +482,8 @@ pub struct Device {
     pub faults: Arc<Faults>,
     pub screen: Rc<RefCell<Screen>>,
     pub control: Shared,
+    /// 次に件を書いた直後に落ちる
+    pub die_after_write: Rc<Cell<bool>>,
     pub link: Option<Rc<RefCell<Link>>>,
     pub engine: Option<Sync>,
 }
@@ -469,6 +496,7 @@ impl Device {
     pub fn open(&mut self) {
         let config = Config { data: self.data.clone(), groups: AREAS.into_iter().zip(self.groups.clone()).collect(), every: EVERY };
         let (url, faults, later) = (self.url.clone(), self.faults.clone(), self.later.clone());
+        let syncs_before = self.faults.syncs.load(Ordering::SeqCst);
         let link = Link::open(
             config,
             Box::new(move || {
@@ -486,7 +514,13 @@ impl Device {
             step(&control, "store", None, false, || Ok(())).unwrap();
         }));
         let bin = TestBin::new(self.base.join("bin"), self.control.clone());
-        let port = Port { link: link.clone(), control: self.control.clone() };
+        let port = Port {
+            link: link.clone(),
+            control: self.control.clone(),
+            faults: self.faults.clone(),
+            syncs_before,
+            die_after_write: self.die_after_write.clone(),
+        };
         let random = Box::new(random_bytes);
         let mut engine = Engine::new(store, bin, port, Asker(self.screen.clone()), random);
         for area in AREAS {
@@ -510,6 +544,7 @@ impl Device {
         self.faults.dead.store(false, Ordering::SeqCst);
         *self.faults.crash.lock().unwrap() = None;
         self.control.borrow_mut().crash = None;
+        self.die_after_write.set(false);
         self.open();
     }
     pub fn link(&self) -> std::cell::Ref<'_, Link> {
@@ -659,6 +694,7 @@ impl World {
                     faults: Arc::new(faults),
                     screen: Rc::default(),
                     control: Rc::default(),
+                    die_after_write: Rc::default(),
                     link: None,
                     engine: None,
                 }
