@@ -154,6 +154,26 @@ impl Incoming for Cut {
     }
 }
 
+/// 中身が化けたまま、正常に最後まで届く。はじめの1バイトを変える
+struct Flip {
+    inner: Box<dyn Incoming>,
+    done: bool,
+}
+impl Incoming for Flip {
+    fn next(&mut self) -> Later<'_, Result<Option<Vec<u8>>, Offline>> {
+        Box::pin(async move {
+            let mut next = self.inner.next().await?;
+            if let Some(byte) = next.as_mut().and_then(|bytes| bytes.first_mut())
+                && !self.done
+            {
+                *byte ^= 1;
+                self.done = true;
+            }
+            Ok(next)
+        })
+    }
+}
+
 /// 断らせる。`"kind":"put"` を知らない種類にすると Invalid、ファイルの ID を別のものにすると NoFile
 fn refuse(faults: &Faults, body: String) -> String {
     let files = body.find(r#""files":[""#).map(|at| at + r#""files":[""#.len());
@@ -254,6 +274,10 @@ impl Net for Bent {
             if (10..40).contains(&roll) {
                 self.faults.say("途中で切れる", "receive");
                 got.body = got.body.map(|inner| Box::new(Cut { inner, done: false }) as Box<dyn Incoming>);
+            }
+            if (40..55).contains(&roll) {
+                self.faults.say("中身が化ける", "receive");
+                got.body = got.body.map(|inner| Box::new(Flip { inner, done: false }) as Box<dyn Incoming>);
             }
             Ok(got)
         })
@@ -398,6 +422,16 @@ macro_rules! forward {
 }
 
 impl Remote for Port {
+    /// 渡されたものは、その場で突き合わせる。フォルダに書く直前にも確認があるので、最後の様子だけでは気づけない
+    fn fetch(&mut self, area: Area, id: &str, blob: &Blob) -> io::Result<Fetched> {
+        let got = step(&self.control, "fetch", None, false, || self.link.borrow_mut().fetch(area, id, blob))?;
+        if let Fetched::Ready(path) = &got {
+            let (size, hash) = eiscloud_client::file_hash(fs::File::open(path)?)?;
+            let want: String = blob.hash.iter().map(|b| format!("{b:02x}")).collect();
+            assert!(size == blob.size && hash == want, "受け取った中身が違うのに、渡された");
+        }
+        Ok(got)
+    }
     forward! {
         state(area: Area) -> Option<ServerView>;
         version(area: Area, id: &str) -> Option<String>;
@@ -405,7 +439,6 @@ impl Remote for Port {
         upload(area: Area, copy: &Path, hash: Hash, size: u64) -> String;
         put(area: Area, id: &str, data: &str, file: Option<&str>, ver: Option<&str>) -> bool;
         delete(area: Area, id: &str, ver: &str, mark: &str) -> bool;
-        fetch(area: Area, id: &str, blob: &Blob) -> Fetched;
         release(area: Area, path: &Path) -> ();
     }
 }
