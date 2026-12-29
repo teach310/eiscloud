@@ -11,6 +11,7 @@ pub mod bodies;
 pub mod cloud;
 mod enqueue;
 pub mod error;
+mod file_hash;
 pub mod files;
 mod folder;
 pub mod http;
