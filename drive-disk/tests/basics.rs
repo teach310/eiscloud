@@ -337,6 +337,9 @@ impl Disk for Loose {
     fn hash(&self, p: &Path) -> std::io::Result<Option<(eisdrive::Hash, eisdrive::state::Stat)>> {
         self.0.hash(&self.real(p))
     }
+    fn read(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Read>> {
+        self.0.read(&self.real(p))
+    }
     fn create(
         &self,
         p: &Path,

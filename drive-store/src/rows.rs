@@ -119,22 +119,23 @@ pub(crate) fn read(db: &Connection, space: i64) -> Result<Rows> {
 }
 
 pub(crate) fn put_old(db: &Connection, space: i64, left: &Left) -> Result<()> {
-    let Left { old, id, at } = left;
+    let Left { old, id, at, was, restore } = left;
     db.prepare_cached(
-        "INSERT OR REPLACE INTO olds (space, name, hash, ino, size, mtime, ctime, id, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO olds (space, name, hash, ino, size, mtime, ctime, id, at, was, restore) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )?
-    .execute(params![space, old.name, old.hash, old.stat.ino as i64, old.stat.size as i64, old.stat.mtime, old.stat.ctime, id, at])?;
+    .execute(params![space, old.name, old.hash, old.stat.ino as i64, old.stat.size as i64, old.stat.mtime, old.stat.ctime, id, at, was, restore])?;
     Ok(())
 }
 
 pub(crate) fn olds(db: &Connection, space: i64) -> Result<Vec<Left>> {
-    let mut stmt = db.prepare_cached("SELECT name, hash, ino, size, mtime, ctime, id, at FROM olds WHERE space = ? ORDER BY at, name")?;
+    let mut stmt =
+        db.prepare_cached("SELECT name, hash, ino, size, mtime, ctime, id, at, was, restore FROM olds WHERE space = ? ORDER BY at, name")?;
     let mut found = stmt.query([space])?;
     let mut out = Vec::new();
     while let Some(r) = found.next()? {
         let stat = Stat { ino: r.get::<_, i64>(2)? as u64, size: r.get::<_, i64>(3)? as u64, mtime: r.get(4)?, ctime: r.get(5)? };
         let old = Old { name: r.get(0)?, hash: r.get::<_, Option<Vec<u8>>>(1)?.map(hash).transpose()?, stat };
-        out.push(Left { old, id: r.get(6)?, at: r.get(7)? });
+        out.push(Left { old, id: r.get(6)?, at: r.get(7)?, was: r.get(8)?, restore: r.get(9)? });
     }
     Ok(out)
 }

@@ -98,7 +98,8 @@ impl World {
             Next::Done(Did { old, .. }) => old.clone(),
             Next::Restored(old) | Next::Redecide(old) => old.clone(),
         };
-        let olds: Vec<Left> = old.into_iter().map(|old| Left { old, id: Some(record.note.clone()), at: 1 }).collect();
+        let olds: Vec<Left> =
+            old.into_iter().map(|old| Left { old, id: Some(record.note.clone()), at: 1, was: "a".into(), restore: true }).collect();
         let row = [(record.note.clone(), row(&record.note))];
         space.apply(&Change { put: &row, old: &olds, done: &[no], ..Change::default() }).unwrap();
         drop(store);

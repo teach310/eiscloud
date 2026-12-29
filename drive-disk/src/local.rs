@@ -136,8 +136,8 @@ fn flush(file: &File) -> io::Result<()> {
     Ok(fsync(file)?)
 }
 
-/// 読みながら、ハッシュを出す
-fn digest(from: &mut dyn Read, mut to: Option<&mut File>) -> io::Result<Hash> {
+/// 読みながら、ハッシュを出す。`to` があれば、読んだものをそのまま書く
+pub fn digest(from: &mut dyn Read, mut to: Option<&mut File>) -> io::Result<Hash> {
     let mut sha = FileHash::new();
     let mut chunk = vec![0; CHUNK];
     loop {
@@ -425,6 +425,10 @@ impl Disk for LocalDisk {
         // 読む間に、同じ道が別のファイルに替わったかもしれない
         let named = self.stat(path)?.map(|(_, stat)| stat);
         Ok((before == after && named == Some(after)).then_some((hash, after)))
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Box<dyn Read>> {
+        Ok(Box::new(self.regular(path)?.0))
     }
 
     fn prepare(&self) -> io::Result<()> {

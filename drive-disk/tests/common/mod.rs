@@ -292,6 +292,7 @@ impl Disk for Faulty<'_> {
         stat(path: &Path) -> Option<(Sort, Stat)>;
         list(dir: &Path) -> Option<Vec<OsString>>;
         hash(path: &Path) -> Option<(Hash, Stat)>;
+        read(path: &Path) -> Box<dyn Read>;
         keep_mode(new: &Path, like: &Path, exec: bool) -> ();
         prepare() -> ();
         put_mark(new: &Path) -> ();

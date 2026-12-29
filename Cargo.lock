@@ -467,6 +467,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eisdrive-sync"
+version = "0.1.0"
+dependencies = [
+ "eisdrive",
+ "eisdrive-disk",
+ "eisdrive-store",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
