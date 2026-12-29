@@ -36,6 +36,7 @@ pub(crate) struct Work {
     pub groups: Vec<(Area, String)>,
     /// 開いてから、同期が1回は最後まで終わった
     synced: Cell<bool>,
+    pub outcome: Cell<Option<Outcome>>,
     changed: SyncSender<()>,
     pub wake: Notify,
     send: Notify,
@@ -119,6 +120,7 @@ async fn open(config: Config, connect: Connect, changed: SyncSender<()>) -> io::
         outside,
         groups: config.groups,
         synced: Cell::new(false),
+        outcome: Cell::new(None),
         changed,
         wake: Notify::new(),
         send: Notify::new(),
@@ -136,10 +138,12 @@ impl Work {
 
     async fn keep_synced(self: Rc<Self>, every: u64) {
         loop {
-            if self.cloud.sync().await == Outcome::Ok {
-                if !self.synced.replace(true) {
-                    self.signal();
-                }
+            let outcome = self.cloud.sync().await;
+            let first = outcome == Outcome::Ok && !self.synced.replace(true);
+            if self.outcome.replace(Some(outcome)) != Some(outcome) || first {
+                self.signal();
+            }
+            if outcome == Outcome::Ok {
                 self.send.notify_one();
             }
             either(self.outside.sleep(every), self.wake.notified()).await;

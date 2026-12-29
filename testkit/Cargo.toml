@@ -9,6 +9,7 @@ publish = false
 eiscloud = { path = "../server" }
 eiscloud-client = { path = "../client" }
 eisdrive = { path = "../drive" }
+eisdrive-app = { path = "../drive-app" }
 eisdrive-disk = { path = "../drive-disk" }
 eisdrive-link = { path = "../drive-link" }
 eisdrive-store = { path = "../drive-store" }

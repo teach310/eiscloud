@@ -1,0 +1,17 @@
+[package]
+name = "eisdrive-app"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+# 版は = で固定する。足すときは、理由を PR に書く
+[dependencies]
+eiscloud-client = { path = "../client" }
+eisdrive = { path = "../drive" }
+eisdrive-disk = { path = "../drive-disk" }
+eisdrive-link = { path = "../drive-link" }
+eisdrive-menu = { path = "../drive-menu" }
+eisdrive-store = { path = "../drive-store" }
+eisdrive-sync = { path = "../drive-sync" }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt"] }

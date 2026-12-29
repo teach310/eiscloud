@@ -11,6 +11,12 @@ pub enum Status {
     Sending {
         left: u64,
     },
+    /// 変わった所を見直している。そろったと言えるまで
+    Checking,
+    /// そのままではそろわないものがある
+    Unsent {
+        left: u64,
+    },
     Stopped(Reason),
 }
 
@@ -24,6 +30,19 @@ pub enum Reason {
     FolderMissing,
     FolderReplaced,
     FolderEmpty,
+    OtherTerminal,
+    /// はじめの同期が終わっていない
+    Waiting,
+    /// 使い始める手続きが済んでいない
+    NotStarted,
+    /// 手元の記録を読み書きできない
+    Records,
+    /// 前の続きが終わっていない
+    Recovery,
+    /// そのほかの、続けられないエラー
+    Error,
+    /// 通信のスレッドが止まったので、作り直すのを待っている
+    Restarting,
 }
 
 impl Reason {
@@ -45,6 +64,13 @@ impl Reason {
             Reason::FolderMissing => "フォルダが見つかりません",
             Reason::FolderReplaced => "フォルダが別のものに替わりました",
             Reason::FolderEmpty => "フォルダが空になりました",
+            Reason::OtherTerminal => "ほかのパソコンが使っているフォルダです",
+            Reason::Waiting => "はじめの同期を待っています",
+            Reason::NotStarted => "使い始める手続きが済んでいません",
+            Reason::Records => "このパソコンの記録を読み書きできません",
+            Reason::Recovery => "前の続きを終えられません",
+            Reason::Error => "エラーで続けられません",
+            Reason::Restarting => "通信をやり直すのを待っています",
         }
     }
 }
@@ -122,14 +148,16 @@ pub fn view(status: Status, questions: &[Question], sent: &BTreeSet<u64>, folder
     let now = match status {
         Status::Stopped(reason) => format!("止まっています：{}", reason.text()),
         Status::Sending { left } => format!("送っています（残り {} 件）", grouped(left)),
+        Status::Checking => "そろえています".into(),
+        Status::Unsent { left } => format!("そろえられないものがあります（{} 件）", grouped(left)),
         Status::Synced if asking => "答えを待っています".into(),
         Status::Synced => "そろっています".into(),
     };
     let picture = match status {
         _ if asking => Picture::Asking,
         Status::Synced => Picture::Synced,
-        Status::Sending { .. } => Picture::Sending,
-        Status::Stopped(_) => Picture::Stopped,
+        Status::Sending { .. } | Status::Checking => Picture::Sending,
+        Status::Unsent { .. } | Status::Stopped(_) => Picture::Stopped,
     };
     let tooltip = if asking { "eisdrive：答えを待っています".into() } else { format!("eisdrive：{now}") };
 
