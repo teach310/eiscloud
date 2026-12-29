@@ -1,0 +1,149 @@
+//! サーバーの件から、フォルダをどういう形にするかを決める。
+//!
+//! 件は1つずつ別々に届くので、そのままでは木にならないことがある（親がない、輪になる、同じ名前が2つ）。
+//! どの端末でも、同じ件からは同じ形になるようにする。
+
+use crate::Id;
+use crate::name::{Os, ignored, key, numbered_from, on_disk};
+use crate::node::Kind;
+use crate::state::{Live, Server, There};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// 親がどこにもないものを入れるフォルダ。どの端末が作っても1つになるように、ID を決めておく
+pub const LOST: &str = "eisdrive-lost";
+pub const LOST_NAME: &str = "戻したもの";
+
+/// 置かない訳
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Why {
+    /// 名前や親が決まるのを待つ
+    Wait,
+    /// 道が長すぎる
+    Long,
+    /// 送らない決まりの名前
+    Ignored,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Want {
+    pub parent: Option<Id>,
+    /// ディスクでの名前
+    pub name: String,
+    pub depth: usize,
+    pub not: Option<Why>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub os: Os,
+    /// そろえるフォルダまでの道の長さ
+    pub root: usize,
+    /// 道の全部の長さの上限（Windows は UTF-16 の数、ほかはバイト）
+    pub path: usize,
+}
+
+#[derive(Default)]
+pub struct Tree {
+    pub want: HashMap<Id, Want>,
+    /// 同じ名前になったので、名前を変えて書くもの
+    pub rename: BTreeMap<Id, String>,
+    /// 作り直すフォルダ
+    pub revive: BTreeSet<Id>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Up<'a> {
+    In(Option<&'a str>),
+    Wait,
+}
+
+/// `known`：消えていても、この端末が控えに持っているフォルダか
+pub fn resolve(server: &Server, known: impl Fn(&Id) -> bool, place: Place) -> Tree {
+    let mut tree = Tree::default();
+    let live: BTreeMap<&str, &Live> = server.iter().filter_map(|(id, t)| Some((id.as_str(), t.as_live()?))).collect();
+    let lost = live.get(LOST).is_some_and(|l| l.node.kind == Kind::Dir);
+
+    // 親を決める
+    let mut up: BTreeMap<&str, Up> = BTreeMap::new();
+    for (&id, l) in &live {
+        let at = match &l.node.parent {
+            None => Up::In(None),
+            Some(p) => match server.get(p) {
+                Some(There::Live(d)) if d.node.kind == Kind::Dir => Up::In(Some(p)),
+                Some(There::Strange) => Up::Wait,
+                _ if id == LOST => Up::In(None),
+                Some(There::Gone(_)) | None if known(p) => {
+                    tree.revive.insert(p.clone());
+                    Up::Wait
+                }
+                _ if lost => Up::In(Some(LOST)),
+                _ => {
+                    tree.revive.insert(LOST.into());
+                    Up::Wait
+                }
+            },
+        };
+        up.insert(id, at);
+    }
+    // 輪は、中で ID がいちばん小さいものを、いちばん上に出す
+    let mut done: HashSet<&str> = HashSet::new();
+    for &start in live.keys() {
+        let mut path: Vec<&str> = Vec::new();
+        let mut on: HashSet<&str> = HashSet::new();
+        let mut at = Some(start);
+        while let Some(id) = at.filter(|id| !done.contains(id)) {
+            if !on.insert(id) {
+                let from = path.iter().position(|p| *p == id).unwrap_or(0);
+                let least = path[from..].iter().min().copied().unwrap_or(id);
+                up.insert(least, Up::In(None));
+                break;
+            }
+            path.push(id);
+            at = match up.get(id) {
+                Some(Up::In(parent)) => *parent,
+                _ => None,
+            };
+        }
+        done.extend(path);
+    }
+
+    let mut inside: BTreeMap<Option<&str>, Vec<&str>> = BTreeMap::new();
+    for (&id, at) in &up {
+        match at {
+            Up::In(parent) => inside.entry(*parent).or_default().push(id),
+            Up::Wait => drop(tree.want.insert(id.into(), Want { parent: None, name: String::new(), depth: 0, not: Some(Why::Wait) })),
+        }
+    }
+    // 上から順に、名前と道の長さを決める
+    let units = |s: &str| if place.os == Os::Windows { s.encode_utf16().count() } else { s.len() };
+    let mut dirs: Vec<(Option<&str>, usize, usize, Option<Why>)> = vec![(None, place.root, 0, None)];
+    dirs.extend(up.iter().filter(|(_, at)| **at == Up::Wait).map(|(id, _)| (Some(*id), 0, 0, Some(Why::Wait))));
+    while let Some((dir, length, depth, not)) = dirs.pop() {
+        let Some(mut ids) = inside.remove(&dir) else { continue };
+        ids.sort_by_key(|id| (live[id].node.made, *id));
+        let keys: Vec<String> = ids.iter().map(|id| key(&live[id].node.name)).collect();
+        let mut taken: HashSet<String> = keys.iter().cloned().collect();
+        let mut held: HashSet<&str> = HashSet::new();
+        let mut next: HashMap<&str, u32> = HashMap::new();
+        for (id, k) in ids.into_iter().zip(&keys) {
+            let node = &live[id].node;
+            let name = on_disk(&node.name, place.os, id);
+            let length = length + 1 + units(&name);
+            let not = if !held.insert(k) {
+                let new = numbered_from(&node.name, next.entry(&node.name).or_insert(2), |k| taken.contains(k));
+                taken.insert(key(&new));
+                tree.rename.insert(id.into(), new);
+                Some(not.unwrap_or(Why::Wait))
+            } else if ignored(&node.name) {
+                Some(not.unwrap_or(Why::Ignored))
+            } else if length > place.path {
+                Some(not.unwrap_or(Why::Long))
+            } else {
+                not
+            };
+            tree.want.insert(id.into(), Want { parent: dir.map(Into::into), name, depth, not });
+            dirs.push((Some(id), length, depth + 1, not));
+        }
+    }
+    tree
+}
