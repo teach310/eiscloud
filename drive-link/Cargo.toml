@@ -13,6 +13,7 @@ eisdrive-store = { path = "../drive-store" }
 eisdrive-sync = { path = "../drive-sync" }
 tokio = { version = "=1.55.0", default-features = false, features = ["net", "rt", "sync", "time"] }
 
-# 試験は、本物のサーバーを同じプロセスで動かして相手にする
+# 試験は、本物のサーバーを同じプロセスで動かし、本物のフォルダの読み書きとつなぐ
 [dev-dependencies]
 eiscloud = { path = "../server" }
+eisdrive-disk = { path = "../drive-disk" }

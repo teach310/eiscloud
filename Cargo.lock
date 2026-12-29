@@ -445,6 +445,7 @@ dependencies = [
  "eiscloud",
  "eiscloud-client",
  "eisdrive",
+ "eisdrive-disk",
  "eisdrive-store",
  "eisdrive-sync",
  "tokio",
