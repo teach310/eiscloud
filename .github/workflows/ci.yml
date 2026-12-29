@@ -10,7 +10,9 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # ローカル実行（self-hosted runner）に切り替えるときはリポジトリ変数
+    # CI_RUNNER=self-hosted にする。未設定なら GitHub ホストで走る。
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
