@@ -653,6 +653,10 @@ fn current(id: &Id, wanted: &HashMap<&Id, (usize, &Row)>, paths: &Paths, seen: &
     if wanted.contains_key(id) {
         return destination(id, wanted, paths, seen);
     }
+    // `wanted` のものは destination が数える。ここで先に数えると、循環と取り違える
+    if !seen.insert(id.clone()) {
+        return None;
+    }
     let &e = paths.entry.get(id)?;
     let entry = paths.scan.get(e).filter(|x| x.sort == Sort::Dir)?;
     let name = entry.name.as_ref()?;
@@ -660,9 +664,6 @@ fn current(id: &Id, wanted: &HashMap<&Id, (usize, &Row)>, paths: &Paths, seen: &
         None => PathBuf::new(),
         Some(up) => {
             let up = paths.item.get(up)?.as_ref()?;
-            if !seen.insert(up.clone()) {
-                return None;
-            }
             current(up, wanted, paths, seen)?
         }
     };

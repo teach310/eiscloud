@@ -436,3 +436,17 @@ fn unfinished_record_stops_the_folder() {
     same(&world);
     assert_eq!(world.devices[1].read(M, "a").as_deref(), Some("changed"));
 }
+
+/// 名前を変えるフォルダの中の、別のフォルダへ移すファイルが、そのフォルダの行き先の名前を使っている（乱数の試験で見つけた）
+#[test]
+fn a_move_into_a_folder_inside_a_renamed_folder() {
+    let mut world = pair(&[("x/d/k", "k"), ("y", "file"), ("keep", "K")]);
+    let root = world.devices[1].folder(M);
+    fs::rename(root.join("y"), root.join("x/d/y")).unwrap();
+    world.run(1);
+    fs::rename(root.join("x"), root.join("y")).unwrap();
+    world.run(1);
+    world.settle();
+    same(&world);
+    assert_eq!(world.devices[0].read(M, "y/d/y").as_deref(), Some("file"));
+}

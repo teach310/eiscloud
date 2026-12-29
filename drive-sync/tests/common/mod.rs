@@ -182,6 +182,7 @@ pub struct Control {
     /// この回の呼び出しの前（false）か、あと（true）で落ちる
     pub crash: Option<(u64, bool)>,
     /// ディスクの呼び出しの前に、割り込む
+    #[allow(clippy::type_complexity)]
     pub meddle: Option<Box<dyn FnMut(&'static str, Option<&Path>)>>,
     /// この名前の呼び出しは、エラーにする
     pub broken: HashSet<&'static str>,
