@@ -7,7 +7,7 @@ use eisdrive::gate::{Health, Known, health};
 use eisdrive::ports::{Disk, Part};
 use eisdrive::state::Sort;
 use eisdrive_disk::local::{LocalDisk, own};
-use eisdrive_disk::write::{Did, KEEP_OLD, Outcome, Swept, Writer};
+use eisdrive_disk::write::{Did, Journal, KEEP_OLD, Next, Outcome, Record, Step, Swept, Writer};
 use std::cell::RefCell;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
@@ -26,7 +26,7 @@ fn with<T>(world: &World, act: impl FnOnce(&mut Faulted) -> T) -> T {
 fn done(outcome: Outcome) -> Did {
     match outcome {
         Outcome::Done(did) => did,
-        Outcome::Differs => panic!("違っていた、と返った"),
+        Outcome::Differs(_) => panic!("違っていた、と返った"),
     }
 }
 
@@ -45,9 +45,9 @@ fn nothing_is_overwritten() {
     world.put("b.txt", "b");
     with(&world, |w| {
         let file = staged(w, "new");
-        assert_eq!(w.place("n", file, path("a.txt")).unwrap(), Outcome::Differs);
-        assert_eq!(w.rename("n", path("a.txt"), path("b.txt"), world.before("a.txt")).unwrap(), Outcome::Differs);
-        assert_eq!(w.make_dir("n", path("a.txt")).unwrap(), Outcome::Differs);
+        assert_eq!(w.place("n", file, path("a.txt")).unwrap(), Outcome::Differs(None));
+        assert_eq!(w.rename("n", path("a.txt"), path("b.txt"), world.before("a.txt")).unwrap(), Outcome::Differs(None));
+        assert_eq!(w.make_dir("n", path("a.txt")).unwrap(), Outcome::Differs(None));
     });
     assert_eq!((world.read("a.txt").unwrap(), world.read("b.txt").unwrap()), ("a".into(), "b".into()));
     assert!(world.files("folder/.eisdrive/new").is_empty());
@@ -64,11 +64,11 @@ fn a_changed_file_is_not_touched() {
     world.put("d/c.txt", "added");
     with(&world, |w| {
         let file = staged(w, "new");
-        assert_eq!(w.replace("n", file, path("a.txt"), a).unwrap(), Outcome::Differs);
-        assert_eq!(w.rename("n", path("a.txt"), path("moved.txt"), a).unwrap(), Outcome::Differs);
-        assert_eq!(w.trash("n", path("a.txt"), vec![("a.txt".into(), a)]).unwrap(), Outcome::Differs);
+        assert_eq!(w.replace("n", file, path("a.txt"), a).unwrap(), Outcome::Differs(None));
+        assert_eq!(w.rename("n", path("a.txt"), path("moved.txt"), a).unwrap(), Outcome::Differs(None));
+        assert_eq!(w.trash("n", path("a.txt"), vec![("a.txt".into(), a)]).unwrap(), Outcome::Differs(None));
         // 増えたものがあるフォルダは、移さない
-        assert_eq!(w.trash("n", path("d"), d).unwrap(), Outcome::Differs);
+        assert_eq!(w.trash("n", path("d"), d).unwrap(), Outcome::Differs(None));
     });
     assert_eq!(world.read("a.txt").unwrap(), "edited");
     assert_eq!(world.read("d/c.txt").unwrap(), "added");
@@ -84,8 +84,8 @@ fn the_content_is_read_before_replacing() {
     before.hash = Some(hash("bbbb"));
     with(&world, |w| {
         let file = staged(w, "new");
-        assert_eq!(w.replace("n", file, path("a.txt"), before).unwrap(), Outcome::Differs);
-        assert_eq!(w.trash("n", path("a.txt"), vec![("a.txt".into(), before)]).unwrap(), Outcome::Differs);
+        assert_eq!(w.replace("n", file, path("a.txt"), before).unwrap(), Outcome::Differs(None));
+        assert_eq!(w.trash("n", path("a.txt"), vec![("a.txt".into(), before)]).unwrap(), Outcome::Differs(None));
     });
     assert_eq!(world.read("a.txt").unwrap(), "aaaa");
 }
@@ -187,7 +187,7 @@ fn a_folder_that_cannot_be_read_is_not_trashed() {
     fs::set_permissions(world.folder.join("d/shut"), Permissions::from_mode(0o000)).unwrap();
     let out = with(&world, |w| w.trash("n", path("d"), all));
     fs::set_permissions(world.folder.join("d/shut"), Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(out.unwrap(), Outcome::Differs);
+    assert_eq!(out.unwrap(), Outcome::Differs(None));
 }
 
 /// ゴミ箱へ移せなければ、元のまま
@@ -281,4 +281,25 @@ fn a_clone_is_a_copy_or_nothing() {
     if cloned.is_some() {
         assert_eq!(fs::read_to_string(world.folder.join(&to)).unwrap(), "a");
     }
+}
+
+/// 入れ替える前に落ちて、`old/` の書きかけが別のものに替わった。済んだことにしない
+#[test]
+fn a_swap_that_did_not_happen_is_not_done() {
+    let world = World::new();
+    world.put("a.txt", "a");
+    let before = world.before("a.txt");
+    with(&world, |w| {
+        let file = staged(w, "new");
+        let (name, to) = (file.name.clone(), path("a.txt").to_path_buf());
+        w.journal.put(&Record { note: "n".into(), step: Step::Replace { file, to, before } }).unwrap();
+        w.disk.rename(&own(Part::New, &name), &own(Part::Old, &name)).unwrap();
+        fs::remove_file(world.folder.join(own(Part::Old, &name))).unwrap();
+        fs::write(world.folder.join(own(Part::Old, &name)), "someone").unwrap();
+        let next = w.recover().unwrap().remove(0).2;
+        let Next::Redecide(Some(old)) = next else { panic!("{next:?}") };
+        assert_eq!((old.name, old.hash), (name, Some(hash("someone"))));
+    });
+    assert_eq!(world.read("a.txt").unwrap(), "a");
+    assert_eq!(world.files("folder/.eisdrive/old").into_values().collect::<Vec<_>>(), ["someone"]);
 }

@@ -100,11 +100,19 @@ pub struct Did {
     pub trashed: Option<PathBuf>,
 }
 
+/// しなかったが、`.eisdrive/old/` に本人のものかもしれないものが残った
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Kept {
+    /// 記録の番号。`old` を控えに入れたら [`Writer::finish`]
+    pub no: u64,
+    pub old: Old,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Outcome {
     Done(Did),
-    /// あるはずのものと違った。本人のものは、動かしていない。見直して決め直す
-    Differs,
+    /// あるはずのものと違った。見直して決め直す。`Some` なら、`old/` に残ったものがあるので、控えに入れる
+    Differs(Option<Kept>),
 }
 
 /// 開き直したときの、残っていた記録の行き先。どれも、控えに入れてから [`Writer::finish`]
@@ -112,10 +120,10 @@ pub enum Outcome {
 pub enum Next {
     /// 済んでいたか、続きをした
     Done(Did),
-    /// 入れ替えで本人のリンクやフォルダが出てきたので、元に戻した
-    Restored,
-    /// していない。見直して決め直す
-    Redecide,
+    /// 入れ替えで本人のリンクやフォルダが出てきたので、元に戻した。`Some` は、`old/` に残ったもの
+    Restored(Option<Old>),
+    /// していない。見直して決め直す。`Some` は、`old/` に残ったもの
+    Redecide(Option<Old>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -202,7 +210,7 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
 
     fn differs(&mut self, no: u64) -> io::Result<Outcome> {
         self.finish(no)?;
-        Ok(Outcome::Differs)
+        Ok(Outcome::Differs(None))
     }
 
     /// 自分で書いたものだと確かめられたら消す。違っていたら（だれかが書いた）、そのまま残す
@@ -473,15 +481,15 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
                 Step::Move { from, to, before } => self.recover_move(no, from, to, before)?,
                 Step::MakeDir { to } => match self.disk.stat(to) {
                     Ok(Some((Sort::Dir, stat))) => Next::Done(Did { no, stat: Some(stat), changed: false, old: None, trashed: None }),
-                    Ok(_) => Next::Redecide,
-                    Err(e) if moved_away(&e) => Next::Redecide,
+                    Ok(_) => Next::Redecide(None),
+                    Err(e) if moved_away(&e) => Next::Redecide(None),
                     Err(e) => return Err(e),
                 },
                 // 残っていれば、勝手には移さない。見直して、もう一度決める
                 Step::Trash { path, .. } => match self.disk.stat(path) {
                     Ok(None) => Next::Done(Did { no, stat: None, changed: false, old: None, trashed: None }),
-                    Ok(Some(_)) => Next::Redecide,
-                    Err(e) if moved_away(&e) => Next::Redecide,
+                    Ok(Some(_)) => Next::Redecide(None),
+                    Err(e) if moved_away(&e) => Next::Redecide(None),
                     Err(e) => return Err(e),
                 },
             };
@@ -517,9 +525,9 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
             return Ok(Next::Done(Did { no, stat: Some(stat), changed: false, old: None, trashed: None }));
         }
         if !self.ready(&own(Part::New, &file.name), file)? {
-            return Ok(Next::Redecide);
+            return Ok(Next::Redecide(None));
         }
-        Ok(self.put_new(no, file, to)?.map_or(Next::Redecide, Next::Done))
+        Ok(self.put_new(no, file, to)?.map_or(Next::Redecide(None), Next::Done))
     }
 
     fn recover_replace(&mut self, no: u64, file: &Staged, to: &Path, before: &Before) -> io::Result<Next> {
@@ -528,15 +536,15 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
             // まだ入れ替えていない
             Some((_, s)) if s.ino == file.stat.ino => &spare,
             // 入れ替えた。`old/` にあるのは、前のもの
-            Some(_) => return Ok(self.after_swap(no, file, to, before)?.map_or(Next::Restored, Next::Done)),
+            Some(_) => return Ok(self.after_swap(no, file, to, before)?.map_or(Next::Restored(None), Next::Done)),
             None => &fresh,
         };
         if self.ready(waiting, file)? {
-            return Ok(self.exchange(no, file, to, before)?.map_or(Next::Redecide, Next::Done));
+            return Ok(self.exchange(no, file, to, before)?.map_or(Next::Redecide(None), Next::Done));
         }
         Ok(match self.look(to)?.filter(|(_, s)| s.ino == file.stat.ino) {
             Some((_, stat)) => Next::Done(Did { no, stat: Some(stat), changed: false, old: None, trashed: None }),
-            None => Next::Redecide,
+            None => Next::Redecide(None),
         })
     }
 
@@ -546,6 +554,6 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         if at_to.is_some_and(|(_, s)| s.ino == before.stat.ino) && at_from.is_none_or(|(_, s)| s.ino != before.stat.ino) {
             return Ok(Next::Done(self.arrived(no, from, to, before)?));
         }
-        Ok(self.shift(no, from, to, before)?.map_or(Next::Redecide, Next::Done))
+        Ok(self.shift(no, from, to, before)?.map_or(Next::Redecide(None), Next::Done))
     }
 }

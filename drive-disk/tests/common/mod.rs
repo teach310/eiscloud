@@ -9,7 +9,7 @@ use eisdrive::plan::Before;
 use eisdrive::ports::{Bin, Disk, Part};
 use eisdrive::state::{Scan, Sort, Stat};
 use eisdrive_disk::local::LocalDisk;
-use eisdrive_disk::write::{Did, Journal, Next, Outcome, Record, Writer};
+use eisdrive_disk::write::{Did, Journal, Next, Old, Outcome, Record, Step, Writer};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +28,8 @@ pub struct World {
     pub base: PathBuf,
     pub folder: PathBuf,
     made: Cell<u32>,
+    /// 記録した「替える」の、書きかけの名前
+    spare: RefCell<Option<String>>,
 }
 
 impl Drop for World {
@@ -64,7 +66,7 @@ impl World {
         for name in ["a.txt", "A.txt", "b.txt", "new.txt", "keep.txt"] {
             fs::write(base.join("outside/decoy").join(name), format!("decoy-{name}")).unwrap();
         }
-        let world = World { base, folder, made: Cell::new(0) };
+        let world = World { base, folder, made: Cell::new(0), spare: RefCell::default() };
         world.disk().prepare().unwrap();
         world
     }
@@ -187,10 +189,10 @@ pub struct Control {
     pub dead: bool,
     /// この番号の手の前（false）か、あと（true）で落ちる
     pub crash: Option<(usize, bool)>,
-    /// この番号の手の直前に、本人が割り込む
-    pub meddle: Option<(usize, Meddle, String)>,
-    /// 割り込んだ直後の、中身と、フォルダの外
-    pub meddled: Option<Meddled>,
+    /// この番号の手の直前に、本人が割り込む。`@old` は、替えるための書きかけを `old/` に置く所
+    pub meddle: Vec<(usize, Meddle, String)>,
+    /// 割り込んだ直後ごとの、中身と、フォルダの外
+    pub meddled: Vec<Meddled>,
 }
 
 pub struct Meddled {
@@ -217,10 +219,14 @@ pub fn step<T>(world: &World, control: &RefCell<Control>, name: &'static str, ac
         }
         let n = c.steps.len();
         c.steps.push(name);
-        if let Some((_, kind, target)) = c.meddle.clone().filter(|m| m.0 == n) {
+        for (_, kind, target) in c.meddle.clone().into_iter().filter(|m| m.0 == n) {
+            let target = match &*world.spare.borrow() {
+                Some(name) if target == "@old" => format!(".eisdrive/old/{name}"),
+                _ => target,
+            };
             let before = world.contents();
             meddle(world, kind, &target);
-            c.meddled = Some(Meddled { before, after: world.contents(), outside: world.files("outside") });
+            c.meddled.push(Meddled { before, after: world.contents(), outside: world.files("outside") });
         }
         (n, c.crash)
     };
@@ -285,6 +291,9 @@ impl Journal for Mem<'_> {
             let mut book = self.book.borrow_mut();
             book.last += 1;
             let no = book.last;
+            if let Step::Replace { file, .. } = &record.step {
+                *self.world.spare.borrow_mut() = Some(file.name.clone());
+            }
             book.records.insert(no, record.clone());
             Ok(no)
         })
@@ -318,18 +327,47 @@ impl Bin for TestBin<'_> {
 
 pub type Faulted<'a, 'w> = Writer<'a, Faulty<'w>, Mem<'w>, TestBin<'w>>;
 
-/// 呼ぶ側のまね：済んだものは控えに入れて（ここでは `told` に足して）、記録を消す
-pub fn take(writer: &mut Faulted, told: &mut Vec<Did>, outcome: Outcome) -> io::Result<Option<Did>> {
-    let Outcome::Done(did) = outcome else { return Ok(None) };
-    told.push(did.clone());
-    writer.finish(did.no)?;
-    Ok(Some(did))
+/// 呼ぶ側に伝わったもの
+#[derive(Default)]
+pub struct Told {
+    pub done: Vec<Did>,
+    /// しなかったが、`old/` に残ったと伝わったもの
+    pub kept: Vec<Old>,
 }
 
-pub fn recover(writer: &mut Faulted, told: &mut Vec<Did>) -> io::Result<()> {
+impl Told {
+    /// `old/` の中のこの名前が、伝わっている
+    pub fn knows(&self, name: &str) -> bool {
+        self.done.iter().filter_map(|d| d.old.as_ref()).chain(&self.kept).any(|o| o.name == name)
+    }
+    /// 本人の直しとして扱うように伝わっている
+    pub fn keeps(&self, name: &str) -> bool {
+        self.done.iter().any(|d| d.changed && d.old.as_ref().is_some_and(|o| o.name == name)) || self.kept.iter().any(|o| o.name == name)
+    }
+}
+
+/// 呼ぶ側のまね：伝わったものは控えに入れて（ここでは `told` に足して）、記録を消す
+pub fn take(writer: &mut Faulted, told: &mut Told, outcome: Outcome) -> io::Result<Option<Did>> {
+    match outcome {
+        Outcome::Done(did) => {
+            told.done.push(did.clone());
+            writer.finish(did.no)?;
+            Ok(Some(did))
+        }
+        Outcome::Differs(Some(kept)) => {
+            told.kept.push(kept.old);
+            writer.finish(kept.no)?;
+            Ok(None)
+        }
+        Outcome::Differs(None) => Ok(None),
+    }
+}
+
+pub fn recover(writer: &mut Faulted, told: &mut Told) -> io::Result<()> {
     for (no, _, next) in writer.recover()? {
-        if let Next::Done(did) = next {
-            told.push(did);
+        match next {
+            Next::Done(did) => told.done.push(did),
+            Next::Restored(old) | Next::Redecide(old) => told.kept.extend(old),
         }
         writer.finish(no)?;
     }
