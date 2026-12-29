@@ -1,0 +1,19 @@
+[package]
+name = "eisdrive-link"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+# 版は = で固定する。足すときは、理由を PR に書く
+[dependencies]
+eiscloud-client = { path = "../client" }
+eisdrive = { path = "../drive" }
+eisdrive-store = { path = "../drive-store" }
+eisdrive-sync = { path = "../drive-sync" }
+tokio = { version = "=1.55.0", default-features = false, features = ["net", "rt", "sync", "time"] }
+
+# 試験は、本物のサーバーを同じプロセスで動かし、本物のフォルダの読み書きとつなぐ
+[dev-dependencies]
+eiscloud = { path = "../server" }
+eisdrive-disk = { path = "../drive-disk" }

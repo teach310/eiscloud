@@ -8,5 +8,10 @@ publish = false
 [dependencies]
 eiscloud = { path = "../server" }
 eiscloud-client = { path = "../client" }
+eisdrive = { path = "../drive" }
+eisdrive-disk = { path = "../drive-disk" }
+eisdrive-link = { path = "../drive-link" }
+eisdrive-store = { path = "../drive-store" }
+eisdrive-sync = { path = "../drive-sync" }
 rusqlite = { version = "=0.44.0", default-features = false }
 tokio = { version = "=1.55.0", default-features = false, features = ["rt", "sync"] }
