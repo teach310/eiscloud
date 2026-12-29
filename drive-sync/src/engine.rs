@@ -1,6 +1,6 @@
 //! フォルダを持ち、見直し1回を順に進める。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 
@@ -388,14 +388,15 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
         }
         let folder = &mut self.folders[i];
         let mut scan = folder.disk.scan().map_err(|e| Halt::Folder(Stop::Failed(e.kind())))?;
-        let mut kept = HashMap::new();
+        // 読んだハッシュは、同じ姿のものがある分だけ残す。表を作り直すと、件の数の表が2つ並ぶ
+        let mut kept = HashSet::new();
         for entry in scan.iter_mut().filter(|e| e.sort == Sort::File) {
-            if let Some(&(stat, hash)) = folder.hashes.get(&entry.stat.ino).filter(|(stat, _)| *stat == entry.stat) {
+            if let Some(&(_, hash)) = folder.hashes.get(&entry.stat.ino).filter(|(stat, _)| *stat == entry.stat) {
                 entry.hash = Some(hash);
-                kept.insert(stat.ino, (stat, hash));
+                kept.insert(entry.stat.ino);
             }
         }
-        folder.hashes = kept;
+        keep_hashes(&mut folder.hashes, &kept);
         Ok(View { rows: self.store.space(area).rows()?, scan })
     }
 
@@ -425,9 +426,32 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
     }
 }
 
+/// `kept` にある番号の分だけ残す。件が大きく減ったときは、表の空きも返す。
+/// ふつうの増え方では空きがここまで余らないので、毎回の作り直しにはならない
+fn keep_hashes(hashes: &mut HashMap<u64, (Stat, Hash)>, kept: &HashSet<u64>) {
+    hashes.retain(|ino, _| kept.contains(ino));
+    if hashes.capacity() > hashes.len() * 4 + 64 {
+        hashes.shrink_to_fit();
+    }
+}
+
 pub(crate) fn halt(e: io::Error) -> Halt {
     match Fail::from(e) {
         Fail::One(kind) => Halt::Folder(Stop::Failed(kind)),
         Fail::Halt(halt) => halt,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_give_back_room_after_most_files_are_gone() {
+        let mut hashes: HashMap<u64, (Stat, Hash)> = (0..10_000).map(|n| (n, (Stat::default(), [n as u8; 32]))).collect();
+        keep_hashes(&mut hashes, &(0..10).collect());
+        assert!(hashes.capacity() <= 10 * 4 + 64);
+        assert_eq!(hashes.len(), 10);
+        assert!((0..10).all(|n| hashes[&n] == (Stat::default(), [n as u8; 32])));
     }
 }

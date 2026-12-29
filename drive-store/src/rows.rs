@@ -79,7 +79,7 @@ pub(crate) fn read(db: &Connection, space: i64) -> Result<Rows> {
          FROM rows WHERE space = ?",
     )?;
     let mut found = stmt.query([space])?;
-    let mut out = Rows::new();
+    let mut out = Vec::new();
     while let Some(r) = found.next()? {
         let kind = match r.get::<_, i64>(1)? {
             0 => Kind::Dir,
@@ -113,9 +113,10 @@ pub(crate) fn read(db: &Connection, space: i64) -> Result<Rows> {
             sent_at: r.get(23)?,
             fixes: (r.get(24)?, r.get(25)?),
         };
-        out.insert(r.get(0)?, row);
+        out.push((r.get(0)?, row));
     }
-    Ok(out)
+    // まとめて作ると、節が詰まる。1件ずつ順に足すと半分しか埋まらず、件の数だけ余分に持つ
+    Ok(out.into_iter().collect())
 }
 
 pub(crate) fn put_old(db: &Connection, space: i64, left: &Left) -> Result<()> {

@@ -154,8 +154,8 @@ struct Maker<'a, 'f> {
     item: Vec<Option<Id>>,
     /// 一覧の順に、中に入っているもの
     inside: HashMap<Option<usize>, Vec<usize>>,
-    /// 預けてある中身
-    stored: HashMap<Hash, &'a str>,
+    /// 預けてある中身。件の数だけ大きいので、使うときに作る
+    stored: Option<HashMap<Hash, &'a str>>,
     /// フォルダとサーバーにある名前。使うときに作る
     used_here: HashMap<Option<usize>, HashSet<String>>,
     used_there: Option<HashMap<Option<Id>, HashSet<String>>>,
@@ -184,12 +184,6 @@ pub fn plan(input: &Input, gate: &mut Gate, fresh: &mut dyn FnMut() -> Id) -> Pl
     for (e, entry) in input.scan.iter().enumerate() {
         inside.entry(entry.up).or_default().push(e);
     }
-    let mut stored = HashMap::new();
-    for live in input.server.values().filter_map(There::as_live).filter(|l| !l.missing) {
-        if let Some(blob) = live.blob.as_ref().filter(|b| !b.file.is_empty()) {
-            stored.entry(blob.hash).or_insert(blob.file.as_str());
-        }
-    }
     let agreed = input.server.values().filter_map(|t| if let There::Consent(c, _) = t { Some(c) } else { None });
     let agreed = agreed.flat_map(|c| c.marks.iter().map(String::as_str)).collect();
     let item = seen.item.iter().map(|id| id.cloned()).collect();
@@ -203,7 +197,7 @@ pub fn plan(input: &Input, gate: &mut Gate, fresh: &mut dyn FnMut() -> Id) -> Pl
         notes: BTreeSet::new(),
         item,
         inside,
-        stored,
+        stored: None,
         used_here: HashMap::new(),
         used_there: None,
         taken: HashMap::new(),
@@ -431,10 +425,20 @@ impl<'a> Maker<'a, '_> {
             self.acts.push(Act::Put { id, node, body, ver: None, row: Some(boxed(row)) });
         }
     }
-    fn body(&self, entry: usize, hash: Option<Hash>) -> (Body, Option<Blob>) {
+    fn body(&mut self, entry: usize, hash: Option<Hash>) -> (Body, Option<Blob>) {
         let Some(hash) = hash else { return (Body::Keep, None) };
         let size = self.stat(entry).size;
-        match self.stored.get(&hash) {
+        let server = self.i.server;
+        let stored = self.stored.get_or_insert_with(|| {
+            let mut stored = HashMap::new();
+            for live in server.values().filter_map(There::as_live).filter(|l| !l.missing) {
+                if let Some(blob) = live.blob.as_ref().filter(|b| !b.file.is_empty()) {
+                    stored.entry(blob.hash).or_insert(blob.file.as_str());
+                }
+            }
+            stored
+        });
+        match stored.get(&hash) {
             Some(file) => (Body::Reuse(file.to_string()), Some(Blob { file: file.to_string(), hash, size })),
             None => (Body::Send(entry), Some(Blob { file: String::new(), hash, size })),
         }
