@@ -4,7 +4,8 @@
 //!     eisdrive-app-device <フォルダ> <サーバー>
 //!
 //! <フォルダ> の中の `folders/` が、そろえる親のフォルダ。データは `data/`、ゴミ箱は `bin/`。
-//! フォルダの見張りは、短い間隔で一覧を比べて代わりにする
+//! フォルダの見張りは、短い間隔で一覧を比べて代わりにする。
+//! `run plain` は、間隔を本番の値にして、見張りを置かない（何もない間のメモリと CPU を測る）
 
 #![forbid(unsafe_code)]
 
@@ -151,13 +152,16 @@ struct App {
     thread: Option<JoinHandle<()>>,
 }
 
-fn start(base: &Path, die: &Die, offset: &Arc<AtomicI64>) -> Result<App, String> {
+fn start(base: &Path, die: &Die, offset: &Arc<AtomicI64>, plain: bool) -> Result<App, String> {
     let data = base.join("data");
     let config = Config::load(&data).map_err(|e| e.to_string())?.ok_or("使い始めていない")?;
     fs::create_dir_all(base.join("bin")).map_err(|e| e.to_string())?;
     let (signals, shown) = (Signals::default(), Arc::new(Mutex::new(Shown::default())));
     let (folder, watching) = (config.folder.clone(), signals.clone());
     std::thread::spawn(move || {
+        if plain {
+            return;
+        }
         let mut before = 0;
         loop {
             let mut hasher = DefaultHasher::new();
@@ -171,7 +175,7 @@ fn start(base: &Path, die: &Die, offset: &Arc<AtomicI64>) -> Result<App, String>
     let (running, screen, die, offset) = (signals.clone(), shown.clone(), die.clone(), offset.clone());
     let bin = base.join("bin");
     let thread = std::thread::spawn(move || {
-        let options = Options {
+        let fast = Options {
             connect: connector(&die),
             clock: Arc::new(move || clock() + offset.load(Ordering::SeqCst)),
             every: 100,
@@ -180,8 +184,9 @@ fn start(base: &Path, die: &Die, offset: &Arc<AtomicI64>) -> Result<App, String>
             offline_after: 700,
             retry: (300, 1000),
             times: Times { gather: 100, most: 1000, ..Times::default() },
-            ..Options::new(data)
+            ..Options::new(data.clone())
         };
+        let options = if plain { Options { connect: fast.connect, ..Options::new(data) } } else { fast };
         let trash = Trash { dir: bin, next: Cell::new(0), die };
         run(&config, &options, &running, trash, Screen(screen.clone()), &Screen(screen));
     });
@@ -211,7 +216,7 @@ fn main() {
                 let request = Request { url: &url, code, name: "device", folder: &folder, data: &data, create_family: rest == ["family"] };
                 setup(&request, &connector(&die)).map(|_| "ok".into()).map_err(|e| e.to_string())
             }
-            ["run"] => start(&base, &die, &offset).map(|started| {
+            ["run", ref rest @ ..] => start(&base, &die, &offset, rest == ["plain"]).map(|started| {
                 app = Some(started);
                 "ok".into()
             }),
