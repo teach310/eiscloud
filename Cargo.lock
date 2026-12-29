@@ -417,6 +417,11 @@ version = "0.1.0"
 dependencies = [
  "eiscloud",
  "eiscloud-client",
+ "eisdrive",
+ "eisdrive-disk",
+ "eisdrive-link",
+ "eisdrive-store",
+ "eisdrive-sync",
  "rusqlite",
  "tokio",
 ]
