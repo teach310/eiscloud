@@ -418,6 +418,7 @@ dependencies = [
  "eiscloud",
  "eiscloud-client",
  "eisdrive",
+ "eisdrive-app",
  "eisdrive-disk",
  "eisdrive-link",
  "eisdrive-store",
@@ -431,6 +432,20 @@ name = "eisdrive"
 version = "0.1.0"
 dependencies = [
  "unicode-normalization",
+]
+
+[[package]]
+name = "eisdrive-app"
+version = "0.1.0"
+dependencies = [
+ "eiscloud-client",
+ "eisdrive",
+ "eisdrive-disk",
+ "eisdrive-link",
+ "eisdrive-menu",
+ "eisdrive-store",
+ "eisdrive-sync",
+ "tokio",
 ]
 
 [[package]]

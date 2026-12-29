@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict';
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { type TestContext, test } from 'node:test';
+import { Program } from './device.ts';
+import { cli, kill, serve, side } from './process.ts';
+import { TESTKIT } from './testkit.ts';
+
+// eisdrive の回すアプリ（drive-app/）を、本物のサーバーにつなぐ
+
+const APP = join(TESTKIT, '../eisdrive-app-device');
+const MB = 1024 * 1024;
+const MINE = '自分だけ';
+const FAMILY = '家族';
+
+const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+async function until(what: () => string, ok: () => boolean | Promise<boolean>, each?: () => Promise<unknown>): Promise<void> {
+  const end = Date.now() + 30_000;
+  for (let i = 0; !(await ok()); i++) {
+    assert.ok(Date.now() < end, what());
+    // 消すのを送る前に待つ時間などは、時計を進めて越える
+    if (each && i % 60 === 59) await each();
+    await sleep(50);
+  }
+}
+
+interface State {
+  status: string;
+  looks: number;
+  questions: string;
+}
+
+class Pc {
+  readonly base: string;
+  readonly #start: () => Promise<Program>;
+  program!: Program;
+  last: State = { status: 'None', looks: 0, questions: '-' };
+  constructor(base: string, start: () => Promise<Program>) {
+    this.base = base;
+    this.#start = start;
+  }
+  async open(): Promise<void> {
+    this.program = await this.#start();
+  }
+  async ok(...words: (string | number)[]): Promise<void> {
+    assert.equal(await this.program.ask(...words), 'ok', words[0]?.toString());
+  }
+  /** 使い始めて、回しはじめる */
+  async begin(code: string, ...more: string[]): Promise<void> {
+    await this.ok('setup', code, ...more);
+    await this.ok('run');
+  }
+  async state(): Promise<State> {
+    const [status, looks, , ...questions] = (await this.program.ask('state')).split(' ');
+    this.last = { status: status!, looks: Number(looks), questions: questions.join(' ') };
+    return this.last;
+  }
+  async shows(status: string): Promise<void> {
+    await until(
+      () => `${status} にならない：${this.last.status}`,
+      async () => (await this.state()).status === status,
+    );
+  }
+  path(name: string, area = MINE): string {
+    return join(this.base, 'folders', area, name);
+  }
+  /** フォルダの中身。名前と、中身のハッシュ */
+  files(area = MINE): Record<string, string> {
+    const dir = this.path('', area);
+    const out: Record<string, string> = {};
+    if (!existsSync(dir)) return out;
+    for (const name of readdirSync(dir).sort()) {
+      if (name !== '.eisdrive') out[name] = createHash('sha256').update(readFileSync(join(dir, name))).digest('hex');
+    }
+    return out;
+  }
+  /** 強制終了するまで待って、開き直す */
+  async died(): Promise<void> {
+    if (this.program.child.signalCode === null) await once(this.program.child, 'exit');
+    assert.equal(this.program.child.signalCode, 'SIGABRT');
+    await this.open();
+  }
+}
+
+/** pcs のフォルダが同じになって、どれも「そろっています」になる */
+async function synced(pcs: Pc[], area = MINE): Promise<void> {
+  await until(
+    () => `そろわない：${pcs.map((p) => `${p.last.status} ${Object.keys(p.files(area)).join(',')}`).join(' / ')}`,
+    async () => {
+      const states = [];
+      for (const pc of pcs) states.push((await pc.state()).status);
+      const files = pcs.map((pc) => JSON.stringify(pc.files(area)));
+      return states.every((s) => s === 'Synced') && files.every((f) => f === files[0]);
+    },
+    async () => {
+      for (const pc of pcs) await pc.ok('later', 40_000);
+    },
+  );
+}
+
+async function site(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'eisdrive-app-'));
+  const db = join(dir, 'x.db');
+  const person = cli(db, 'person', 'add', 'one', '--admin');
+  const env = { EISCLOUD_FREE_GB: '0' };
+  let { child, port } = await serve(db, 0, env);
+  const programs: Program[] = [];
+  t.after(async () => {
+    for (const p of programs) await p.kill();
+    await kill(child, 'SIGKILL');
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    db,
+    code: (): string => cli(db, 'code', person),
+    async pc(name: string): Promise<Pc> {
+      const base = join(dir, name);
+      mkdirSync(base);
+      const pc = new Pc(base, async () => {
+        const p = await Program.start(base, `http://127.0.0.1:${port}`, [], [], APP);
+        programs.push(p);
+        return p;
+      });
+      await pc.open();
+      return pc;
+    },
+    groups: (): string[] =>
+      side(db)
+        .all<{ scope: string }>("SELECT scope FROM groups WHERE service = 'drive' ORDER BY scope")
+        .map((g) => g.scope),
+    stop: (): Promise<void> => kill(child, 'SIGKILL'),
+    start: async (): Promise<void> => void ({ child } = await serve(db, port, env)),
+  };
+}
+
+test('2台で置いたものが届く。何もなければ見直さない。サーバーが止まっている間の変更も届く', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.begin(s.code());
+  await two.begin(s.code());
+  writeFileSync(one.path('a.txt'), 'a');
+  await synced([one, two]);
+  assert.deepEqual(Object.keys(two.files()), ['a.txt']);
+
+  // 通信の部品は 0.1 秒ごとにサーバーを見るが、変わりがなければ見直さない
+  await sleep(2000);
+  const before = [(await one.state()).looks, (await two.state()).looks];
+  await sleep(3000);
+  const after = [(await one.state()).looks, (await two.state()).looks];
+  t.diagnostic(`見直した回数 ${before.join(',')} → 3秒後 ${after.join(',')}`);
+  assert.deepEqual(after, before);
+
+  await s.stop();
+  await one.shows('Stopped(Offline)');
+  writeFileSync(one.path('a.txt'), 'edited while down');
+  writeFileSync(one.path('b.txt'), 'b');
+  await sleep(1000);
+  assert.notEqual((await one.state()).status, 'Synced');
+  await s.start();
+  await synced([one, two]);
+  assert.deepEqual(Object.keys(two.files()), ['a.txt', 'b.txt']);
+  await one.ok('quit');
+  await two.ok('quit');
+});
+
+test('たくさん消すと聞く。「戻す」で戻り、「消してよい」で、もう1台ではゴミ箱に移る', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.begin(s.code());
+  await two.begin(s.code());
+  const names = Array.from({ length: 20 }, (_, i) => `f${String(i).padStart(2, '0')}`);
+  for (const name of names) writeFileSync(one.path(name), name);
+  await synced([one, two]);
+
+  const answered = async (answer: string): Promise<void> => {
+    for (const name of names.slice(0, 14)) rmSync(one.path(name));
+    await until(
+      () => `聞かれない：${one.last.status}`,
+      async () => (await one.state()).questions !== '-',
+    );
+    await one.ok('later', 120_000);
+    await sleep(1500);
+    assert.equal(Object.keys(two.files()).length, 20, '答える前は消えない');
+    // 質問がある間、メニューは「そろっています」の代わりに「答えを待っています」を出す（drive-menu の view）
+    assert.notEqual((await one.state()).questions, '-');
+    await one.ok('answer', one.last.questions.split(':')[0]!, answer);
+  };
+  await answered('restore');
+  await synced([one, two]);
+  assert.deepEqual(Object.keys(one.files()), names);
+  assert.deepEqual(Object.keys(two.files()), names);
+
+  await answered('allow');
+  await until(
+    () => `消えない：${Object.keys(two.files()).length}`,
+    () => Object.keys(two.files()).length === 6,
+    () => two.ok('later', 120_000),
+  );
+  await synced([one, two]);
+  assert.equal(readdirSync(join(two.base, 'bin')).length, 14);
+});
+
+test('途中で強制終了しても、続きができ、まとまりは増えない', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  // まとまりを作る書き込みを、サーバーが受け取った直後
+  await one.ok('die', 'group');
+  one.program.tell('setup', s.code(), 'family');
+  await one.died();
+  assert.deepEqual(s.groups(), ['private']);
+  // 登録は済んでいるので、番号は使わない
+  await one.begin('used', 'family');
+  assert.deepEqual(s.groups(), ['family', 'private']);
+  await two.begin(s.code());
+
+  // 大きいファイルを送る途中
+  const big = randomBytes(9 * MB + 5);
+  await one.ok('die', 'send');
+  writeFileSync(one.path('big.bin'), big);
+  await one.died();
+  await one.ok('run');
+  await synced([one, two]);
+
+  // ゴミ箱に移す途中
+  await two.ok('die', 'trash');
+  rmSync(one.path('big.bin'));
+  writeFileSync(one.path('next.txt'), 'n');
+  await until(
+    () => '終わらない',
+    () => two.program.child.signalCode !== null,
+    () => one.ok('later', 120_000),
+  );
+  await two.died();
+  await two.ok('run');
+  await synced([one, two]);
+  assert.deepEqual(Object.keys(two.files()), ['next.txt']);
+  assert.deepEqual(s.groups(), ['family', 'private']);
+});
+
+test('「家族」は、頼まれたときだけ作り、見えていれば使う', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.begin(s.code());
+  await synced([one]);
+  assert.deepEqual(s.groups(), ['private']);
+  assert.ok(!existsSync(one.path('', FAMILY)));
+  await one.ok('quit');
+
+  // 使い始めたあとでも、頼めば増える
+  await one.begin('used', 'family');
+  await two.begin(s.code());
+  writeFileSync(one.path('shared', FAMILY), 's');
+  writeFileSync(one.path('secret'), 'm');
+  await synced([one, two], FAMILY);
+  await synced([one, two]);
+  assert.deepEqual(Object.keys(two.files(FAMILY)), ['shared']);
+  assert.deepEqual(Object.keys(two.files()), ['secret']);
+  assert.deepEqual(s.groups(), ['family', 'private']);
+});
+
+test('通信のスレッドが止まっても作り直して続く。登録が外れても、フォルダは変えない', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.begin(s.code());
+  await two.begin(s.code());
+  writeFileSync(one.path('a'), 'a');
+  await synced([one, two]);
+
+  await one.ok('die', 'break');
+  await one.shows('Stopped(Restarting)');
+  writeFileSync(one.path('b'), 'b');
+  await synced([one, two]);
+  assert.deepEqual(Object.keys(two.files()), ['a', 'b']);
+
+  const device = cli(s.db, 'device', 'list').split('\n').map((line) => line.split('\t')[0]!);
+  for (const id of device) cli(s.db, 'device', 'remove', id);
+  await one.shows('Stopped(Unregistered)');
+  const before = one.files();
+  writeFileSync(one.path('c'), 'c');
+  await sleep(2000);
+  assert.equal((await one.state()).status, 'Stopped(Unregistered)');
+  assert.deepEqual(one.files(), { ...before, c: createHash('sha256').update('c').digest('hex') });
+});

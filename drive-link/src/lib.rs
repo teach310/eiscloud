@@ -12,11 +12,11 @@ mod work;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
-pub use eiscloud_client::Code;
 pub use eiscloud_client::outside::{Net, Outside};
+pub use eiscloud_client::{Code, Outcome};
 use eisdrive::Hash;
 use eisdrive::state::{Blob, Server};
 pub use eisdrive_store::Area;
@@ -51,6 +51,7 @@ pub struct Link {
     /// 捨てると、通信用のスレッドが終わる
     jobs: Option<mpsc::UnboundedSender<Job>>,
     changes: Receiver<()>,
+    changed: SyncSender<()>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -58,20 +59,45 @@ fn stopped() -> io::Error {
     io::Error::other("link stopped")
 }
 
+/// 通信用のスレッドが終わったことを知らせる。合図がたまっていれば、それで足りる
+struct Bell(SyncSender<()>);
+
+impl Drop for Bell {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
 impl Link {
     pub fn open(config: Config, connect: Connect) -> io::Result<Link> {
         let (jobs, queue) = mpsc::unbounded_channel();
         let (changed, changes) = sync_channel(1);
         let (opened, open) = std::sync::mpsc::sync_channel(1);
-        let thread = std::thread::Builder::new().name("link".into()).spawn(move || work::run(config, connect, queue, changed, opened))?;
+        let waker = changed.clone();
+        let bell = Bell(changed.clone());
+        let thread = std::thread::Builder::new().name("link".into()).spawn(move || {
+            // 先に宣言して、最後に捨てる。頼みごとの受け口が閉じたあとに鳴る
+            let _bell = bell;
+            work::run(config, connect, queue, changed, opened)
+        })?;
         open.recv().map_err(|_| stopped())??;
-        Ok(Link { jobs: Some(jobs), changes, thread: Some(thread) })
+        Ok(Link { jobs: Some(jobs), changes, changed: waker, thread: Some(thread) })
     }
 
     /// 同期で何かが届いた、受け取りが終わった、などの合図。続けて起きた分は1つにまとまる。
-    /// 通信用のスレッドが止まると、切れる
+    /// 通信用のスレッドが終わるとき（panic でも）は、必ず1回鳴る。止まったかは、ほかの口がエラーになることで分かる
     pub fn changes(&self) -> &Receiver<()> {
         &self.changes
+    }
+
+    /// [`Link::changes`] を、ほかからも鳴らすための送り口の写し。これを持っていても、通信用のスレッドが終われば、合図は鳴る
+    pub fn waker(&self) -> SyncSender<()> {
+        self.changed.clone()
+    }
+
+    /// いちばん新しい同期の結果。1回も終わっていなければ None。変わると合図が鳴る
+    pub fn outcome(&self) -> io::Result<Option<Outcome>> {
+        self.ask(|work| async move { Ok(work.outcome.get()) })
     }
 
     /// 次の間隔を待たずに同期する。つながったときに呼ぶ

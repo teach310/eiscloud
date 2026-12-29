@@ -1,0 +1,190 @@
+//! 見直しの結果などから、本人に見せる様子を決める。時計には触らない。迷ったら「そろっています」にしない。
+
+use eisdrive_link::{Code, Outcome};
+use eisdrive_menu::{Reason, Status};
+use eisdrive_store::Area;
+use eisdrive_sync::{State, Stop};
+
+/// 様子を決める材料
+#[derive(Clone, Debug, Default)]
+pub struct Facts<'a> {
+    /// いちばん新しい同期の結果
+    pub outcome: Option<Outcome>,
+    /// 同期が失敗し続けて、決めた時間（30秒）がたった
+    pub unreachable: bool,
+    /// 見直しの結果。まだなければ空
+    pub folders: &'a [(Area, State)],
+    /// そろえるフォルダの数
+    pub expected: usize,
+    /// まだ送れていない変更の数。読めなければ None
+    pub pending: Option<i64>,
+    /// 送れなかった分の理由と、自動では捨てないか
+    pub held: &'a [(Code, bool)],
+    /// 本人に見せることのうち、そろわないもの
+    pub unsynced: usize,
+    /// この回にしたことの数
+    pub done: usize,
+    /// 中身を受け取っている途中か、変わった所をまだ確認し終えていない
+    pub settling: bool,
+}
+
+fn of_stop(stop: Stop) -> Reason {
+    match stop {
+        Stop::NotAdopted => Reason::NotStarted,
+        Stop::Missing => Reason::FolderMissing,
+        Stop::Replaced => Reason::FolderReplaced,
+        Stop::Empty => Reason::FolderEmpty,
+        Stop::OtherTerminal => Reason::OtherTerminal,
+        Stop::NotReady => Reason::Waiting,
+        Stop::Recovery => Reason::Recovery,
+        Stop::Records => Reason::Records,
+        Stop::Failed(std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) => Reason::DiskFull,
+        Stop::Failed(_) => Reason::Error,
+    }
+}
+
+/// 小さいほど先に見せる。本人が直せるもの（登録、フォルダの様子、置き場）が先
+fn rank(reason: Reason) -> u8 {
+    match reason {
+        Reason::Unregistered => 0,
+        Reason::FolderMissing => 1,
+        Reason::FolderReplaced => 2,
+        Reason::FolderEmpty => 3,
+        Reason::OtherTerminal => 4,
+        Reason::NotStarted => 5,
+        Reason::DiskFull => 6,
+        Reason::ServerFull => 7,
+        Reason::Restarting => 8,
+        Reason::Records => 9,
+        Reason::Recovery => 10,
+        Reason::Error => 11,
+        Reason::Offline => 12,
+        Reason::Waiting => 13,
+    }
+}
+
+/// 止める理由が2つ以上あれば、先に見せるほう
+pub fn first(reasons: impl IntoIterator<Item = Reason>) -> Option<Reason> {
+    reasons.into_iter().min_by_key(|&r| rank(r))
+}
+
+pub fn status(facts: &Facts<'_>) -> Status {
+    let stops = facts.folders.iter().filter_map(|&(_, state)| match state {
+        State::Stopped(stop) => Some(of_stop(stop)),
+        State::Running => None,
+    });
+    let others = [
+        (facts.outcome == Some(Outcome::Unregistered)).then_some(Reason::Unregistered),
+        facts.held.iter().any(|&(code, _)| code == Code::Full).then_some(Reason::ServerFull),
+        facts.unreachable.then_some(Reason::Offline),
+    ];
+    if let Some(reason) = first(stops.chain(others.into_iter().flatten())) {
+        return Status::Stopped(reason);
+    }
+    let Some(pending) = facts.pending else { return Status::Stopped(Reason::Records) };
+    let kept = facts.held.iter().filter(|(_, kept)| *kept).count();
+    let left = (kept + facts.unsynced) as u64;
+    if pending > 0 {
+        return Status::Sending { left: pending as u64 };
+    }
+    if left > 0 {
+        return Status::Unsent { left };
+    }
+    let settled = !facts.settling
+        && facts.done == 0
+        && facts.held.is_empty()
+        && facts.outcome == Some(Outcome::Ok)
+        && facts.expected > 0
+        && facts.folders.len() == facts.expected;
+    if settled { Status::Synced } else { Status::Checking }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    use super::*;
+
+    const RUNNING: (Area, State) = (Area::Mine, State::Running);
+
+    fn good(folders: &[(Area, State)]) -> Facts<'_> {
+        Facts { outcome: Some(Outcome::Ok), folders, expected: folders.len(), pending: Some(0), ..Facts::default() }
+    }
+
+    #[test]
+    fn そろっていると言うのは_残りが何もないときだけ() {
+        let folders = [RUNNING, (Area::Family, State::Running)];
+        assert_eq!(status(&good(&folders)), Status::Synced);
+        // 材料を1つずつ、全部の組み合わせで崩す
+        let outcomes = [None, Some(Outcome::Ok), Some(Outcome::Offline), Some(Outcome::Error)];
+        let held: [&[(Code, bool)]; 3] = [&[], &[(Code::Invalid, false)], &[(Code::NotFound, true)]];
+        for outcome in outcomes {
+            for held in held {
+                for bits in 0..64u32 {
+                    let bit = |n: u32| bits >> n & 1 == 1;
+                    let facts = Facts {
+                        outcome,
+                        held,
+                        pending: Some(i64::from(bit(0))),
+                        unsynced: usize::from(bit(1)),
+                        done: usize::from(bit(2)),
+                        settling: bit(3),
+                        expected: 2 + usize::from(bit(4)),
+                        folders: if bit(5) { &[] } else { &folders },
+                        unreachable: false,
+                    };
+                    let want = bits == 0 && held.is_empty() && outcome == Some(Outcome::Ok);
+                    assert_eq!(status(&facts) == Status::Synced, want, "{facts:?}");
+                    let kept = held.iter().any(|h| h.1) || bit(1);
+                    let shown = match status(&facts) {
+                        Status::Sending { .. } => bit(0),
+                        Status::Unsent { .. } => !bit(0) && kept,
+                        Status::Synced | Status::Checking => !bit(0) && !kept,
+                        Status::Stopped(_) => false,
+                    };
+                    assert!(shown, "{facts:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 止まる理由() {
+        let cases = [
+            (Stop::NotAdopted, Reason::NotStarted),
+            (Stop::Missing, Reason::FolderMissing),
+            (Stop::Replaced, Reason::FolderReplaced),
+            (Stop::Empty, Reason::FolderEmpty),
+            (Stop::OtherTerminal, Reason::OtherTerminal),
+            (Stop::NotReady, Reason::Waiting),
+            (Stop::Recovery, Reason::Recovery),
+            (Stop::Records, Reason::Records),
+            (Stop::Failed(ErrorKind::StorageFull), Reason::DiskFull),
+            (Stop::Failed(ErrorKind::Other), Reason::Error),
+        ];
+        for (stop, reason) in cases {
+            let folders = [(Area::Mine, State::Stopped(stop))];
+            assert_eq!(status(&good(&folders)), Status::Stopped(reason), "{stop:?}");
+            // 登録が外れていれば、それが先
+            let removed = Facts { outcome: Some(Outcome::Unregistered), ..good(&folders) };
+            assert_eq!(status(&removed), Status::Stopped(Reason::Unregistered));
+        }
+        let folders = [(Area::Mine, State::Stopped(Stop::NotReady)), (Area::Family, State::Stopped(Stop::Empty))];
+        assert_eq!(status(&good(&folders)), Status::Stopped(Reason::FolderEmpty));
+        let full = [(Code::Full, true)];
+        let folders = [RUNNING];
+        let facts = Facts { held: &full, unreachable: true, ..good(&folders) };
+        assert_eq!(status(&facts), Status::Stopped(Reason::ServerFull));
+        let facts = Facts { unreachable: true, pending: Some(3), ..good(&folders) };
+        assert_eq!(status(&facts), Status::Stopped(Reason::Offline));
+        assert_eq!(status(&Facts { pending: None, ..good(&folders) }), Status::Stopped(Reason::Records));
+    }
+
+    #[test]
+    fn 一度つながらないだけでは_つながりませんにしない() {
+        let folders = [RUNNING];
+        let facts = Facts { outcome: Some(Outcome::Offline), ..good(&folders) };
+        assert_eq!(status(&facts), Status::Checking);
+        assert_eq!(status(&Facts { unreachable: true, ..facts }), Status::Stopped(Reason::Offline));
+    }
+}

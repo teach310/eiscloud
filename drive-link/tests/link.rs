@@ -355,17 +355,16 @@ fn 通信用のスレッドが止まったら_どの口も失敗する() {
 }
 
 #[test]
-fn 通信用のスレッドが止まったら_呼ばなくても合図が切れる() {
+fn 通信用のスレッドが止まったら_呼ばなくても合図が鳴る() {
     let site = Site::new();
     let mut a = site.device();
     ready(&mut a.link);
+    // 写しを持っている人がいても、切れるのを待たない
+    let _waker = a.link.waker();
+    while a.link.changes().recv_timeout(Duration::from_millis(500)).is_ok() {}
     a.switches.panic.store(true, Ordering::SeqCst);
-    // 次の同期で止まる。こちらからは、どの口も呼ばない
-    let start = std::time::Instant::now();
-    loop {
-        match a.link.changes().recv_timeout(Duration::from_secs(5)) {
-            Ok(()) => assert!(start.elapsed() < Duration::from_secs(5), "合図が切れない"),
-            Err(e) => break assert_eq!(e, std::sync::mpsc::RecvTimeoutError::Disconnected),
-        }
-    }
+    a.link.wake().unwrap();
+    // 次の同期で止まる。起きたときには、口がエラーになっている
+    a.link.changes().recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(a.link.outcome().is_err());
 }

@@ -1,0 +1,421 @@
+//! 回す所。1つのスレッドで [`Link`] と [`Engine`] を持ち、合図があるか、決めた時刻まで眠って、見直す。
+
+use std::cell::{Cell, RefCell};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use eiscloud_client::outside::{clock, entropy};
+use eisdrive::Hash;
+use eisdrive::gate::{Answer, Limits, Question};
+use eisdrive::name::Os;
+use eisdrive::plan::Settings;
+use eisdrive::ports::{Ask, Bin};
+use eisdrive::state::{Blob, Server};
+use eisdrive::tree::Place;
+use eisdrive_disk::local::LocalDisk;
+use eisdrive_link::{Area, Fetched, Link, Outcome, Remote};
+use eisdrive_menu::{Reason, Status};
+use eisdrive_store::Store;
+use eisdrive_sync::{Engine, Note, State, Why};
+
+use crate::Connector;
+use crate::pace::{self, Times, Waiting};
+use crate::setup::Config;
+use crate::status::{Facts, status};
+
+/// 「家族」の件の上限（2万）から、答えの件の分を空ける
+const FAMILY_MOST: usize = 19_500;
+
+pub struct Options {
+    /// 使い始めるとき（[`crate::setup`]）と同じ、データのフォルダ
+    pub data: PathBuf,
+    pub connect: Connector,
+    /// 見直しに渡す、壁の時計（ミリ秒）
+    pub clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// この端末の時刻と UTC の差（ミリ秒）
+    pub offset: i64,
+    /// サーバーを見に行く間隔（ミリ秒）
+    pub every: u64,
+    /// これより前に変わったファイルを、書き終えたとみなす（ミリ秒）
+    pub quiet: i64,
+    /// 合図のあと、もう一度確認するまで。消したのを送る前に待つ時間（30秒）より長くする
+    pub confirm: i64,
+    /// 失敗がこれだけ続いたら「つながりません」
+    pub offline_after: i64,
+    /// 通信が止まったときに、作り直すまでの間。はじめと上限
+    pub retry: (i64, i64),
+    pub times: Times,
+}
+impl Options {
+    pub fn new(data: PathBuf) -> Options {
+        Options {
+            data,
+            connect: crate::connector(),
+            clock: Arc::new(clock),
+            offset: 0,
+            every: 30_000,
+            quiet: 2000,
+            confirm: 35_000,
+            offline_after: 30_000,
+            retry: (60_000, 3_600_000),
+            times: Times::default(),
+        }
+    }
+}
+
+/// 様子を見せる口。`run` のスレッドから呼ぶ
+pub trait Front {
+    /// 変わったときだけ呼ぶ
+    fn status(&self, status: Status);
+    /// 見直しのたびに呼ぶ。道の名前が入るので、ログにも標準出力にも出さない
+    fn looked(&self, notes: &[Note]);
+}
+
+/// 中身のない合図。写しを、フォルダの見張りや画面に渡す
+#[derive(Clone, Default)]
+pub struct Signals(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    inner: Mutex<Inner>,
+    stopped: Condvar,
+}
+
+#[derive(Default)]
+struct Inner {
+    folder: bool,
+    answer: bool,
+    quit: bool,
+    waker: Option<SyncSender<()>>,
+}
+
+impl Signals {
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.0.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn ring(&self, set: impl FnOnce(&mut Inner)) {
+        let mut inner = self.inner();
+        set(&mut inner);
+        if let Some(waker) = &inner.waker {
+            // たまっている合図があれば、それで足りる
+            let _ = waker.try_send(());
+        }
+        self.0.stopped.notify_all();
+    }
+    pub fn folder_changed(&self) {
+        self.ring(|i| i.folder = true);
+    }
+    /// 本人が答えた。答えは [`Ask::answers`] で返す
+    pub fn answered(&self) {
+        self.ring(|i| i.answer = true);
+    }
+    pub fn quit(&self) {
+        self.ring(|i| i.quit = true);
+    }
+
+    fn quitting(&self) -> bool {
+        self.inner().quit
+    }
+    /// (フォルダ, 急ぐ)
+    fn take(&self) -> (bool, bool) {
+        let mut inner = self.inner();
+        (std::mem::take(&mut inner.folder), std::mem::take(&mut inner.answer) || inner.quit)
+    }
+    /// 通信がない間の眠り。終了なら、すぐ起きる
+    fn sleep(&self, ms: i64) {
+        let inner = self.inner();
+        let time = Duration::from_millis(ms.max(0).unsigned_abs());
+        drop(self.0.stopped.wait_timeout_while(inner, time, |i| !i.quit));
+    }
+}
+
+/// 作り直しても、呼ぶ側の口は同じものを使う
+struct Lent<T>(Rc<T>);
+impl<B: Bin> Bin for Lent<B> {
+    fn put(&self, path: &Path) -> io::Result<PathBuf> {
+        self.0.put(path)
+    }
+}
+impl<A: Ask> Ask for Lent<A> {
+    fn show(&self, questions: &[&Question]) {
+        self.0.show(questions);
+    }
+    fn answers(&self) -> Vec<(u64, Answer)> {
+        self.0.answers()
+    }
+}
+
+/// 見直しに渡した [`Link`] を、ここからも見る
+struct Watched {
+    link: Rc<RefCell<Link>>,
+    /// この回に、受け取りの途中のものがあった
+    busy: Rc<Cell<bool>>,
+}
+impl Remote for Watched {
+    fn state(&mut self, area: Area) -> io::Result<Option<Server>> {
+        self.link.borrow_mut().state(area)
+    }
+    fn version(&mut self, area: Area, id: &str) -> io::Result<Option<String>> {
+        self.link.borrow_mut().version(area, id)
+    }
+    fn spool(&mut self, area: Area) -> io::Result<PathBuf> {
+        self.link.borrow_mut().spool(area)
+    }
+    fn upload(&mut self, area: Area, copy: &Path, hash: Hash, size: u64) -> io::Result<String> {
+        self.link.borrow_mut().upload(area, copy, hash, size)
+    }
+    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&str>, ver: Option<&str>) -> io::Result<bool> {
+        self.link.borrow_mut().put(area, id, data, file, ver)
+    }
+    fn delete(&mut self, area: Area, id: &str, ver: &str, mark: &str) -> io::Result<bool> {
+        self.link.borrow_mut().delete(area, id, ver, mark)
+    }
+    fn fetch(&mut self, area: Area, id: &str, blob: &Blob) -> io::Result<Fetched> {
+        let fetched = self.link.borrow_mut().fetch(area, id, blob)?;
+        if fetched == Fetched::Busy {
+            self.busy.set(true);
+        }
+        Ok(fetched)
+    }
+    fn release(&mut self, area: Area, path: &Path) -> io::Result<()> {
+        self.link.borrow_mut().release(area, path)
+    }
+}
+
+type Running<B, A> = Engine<LocalDisk, Lent<B>, Watched, Lent<A>>;
+
+/// 上から順に片づく。[`Engine`]、[`Link`] の順
+struct Session<B: Bin, A: Ask> {
+    /// フォルダが開けなければ None。片方だけでは見直さない（移したものを、消したと読む）
+    engine: Option<Running<B, A>>,
+    link: Rc<RefCell<Link>>,
+    busy: Rc<Cell<bool>>,
+}
+
+fn link(config: &Config, options: &Options) -> io::Result<Link> {
+    let settings = eisdrive_link::Config { data: options.data.join("cloud"), groups: config.groups(), every: options.every };
+    let (connect, url) = (options.connect.clone(), config.url.clone());
+    Link::open(settings, Box::new(move || connect(&url)))
+}
+
+/// Err は、手元の記録が開けない
+fn engine<B: Bin, A: Ask>(
+    config: &Config,
+    options: &Options,
+    bin: &Rc<B>,
+    ask: &Rc<A>,
+    link: &Rc<RefCell<Link>>,
+    busy: &Rc<Cell<bool>>,
+) -> Result<Option<Running<B, A>>, Reason> {
+    let mut disks = Vec::new();
+    for (area, folder) in config.folders() {
+        let Ok(mut disk) = LocalDisk::open(&folder) else { return Ok(None) };
+        disk.quiet = options.quiet;
+        disks.push((area, folder, disk));
+    }
+    let store = Store::open(&options.data.join("state")).map_err(|_| Reason::Records)?;
+    let random = Box::new(|| {
+        let mut bytes = [0; 16];
+        entropy(&mut bytes);
+        bytes
+    });
+    let remote = Watched { link: link.clone(), busy: busy.clone() };
+    let mut engine = Engine::new(store, Lent(bin.clone()), remote, Lent(ask.clone()), random);
+    let (os, longest) = if cfg!(target_os = "macos") { (Os::Mac, 1024) } else { (Os::Linux, 4096) };
+    for (area, folder, disk) in disks {
+        let place = Place { os, root: folder.as_os_str().len(), path: longest };
+        let settings = Settings {
+            place,
+            limits: Limits::default(),
+            offset: options.offset,
+            most: (area == Area::Family).then_some(FAMILY_MOST),
+            large: 20 << 20,
+            large_wait: 600_000,
+        };
+        engine.add(area, disk, settings);
+    }
+    Ok(Some(engine))
+}
+
+/// 見直しの結果のうち、様子を決めるのに使う分
+#[derive(Default)]
+struct Seen {
+    folders: Vec<(Area, State)>,
+    unsynced: usize,
+    done: usize,
+}
+
+/// 終了の合図があるまで回す。いまの見直し1回が終わるのを待って、片づけて戻る。
+/// 通信用のスレッドが止まったら、間を延ばしながら作り直す
+pub fn run<B: Bin, A: Ask, F: Front>(config: &Config, options: &Options, signals: &Signals, bin: B, ask: A, front: &F) {
+    let (bin, ask) = (Rc::new(bin), Rc::new(ask));
+    let mut shown = None;
+    let mut show = |now: Status| {
+        if shown != Some(now) {
+            shown = Some(now);
+            front.status(now);
+        }
+    };
+    let start = Instant::now();
+    let mono = move || i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let mut delay = options.retry.0;
+    while !signals.quitting() {
+        let began = mono();
+        let reason = match link(config, options) {
+            Ok(link) => {
+                signals.inner().waker = Some(link.waker());
+                let session = Session { engine: None, link: Rc::new(RefCell::new(link)), busy: Rc::default() };
+                let ended = serve(session, config, options, signals, &bin, &ask, front, &mut show, &mono);
+                signals.inner().waker = None;
+                ended
+            }
+            Err(e) if e.kind() == io::ErrorKind::StorageFull => Some(Reason::DiskFull),
+            Err(_) => Some(Reason::Restarting),
+        };
+        let Some(reason) = reason else { break };
+        show(Status::Stopped(reason));
+        // 長く動いたあとなら、はじめの間から
+        if mono() - began > options.retry.1 {
+            delay = options.retry.0;
+        }
+        signals.sleep(delay);
+        delay = delay.saturating_mul(2).min(options.retry.1);
+    }
+}
+
+/// None は終了。Some は、作り直す理由
+#[allow(clippy::too_many_arguments)]
+fn serve<B: Bin, A: Ask, F: Front>(
+    mut session: Session<B, A>,
+    config: &Config,
+    options: &Options,
+    signals: &Signals,
+    bin: &Rc<B>,
+    ask: &Rc<A>,
+    front: &F,
+    show: &mut impl FnMut(Status),
+    mono: &impl Fn() -> i64,
+) -> Option<Reason> {
+    let expected = config.folders().len();
+    let mut waiting = Waiting::default();
+    let mut seen = Seen::default();
+    // 書き終えたとみなせる時刻と、もう一度確認する時刻
+    let (mut quiet_at, mut confirm_at): (Option<i64>, Option<i64>) = (None, None);
+    let mut failing: Option<i64> = None;
+    // はじめの回も、確認し終えるまでは「そろっています」にしない
+    let mut changed = true;
+    loop {
+        if signals.quitting() {
+            return None;
+        }
+        let now = mono();
+        if std::mem::take(&mut changed) {
+            quiet_at = Some(now + options.quiet + options.times.gather);
+            confirm_at = Some(now + options.confirm);
+        }
+        let outcome = match session.link.borrow().outcome() {
+            Ok(outcome) => outcome,
+            Err(_) => return Some(Reason::Restarting),
+        };
+        match outcome {
+            Some(Outcome::Offline | Outcome::Error) => failing = failing.or(Some(now)),
+            _ => failing = None,
+        }
+        let offline_at = failing.map(|since| since + options.offline_after).filter(|&at| waiting.last.is_none_or(|(end, _)| end < at));
+        let at = [waiting.at, quiet_at, confirm_at, offline_at].into_iter().flatten().min();
+        let wait = pace::wait(&options.times, now, &Waiting { at, ..waiting });
+        if wait != Some(0) {
+            let link = session.link.borrow();
+            let rang = match wait {
+                Some(ms) => link.changes().recv_timeout(Duration::from_millis(ms.unsigned_abs())),
+                None => link.changes().recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match rang {
+                Ok(()) => {
+                    let (folder, urgent) = signals.take();
+                    let now = mono();
+                    let first = waiting.signals.map_or(now, |s| s.0);
+                    waiting.signals = Some((first, now));
+                    waiting.urgent |= urgent;
+                    // 答えのあとも、確認し終えるまでは「そろっています」にしない
+                    if folder || urgent {
+                        changed = true;
+                        show_busy(&seen, show);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Some(Reason::Restarting),
+            }
+            continue;
+        }
+
+        // 登録が外れたら、フォルダには触らない
+        let removed = outcome == Some(Outcome::Unregistered);
+        if session.engine.is_none() && !removed {
+            match engine(config, options, bin, ask, &session.link, &session.busy) {
+                Ok(engine) => session.engine = engine,
+                Err(reason) => return Some(reason),
+            }
+        }
+        // 見ている間に届いた合図は、次の回で
+        let began = mono();
+        session.busy.set(false);
+        let mut next = 60_000;
+        if let Some(engine) = session.engine.as_mut().filter(|_| !removed) {
+            let report = engine.look((options.clock)());
+            next = report.next;
+            seen = Seen { folders: report.folders, unsynced: unsynced(&report.notes), done: report.done };
+            front.looked(&report.notes);
+        }
+        let ended = mono();
+        waiting = Waiting { urgent: false, signals: None, last: Some((ended, ended - began)), at: Some(ended + next) };
+        // 続きがあるかもしれない
+        if seen.done > 0 {
+            waiting.signals = Some((ended, ended));
+        }
+        quiet_at = quiet_at.filter(|&at| at > began);
+        if seen.done == 0 {
+            confirm_at = confirm_at.filter(|&at| at > began);
+        } else {
+            confirm_at = confirm_at.map(|at| at.max(ended + options.times.gather));
+        }
+
+        let link = session.link.borrow();
+        let (Ok(outcome), pending, held) = (link.outcome(), link.pending(), link.held()) else {
+            return Some(Reason::Restarting);
+        };
+        let held: Vec<_> = held.unwrap_or_default().iter().map(|s| (s.reason, s.kept)).collect();
+        let facts = Facts {
+            outcome,
+            unreachable: failing.is_some_and(|since| ended - since >= options.offline_after),
+            folders: &seen.folders,
+            expected,
+            pending: pending.ok(),
+            held: &held,
+            unsynced: seen.unsynced,
+            done: seen.done,
+            settling: session.busy.get() || quiet_at.is_some() || confirm_at.is_some(),
+        };
+        if session.engine.is_none() && outcome != Some(Outcome::Unregistered) {
+            show(Status::Stopped(Reason::FolderMissing));
+        } else {
+            show(status(&facts));
+        }
+    }
+}
+
+/// 変わったと分かったら、見直す前でも「そろっています」を下げる
+fn show_busy(seen: &Seen, show: &mut impl FnMut(Status)) {
+    if seen.unsynced == 0 && !seen.folders.is_empty() && seen.folders.iter().all(|f| f.1 == State::Running) {
+        show(Status::Checking);
+    }
+}
+
+/// `Nearly` は、上限に近いという知らせで、そろってはいる
+fn unsynced(notes: &[Note]) -> usize {
+    notes.iter().filter(|n| n.why != Why::Nearly).count()
+}
