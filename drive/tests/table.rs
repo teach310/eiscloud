@@ -5,11 +5,11 @@ mod world;
 use eisdrive::Id;
 use eisdrive::gate::*;
 use eisdrive::name::{Os, key};
-use eisdrive::node::{self, Kind, Node, Order, Turn, mark, next_past, order};
+use eisdrive::node::{self, Kind, Node, Order, PAST, Turn, mark, next_past, order};
 use eisdrive::plan::*;
 use eisdrive::state::*;
 use eisdrive::tree::{self, LOST, Place, Why};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use world::{hash, settings};
 
 const NOW: i64 = 1_800_000_000_000;
@@ -22,7 +22,7 @@ fn node(kind: Kind, name: &str, parent: Option<&str>) -> Node {
     Node { kind, name: name.into(), parent: parent.map(Into::into), place: 1, content, past: vec![], made: 5, mtime: 0, exec: false }
 }
 fn live(node: Node, blob: Option<Blob>) -> Live {
-    Live { node, blob, missing: false, ver: 7, pending: false }
+    Live { node, blob, missing: false, ver: "7".into(), pending: false }
 }
 
 /// 3つの姿を、少しずつ作る
@@ -36,8 +36,8 @@ struct Set {
 }
 impl Set {
     fn new() -> Set {
-        let mut settings = settings(Os::Linux, "L");
-        settings.limits.wait = 0;
+        let mut settings = settings(Os::Linux);
+        (settings.limits.wait, settings.limits.hold) = (0, 0);
         Set { rows: Rows::new(), scan: vec![], server: BTreeMap::new(), settings, gate: Gate::default(), moving: Moving::default() }
     }
     /// そろっている1件。番号は、一覧の番号と同じ
@@ -48,7 +48,7 @@ impl Set {
         let e = self.entry(up, name, if kind == Kind::File { Sort::File } else { Sort::Dir }, token);
         self.server.insert(id.into(), There::Live(Box::new(live(node.clone(), blob.clone()))));
         let spot = Spot { parent, name: name.into(), stat: self.scan[e].stat, seen: NOW - 50_000 };
-        self.rows.insert(id.into(), Row { node, blob, spot, mine: false, confirmed: true, sent_at: 0, fixes: (0, 0) });
+        self.rows.insert(id.into(), Row { node, blob, spot, mine: false, again: false, confirmed: true, sent_at: 0, fixes: (0, 0) });
         e
     }
     fn entry(&mut self, up: Option<usize>, name: &str, sort: Sort, token: u64) -> usize {
@@ -101,6 +101,7 @@ fn word(a: &Act) -> &'static str {
         Act::Move { .. } => "動かす",
         Act::Mode { .. } => "印",
         Act::Aside { .. } => "両方",
+        Act::Agree { .. } => "伝える",
         Act::Trash { .. } => "ごみ箱",
         Act::Know { .. } => "知る",
         Act::Forget { .. } => "忘れる",
@@ -157,7 +158,7 @@ fn every_pair_of_changes() {
                 "古い" => (l.blob, l.node.content, l.node.past) = (blob(1), 1, vec![]),
                 "同じ直し" => (l.blob, l.node.content, l.node.past) = (blob(12), 3, next),
                 "不明" => drop(s.server.remove("x")),
-                "消えた" => drop(s.server.insert("x".into(), There::Gone)),
+                "消えた" => drop(s.server.insert("x".into(), There::gone("g", Some("7")))),
                 "読めない" => drop(s.server.insert("x".into(), There::Strange)),
                 _ => {}
             }
@@ -183,7 +184,7 @@ fn without_a_record_nothing_is_removed() {
     }
     // 消えた件と同じ名前でも、新しい件になる
     let mut s = Set::new();
-    s.server.insert("x".into(), There::Gone);
+    s.server.insert("x".into(), There::gone("g", Some("7")));
     let e = s.entry(None, "a.txt", Sort::File, 1);
     s.scan[e].hash = Some(hash(1));
     assert!(matches!(&s.plan().acts[..], [Act::Put { id, .. }] if id == "new1"));
@@ -236,7 +237,7 @@ fn sent_is_not_arrived() {
     let [Act::Know { row, .. }] = &plan.acts[..] else { panic!("{plan:?}") };
     assert!(!row.confirmed && row.mine);
     s.rows.insert("x".into(), (**row).clone());
-    s.server.insert("x".into(), There::Gone);
+    s.server.insert("x".into(), There::gone("g", Some("7")));
     assert_eq!(s.words(), "書く");
     // 届けば、消してよい
     s.rows.get_mut("x").unwrap().confirmed = true;
@@ -285,9 +286,9 @@ fn only_the_author_keeps_a_copy() {
 fn order_of_contents() {
     let (a, b, c) = (hash(1), hash(2), hash(3));
     let first = Turn { hash: &a, content: 1, past: &[] };
-    let past_b = next_past(first);
+    let past_b = next_past(first, false);
     let second = Turn { hash: &b, content: 2, past: &past_b };
-    let past_c = next_past(second);
+    let past_c = next_past(second, false);
     let third = Turn { hash: &c, content: 3, past: &past_c };
     assert_eq!(order(first, third), Order::Newer);
     assert_eq!(order(third, first), Order::Older);
@@ -303,7 +304,7 @@ fn order_of_contents() {
     let mut keep = Vec::new();
     let hashes: Vec<_> = (100..112).map(hash).collect();
     for (h, n) in hashes.iter().zip(2..) {
-        let past = next_past(Turn { past: &keep, ..far });
+        let past = next_past(Turn { past: &keep, ..far }, false);
         keep = past;
         far = Turn { hash: h, content: n, past: &[] };
     }
@@ -378,6 +379,24 @@ fn telling_files_apart() {
 }
 
 /// 「見えない」は「消えた」ではない
+/// 見た目は同じで、文字の表し方だけが違う2つ（NFC と NFD）が並んでいても、取り違えない
+#[test]
+fn names_that_only_look_the_same() {
+    let (nfc, nfd) = ("\u{304c}.txt", "\u{304b}\u{3099}.txt");
+    for flip in [false, true] {
+        let mut s = Set::new();
+        let (one, two) = if flip { (nfd, nfc) } else { (nfc, nfd) };
+        // 件の順と、一覧の順を、逆にする
+        let b = s.synced("b", Kind::File, None, one, 11);
+        let a = s.synced("a", Kind::File, None, two, 12);
+        for (e, token) in [(a, 12), (b, 11)] {
+            s.scan[e].hash = Some(hash(token));
+        }
+        let seen = eisdrive::seen::find(&s.rows, &s.scan);
+        assert_eq!((seen.item[a].map(String::as_str), seen.item[b].map(String::as_str)), (Some("a"), Some("b")), "{flip}");
+    }
+}
+
 #[test]
 fn unseen_is_not_deleted() {
     let set = || {
@@ -441,7 +460,7 @@ fn things_left_alone() {
     let l = s.there("x");
     (l.blob, l.node.content, l.node.past) = (blob(12), 2, vec![mark(&hash(11))]);
     assert_eq!(s.words(), "");
-    s.server.insert("x".into(), There::Gone);
+    s.server.insert("x".into(), There::gone("g", Some("7")));
     assert_eq!(s.words(), "");
 
     // 大きいファイルは、続けて送らない
@@ -461,8 +480,8 @@ fn acts_carry_what_must_still_be_there() {
     let d = s.synced("d", Kind::Dir, None, "写真", 0);
     s.synced("x", Kind::File, Some(d), "a.txt", 11);
     s.entry(Some(d), ".DS_Store", Sort::File, 3);
-    s.server.insert("d".into(), There::Gone);
-    s.server.insert("x".into(), There::Gone);
+    s.server.insert("d".into(), There::gone("g", Some("7")));
+    s.server.insert("x".into(), There::gone("g", Some("7")));
     let plan = s.plan();
     let [Act::Trash { id, entry: 0, old, all }] = &plan.acts[..] else { panic!("フォルダごと1回で: {plan:?}") };
     assert_eq!((id.as_str(), all.len(), old.len()), ("d", 2, 3));
@@ -490,7 +509,7 @@ fn blocked_places_are_cleared() {
     let mut s = Set::new();
     let d = s.synced("d", Kind::Dir, None, "a", 0);
     s.synced("x", Kind::File, Some(d), "b", 11);
-    s.server.insert("d".into(), There::Gone);
+    s.server.insert("d".into(), There::gone("g", Some("7")));
     let l = s.there("x");
     (l.node.name, l.node.parent, l.node.place) = ("a".into(), None, 2);
     let plan = s.plan();
@@ -543,7 +562,7 @@ fn changing_only_the_mark() {
         let e = s.synced("x", Kind::File, None, "a.txt", 11);
         s.scan[e].exec = Some(true);
         if gone {
-            s.server.insert("x".into(), There::Gone);
+            s.server.insert("x".into(), There::gone("g", Some("7")));
         }
         let plan = s.plan();
         let (to, body, _) = put(&plan);
@@ -556,7 +575,9 @@ fn changing_only_the_mark() {
 #[test]
 fn answers_are_used_once() {
     let limits = Limits { files: 2, wait: 0, ..Limits::default() };
-    let subjects: Vec<Subject> = ["a", "b"].map(|id| Subject { id: id.into(), file: true, bytes: 1, path: id.into() }).into();
+    let subjects: Vec<Subject> = ["a", "b"]
+        .map(|id| Subject { id: id.into(), mark: None, agreed: false, must: false, file: true, bytes: 1, path: id.into() })
+        .into();
     for (answer, passes) in [(Answer::Allow, 2), (Answer::Restore, 0)] {
         let mut gate = Gate::default();
         assert!(gate.weigh(Topic::DeletedHere, 0, &limits, &subjects, 100).is_empty());
@@ -581,7 +602,7 @@ fn folders() {
     let d = s.synced("d", Kind::Dir, None, "写真", 0);
     let e = s.entry(Some(d), "新しい.txt", Sort::File, 11);
     s.scan[e].hash = Some(hash(11));
-    s.server.insert("d".into(), There::Gone);
+    s.server.insert("d".into(), There::gone("g", Some("7")));
     let plan = s.plan();
     let ids: Vec<_> = plan.acts.iter().map(|a| if let Act::Put { id, .. } = a { id.as_str() } else { "" }).collect();
     assert_eq!(ids, ["new1", "d"]);
@@ -598,7 +619,7 @@ fn folders() {
     // 親が消えて、知っている端末がある。同じ ID で作り直す
     s.synced("d", Kind::Dir, None, "写真", 0);
     s.scan.clear();
-    s.server.insert("d".into(), There::Gone);
+    s.server.insert("d".into(), There::gone("g", Some("7")));
     let plan = s.plan();
     assert!(matches!(&plan.acts[0], Act::Put { id, node, .. } if id == "d" && node.name == "写真"));
     // だれも知らない
@@ -673,7 +694,7 @@ fn every_device_sees_the_same_shape() {
             let kind = if rng.one_in(4) { Kind::File } else { Kind::Dir };
             let n = Node { made: rng.below(3) as i64, ..node(kind, rng.pick(&names).unwrap(), parent.as_deref()) };
             let blob = if kind == Kind::File { blob(1) } else { None };
-            let there = if rng.one_in(6) { There::Gone } else { There::Live(Box::new(live(n, blob))) };
+            let there = if rng.one_in(6) { There::gone("g", Some("7")) } else { There::Live(Box::new(live(n, blob))) };
             s.insert(id.clone(), there);
         }
         for round in 0.. {
@@ -779,8 +800,16 @@ fn moving_between_groups_waits_for_the_new_copy() {
     from.moving = Moving::of(&Rows::new(), &vec![entry.clone()]);
     assert_eq!(from.words(), "", "ディスクが違えば、中身で分かる");
     let spot = Spot { parent: None, name: "a.txt".into(), stat: entry.stat, seen: 0 };
-    let mut row =
-        Row { node: node(Kind::File, "a.txt", None), blob: blob(11), spot, mine: true, confirmed: false, sent_at: 0, fixes: (0, 0) };
+    let mut row = Row {
+        node: node(Kind::File, "a.txt", None),
+        blob: blob(11),
+        spot,
+        mine: true,
+        again: false,
+        confirmed: false,
+        sent_at: 0,
+        fixes: (0, 0),
+    };
     from.moving = Moving::of(&Rows::from([("y".into(), row.clone())]), &vec![entry.clone()]);
     assert_eq!(from.words(), "", "送っても、届くまでは待つ");
     row.confirmed = true;
@@ -847,7 +876,7 @@ fn slow_deletions_add_up() {
         let gone: Vec<_> = plan.acts.iter().filter_map(|a| if let Act::Delete { id, .. } = a { Some(id.clone()) } else { None }).collect();
         for id in gone {
             s.rows.remove(&id);
-            s.server.insert(id, There::Gone);
+            s.server.insert(id, There::gone("g", Some("7")));
         }
     }
     assert_eq!(s.rows.len(), 100 - 24, "4分の1になったところで、止まる");
@@ -859,7 +888,7 @@ fn slow_deletions_add_up() {
         for a in s.plan_at(NOW + n * 600_000).acts {
             if let Act::Delete { id, .. } = a {
                 s.rows.remove(&id);
-                s.server.insert(id, There::Gone);
+                s.server.insert(id, There::gone("g", Some("7")));
             }
         }
     }
@@ -871,7 +900,7 @@ fn asking_about_the_other_directions() {
     // サーバーから来た大量の削除
     let mut s = many(40);
     for i in 0..20 {
-        s.server.insert(format!("f{i:03}"), There::Gone);
+        s.server.insert(format!("f{i:03}"), There::gone("g", Some("7")));
     }
     assert!(s.plan().acts.is_empty());
     let q = s.gate.questions[&Topic::DeletedThere].no;
@@ -958,7 +987,7 @@ fn the_form_of_an_item() {
     }
     assert_eq!(node::read("[]"), None);
     // 種類と中身が合わない
-    assert_eq!(There::live(&good, None, false, 1, false), There::Strange);
+    assert_eq!(There::live(&good, None, false, "1".into(), false), There::Strange);
 }
 
 /// 速さとメモリを測る。`cargo test -p eisdrive --release --test table -- --ignored --nocapture`
@@ -976,7 +1005,10 @@ fn ten_thousand_files() {
             let i = s.entry(Some(e), &name, Sort::File, token);
             let spot = Spot { parent: file.parent.clone(), name, stat: s.scan[i].stat, seen: NOW - 50_000 };
             s.server.insert(id.clone(), There::Live(Box::new(live(file.clone(), blob(token)))));
-            s.rows.insert(id, Row { node: file, blob: blob(token), spot, mine: false, confirmed: true, sent_at: 0, fixes: (0, 0) });
+            s.rows.insert(
+                id,
+                Row { node: file, blob: blob(token), spot, mine: false, again: false, confirmed: true, sent_at: 0, fixes: (0, 0) },
+            );
         }
     }
     let kb = |key: &str| {
@@ -994,4 +1026,280 @@ fn ten_thousand_files() {
     let at = std::time::Instant::now();
     assert_eq!(s.plan().acts.len(), 1);
     println!("フォルダの名前を1つ変えた {:?}", at.elapsed());
+}
+
+/// 答えの件を、1つ足す
+fn agreed(s: &mut Set, id: &str, at: i64, marks: &[String]) {
+    let data =
+        format!("{{\"v\":1,\"k\":\"a\",\"at\":{at},\"ok\":[{}]}}", marks.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(","));
+    s.server.insert(id.into(), There::live(&data, None, false, "9".into(), false));
+}
+fn trashed(plan: &Plan) -> usize {
+    plan.acts.iter().filter(|a| matches!(a, Act::Trash { .. })).count()
+}
+/// 40 のうち 20 が、ほかの端末で消えた。i 番目の削除の番号は `d{i}`、消した版は 7
+fn gone_there() -> (Set, Vec<String>) {
+    let mut s = many(40);
+    for i in 0..20 {
+        s.server.insert(format!("f{i:03}"), There::gone(&format!("d{i}"), Some("7")));
+    }
+    (s, (0..20).map(|i| format!("d{i}.7")).collect())
+}
+
+/// 答えは、その件の、その版が、そのとき消された分にだけ効く
+#[test]
+fn an_answer_fits_exactly_what_was_shown() {
+    let (mut s, marks) = gone_there();
+    agreed(&mut s, "ok", NOW, &marks);
+    assert_eq!((trashed(&s.plan()), s.gate.last), (20, 0));
+
+    type Break = fn(&mut Set, &mut Vec<String>);
+    let ways: [(&str, Break); 6] = [
+        ("消し直した", |s, _| {
+            (0..20).for_each(|i| drop(s.server.insert(format!("f{i:03}"), There::gone(&format!("e{i}"), Some("7")))))
+        }),
+        ("違う版を消した", |s, _| {
+            (0..20).for_each(|i| drop(s.server.insert(format!("f{i:03}"), There::gone(&format!("d{i}"), Some("8")))))
+        }),
+        ("消した版が分からない", |s, _| {
+            (0..20).for_each(|i| drop(s.server.insert(format!("f{i:03}"), There::gone(&format!("d{i}"), None))))
+        }),
+        ("印の形が違う", |_, m| m[3] = "d3".into()),
+        ("印が多すぎる", |_, m| m.extend((0..eisdrive::consent::MOST).map(|i| format!("x{i}.7")))),
+        ("空", |_, m| m.clear()),
+    ];
+    for (what, change) in ways {
+        let (mut s, mut marks) = gone_there();
+        change(&mut s, &mut marks);
+        agreed(&mut s, "ok", NOW, &marks);
+        assert_eq!((trashed(&s.plan()), s.gate.questions[&Topic::DeletedThere].files), (0, 20), "{what}");
+    }
+    // 知らない版の答え、読めない答え。答えの件だとは分かるので、フォルダを消すのは止めない
+    for data in [
+        r#"{"v":2,"k":"a","at":1,"ok":["d0.7"]}"#,
+        r#"{"v":1,"k":"a","at":"x","ok":["d0.7"]}"#,
+        r#"{"v":1,"k":"a","at":1,"ok":["d0.7",3]}"#,
+        r#"{"k":"a"}"#,
+    ] {
+        let there = There::live(data, None, false, "9".into(), false);
+        assert!(matches!(&there, There::Consent(c, _) if c.marks.is_empty() && c.at.is_none()), "{data}");
+        let mut s = Set::new();
+        s.synced("d", Kind::Dir, None, "写真", 0);
+        s.scan.clear();
+        s.server.insert("ok".into(), there);
+        assert_eq!(s.words(), "消す", "{data}");
+    }
+}
+
+/// この端末でなくなったものを、ほかの端末へ広げる前の質問には、届いている答えを使わない
+#[test]
+fn an_answer_does_not_cover_what_vanished_here() {
+    let mut s = many(40);
+    agreed(&mut s, "ok", NOW, &(0..20).map(|_| "7.7".to_string()).chain((0..20).map(|i| format!("d{i}.7"))).collect::<Vec<_>>());
+    s.scan.truncate(20);
+    assert!(s.plan().acts.is_empty());
+    assert_eq!(s.gate.questions[&Topic::DeletedHere].files, 20);
+}
+
+/// 答えの済んだ分は、聞くかどうかの数に入れない
+#[test]
+fn answered_deletions_are_not_counted() {
+    for (more, asks) in [(9, false), (10, true)] {
+        let mut s = many(80);
+        for i in 0..40 + more {
+            s.server.insert(format!("f{i:03}"), There::gone(&format!("d{i}"), Some("7")));
+        }
+        agreed(&mut s, "ok", NOW, &(0..40).map(|i| format!("d{i}.7")).collect::<Vec<_>>());
+        assert_eq!(trashed(&s.plan()), if asks { 40 } else { 49 });
+        assert_eq!(s.gate.questions.get(&Topic::DeletedThere).map(|q| q.files), asks.then_some(10));
+        assert_eq!(s.gate.passed.len(), if asks { 0 } else { 9 }, "答えの済んだ分は、1時間の合計にも残さない");
+    }
+}
+
+/// 消えたことが先に届いても、少し待つ間に答えが届けば、聞かない。待つ間も、消さない
+#[test]
+fn an_answer_that_comes_a_little_later() {
+    let hold = Limits::default().hold;
+    for (at, asks) in [(hold - 1, false), (hold, true)] {
+        let (mut s, marks) = gone_there();
+        s.settings.limits.hold = hold;
+        assert!(s.plan().acts.is_empty() && s.gate.questions.is_empty());
+        // 待つ間に増えた分も、出すときの質問に入る
+        s.server.insert("f020".into(), There::gone("d20", Some("7")));
+        assert!(s.plan_at(NOW + at).acts.is_empty());
+        assert_eq!(s.gate.questions.get(&Topic::DeletedThere).map(|q| q.files), asks.then_some(21));
+        agreed(&mut s, "ok", NOW, &marks);
+        assert_eq!((trashed(&s.plan_at(NOW + at)), s.gate.questions.len()), (21, 0), "残りの1つは、聞く数より少ない");
+    }
+}
+
+/// 答えの件は、フォルダの件の数にも、消えた件の数にも入らない。90日たったら片づける
+#[test]
+fn an_answer_is_not_a_thing_in_the_folder() {
+    let mut s = many(3);
+    s.settings.most = Some(4);
+    let e = s.entry(None, "新しい.txt", Sort::File, 5);
+    s.scan[e].hash = Some(hash(5));
+    for i in 0..30 {
+        agreed(&mut s, &format!("ok{i}"), NOW, &["d.7".into()]);
+    }
+    assert_eq!(s.words(), "書く", "上限の数に入れない");
+    s.scan.pop();
+    s.settings.most = None;
+    let days = |n: i64| NOW + n * 86_400_000;
+    assert!(s.plan_at(days(90)).acts.is_empty());
+    let plan = s.plan_at(days(90) + 1);
+    let ids: std::collections::HashSet<&Id> =
+        plan.acts.iter().map(|a| if let Act::Delete { id, .. } = a { id } else { panic!("{a:?}") }).collect();
+    assert_eq!((ids.len(), s.gate.last), (30, 0));
+    for i in 0..30 {
+        s.server.insert(format!("ok{i}"), There::gone(&format!("z{i}"), Some("9")));
+    }
+    let plan = s.plan_at(days(91));
+    assert!(plan.acts.is_empty() && plan.notes.is_empty() && s.gate.questions.is_empty());
+    // 片づいたあとも、フォルダを消せる
+    s.synced("d", Kind::Dir, None, "写真", 0);
+    s.scan.pop();
+    assert_eq!(s.words(), "消す");
+}
+
+/// 前の中身の印が、8個どうし埋まっている。同じ印があれば、互いに知らずに直したもの。なければ `c` で決めるが、
+/// この端末で直した中身を替えるときは、届いたあとでも、別の名前で残す
+#[test]
+fn both_sides_have_eight_marks() {
+    let marks = |from: u64| (0..PAST as u64).map(|n| mark(&hash(from + n))).collect::<Vec<_>>();
+    for (shared, content, mine, confirmed, want) in [
+        (true, 20, true, true, "両方"),
+        (true, 5, true, true, "両方"),
+        (true, 20, false, true, "替える"),
+        (false, 20, true, true, "両方"),
+        (false, 10, true, true, "両方"),
+        (false, 20, true, false, "両方"),
+        (false, 5, true, false, "両方"),
+        (false, 20, false, true, "替える"),
+        // 古いことしか分からない中身に、戻された。負けたほうを直した端末が、残す
+        (false, 5, true, true, "書く"),
+        (false, 5, false, true, "書く"),
+    ] {
+        let mut s = Set::new();
+        s.synced("x", Kind::File, None, "a.txt", 11);
+        let row = s.rows.get_mut("x").unwrap();
+        (row.node.content, row.node.past, row.mine, row.confirmed) = (10, marks(100), mine, confirmed);
+        let l = s.there("x");
+        (l.blob, l.node.content, l.node.past) = (blob(12), content, marks(if shared { 107 } else { 200 }));
+        assert_eq!(s.words(), want, "{shared} {content} {mine} {confirmed}");
+    }
+}
+
+/// 「戻したもの」の件が読めない形なら、同じ書き込みを出し続けない
+#[test]
+fn an_unreadable_lost_folder() {
+    let lost = |data: &str, blob| There::live(data, blob, false, "3".into(), false);
+    for there in [
+        lost(r#"{"v":2,"k":"d"}"#, None),
+        lost(r#"{"v":1,"k":"a","at":1,"ok":[]}"#, None),
+        There::Live(Box::new(live(node(Kind::File, "戻したもの", None), blob(3)))),
+    ] {
+        let mut s = Set::new();
+        s.server.insert("x".into(), There::Live(Box::new(live(node(Kind::File, "a", Some("どこにもない")), blob(1)))));
+        let readable = matches!(there, There::Live(_));
+        s.server.insert(LOST.into(), there);
+        let plan = s.plan();
+        assert!(plan.acts.iter().all(|a| !matches!(a, Act::Put { .. })), "{plan:?}");
+        assert!(readable || plan.notes.contains(&Note::Unreadable(LOST.into())));
+    }
+}
+
+/// 番号が上限に来ている件は、書くと、どの端末でも読めなくなるので、書かない
+#[test]
+fn numbers_at_the_end() {
+    const LAST: i64 = (1 << 53) - 1;
+    for (content, place, want) in [(LAST - 1, 1, "書く"), (LAST, 1, ""), (1, LAST, "")] {
+        let mut s = Set::new();
+        let e = s.synced("x", Kind::File, None, "a", 11);
+        for n in [
+            &mut s.rows.get_mut("x").unwrap().node,
+            &mut s.server.get_mut("x").map(|t| if let There::Live(l) = t { l } else { panic!() }).unwrap().node,
+        ] {
+            (n.content, n.place) = (content, place);
+        }
+        if place == 1 {
+            s.edit(e, 12);
+        } else {
+            s.scan[e].name = Some("b".into());
+        }
+        let plan = s.plan();
+        assert_eq!(plan.acts.iter().map(word).collect::<Vec<_>>().join(" "), want);
+        assert_eq!(plan.notes.contains(&Note::Spent("x".into())), want.is_empty());
+    }
+}
+
+/// 量が多くても、2乗で遅くならない。時間は機械によるので、ふだんは回さない
+#[test]
+#[ignore]
+fn many_at_once() {
+    for n in [4000, 8000] {
+        // 控えをなくし、フォルダの中身が全部違う
+        let mut s = Set::new();
+        for i in 0..n {
+            s.synced(&format!("f{i:05}"), Kind::File, None, &format!("{i}.txt"), 10_000 + i);
+            s.scan[i as usize].hash = Some(hash(50_000 + i));
+        }
+        s.rows.clear();
+        let start = std::time::Instant::now();
+        assert_eq!(s.plan().acts.len(), n as usize);
+        let first = start.elapsed();
+        // 同じ名前の件が並ぶ
+        let mut s = Set::new();
+        for i in 0..n {
+            s.server.insert(format!("f{i:05}"), There::Live(Box::new(live(node(Kind::File, "a.txt", None), blob(i)))));
+        }
+        let start = std::time::Instant::now();
+        s.plan();
+        println!("{n} 件：全部違う {first:?}、同じ名前 {:?}", start.elapsed());
+    }
+}
+
+/// 答えてから次に決めるまでの間に、消し直された。前の答えは、「戻す」でも効かない
+#[test]
+fn deleted_again_just_after_the_answer() {
+    for again in [false, true] {
+        let (mut s, _) = gone_there();
+        assert!(s.plan().acts.is_empty());
+        let no = s.gate.questions[&Topic::DeletedThere].no;
+        assert!(s.gate.answer(no, Answer::Restore));
+        if again {
+            (0..20).for_each(|i| drop(s.server.insert(format!("f{i:03}"), There::gone(&format!("e{i}"), Some("7")))));
+        }
+        let puts = s.plan().acts.iter().filter(|a| matches!(a, Act::Put { .. })).count();
+        assert_eq!((puts, s.gate.questions.len()), if again { (0, 1) } else { (20, 0) }, "{again}");
+    }
+}
+
+/// 別のことを聞いている間に、中のフォルダが空のフォルダに替わった。その質問が済んだあとでも、忘れずに聞く
+#[test]
+fn a_swapped_folder_is_remembered_while_asking() {
+    let mut s = many(40);
+    let dir = s.synced("d", Kind::Dir, None, "外付け", 0);
+    let inside = s.synced("in", Kind::File, Some(dir), "中.txt", 500);
+    // 先に、ほかの20個が消えて、聞いている
+    let gone: BTreeSet<String> = (0..20).map(|i| format!("f{i:03}")).collect();
+    for e in 0..20 {
+        s.scan[e] = Entry { sort: Sort::File, name: Some(".DS_Store".into()), ..s.scan[e].clone() };
+        s.scan[e].stat.ino += 10_000;
+    }
+    assert!(s.plan().acts.is_empty());
+    assert_eq!(s.gate.questions[&Topic::DeletedHere].files, 20);
+    s.scan[dir].stat.ino = 9_999;
+    s.scan.remove(inside);
+    for act in s.plan().acts {
+        let Act::Know { id, row } = act else { panic!("{act:?}") };
+        s.rows.insert(id, *row);
+    }
+    let no = s.gate.questions[&Topic::DeletedHere].no;
+    assert!(s.gate.answer(no, Answer::Allow));
+    let deleted: BTreeSet<String> =
+        s.plan().acts.into_iter().filter_map(|a| if let Act::Delete { id, .. } = a { Some(id) } else { None }).collect();
+    assert_eq!(deleted, gone);
+    assert_eq!(s.gate.questions[&Topic::DeletedHere].ids.keys().collect::<Vec<_>>(), ["in"]);
 }

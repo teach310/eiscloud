@@ -62,12 +62,11 @@ fn numbers_and_conflicts() {
     }
     // 2026-12-29 14:03
     let at = 1_798_552_980_000;
-    assert_eq!(conflict("資料.txt", "ノート", at, |_| false), "資料（ノート の変更 12-29 14.03）.txt");
-    assert_eq!(conflict("資料.txt", "a/b:c", at, |_| false), "資料（a／b：c の変更 12-29 14.03）.txt");
-    let first = key("資料（ノート の変更 12-29 14.03）.txt");
-    assert_eq!(conflict("資料.txt", "ノート", at, |k| k == first), "資料（ノート の変更 12-29 14.03） (2).txt");
-    assert!(conflict("a", "x", 951_782_400_000, |_| false).contains("02-29"), "うるう日");
-    assert!(conflict("a", "x", 1_767_225_599_999, |_| false).contains("12-31 23.59"));
+    assert_eq!(conflict("資料.txt", at, |_| false), "資料（12-29 14.03 の変更）.txt");
+    let first = key("資料（12-29 14.03 の変更）.txt");
+    assert_eq!(conflict("資料.txt", at, |k| k == first), "資料（12-29 14.03 の変更） (2).txt");
+    assert!(conflict("a", 951_782_400_000, |_| false).contains("02-29"), "うるう日");
+    assert!(conflict("a", 1_767_225_599_999, |_| false).contains("12-31 23.59"));
 }
 
 #[test]
@@ -80,7 +79,7 @@ fn long_names_are_cut_on_disk_only() {
         assert_ne!(name, if os == Os::Windows { String::new() } else { on_disk(&long, os, "fedcba9876543210") });
     }
     assert!(fits(&numbered(&"い".repeat(85), |_| false), Os::Linux));
-    assert!(fits(&conflict(&"い".repeat(85), &"長".repeat(80), 0, |_| false), Os::Linux));
+    assert!(fits(&conflict(&"い".repeat(85), 0, |_| false), Os::Linux));
 }
 
 /// 全部の文字で、もう一度かけても変わらない

@@ -26,7 +26,7 @@ pub struct Node {
     pub place: i64,
     /// 中身の番号。中身を変えるたびに増やす
     pub content: i64,
-    /// 前の中身の印（[`mark`]）。新しい順に [`PAST`] 個まで。
+    /// 前の中身の印（[`mark`]）。新しい順に [`PAST`] 個まで（[`next_past`]）。
     /// 番号だけでは、続けて2回直したものと、別の端末が知らずに直したものを、区別できない
     pub past: Vec<String>,
     /// はじめて足した時刻。同じ名前になったら、早いほうが名前を持つ
@@ -147,6 +147,9 @@ pub fn order(mine: Turn, other: Turn) -> Order {
         Order::Newer
     } else if came_from(mine, other) {
         Order::Older
+    } else if mine.past.iter().any(|m| other.past.contains(m)) {
+        // 同じ中身から分かれている。印が埋まっていても、分からなくはない
+        Order::Apart
     } else if mine.past.len().max(other.past.len()) >= PAST {
         Order::Unknown
     } else {
@@ -161,9 +164,16 @@ fn came_from(new: Turn, old: Turn) -> bool {
     new.past.iter().zip(1..).any(|(m, back)| *m == want && old.content <= new.content - back)
 }
 
-/// 前の中身を直したときの、次の `past`
-pub fn next_past(before: Turn) -> Vec<String> {
+/// 前の中身を直したときの、次の `past`。`again` は、前の中身と、その1つ前の中身の両方を、この端末で直したか。
+///
+/// いっぱいになったら、続けて直した自分の分から捨て、ほかの端末が直した中身の印を残す。続けて何回保存しても、
+/// その前に直した端末は、自分の中身を見たうえで直されたと分かり、いらない写しを作らない。
+/// 間を抜いても、何番目にあるかから出る番号の上限は、ゆるくなるだけで、間違いにはならない
+pub fn next_past(before: Turn, again: bool) -> Vec<String> {
     let mut past = vec![mark(before.hash)];
-    past.extend(before.past.iter().take(PAST - 1).cloned());
+    past.extend(before.past.iter().cloned());
+    if past.len() > PAST {
+        past.remove(if again { 1 } else { PAST });
+    }
     past
 }

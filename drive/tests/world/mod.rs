@@ -4,7 +4,7 @@
 //! 消した件への書き込みは残る、負けた版は履歴に残る。
 #![allow(dead_code)]
 
-use eisdrive::gate::{Gate, Limits, Topic};
+use eisdrive::gate::{Answer, Gate, Limits, Topic};
 use eisdrive::name::{Os, key, normal};
 use eisdrive::node::Kind;
 use eisdrive::plan::{Act, Before, Body, Input, Moving, Plan, Settings, plan};
@@ -162,12 +162,18 @@ pub struct Version {
 #[derive(Clone, Debug)]
 pub enum Op {
     Put(Id, Version),
-    Delete(Id, i64, i64),
+    /// 件、この削除の番号、消す版
+    Delete(Id, String, i64),
 }
 
 #[derive(Default)]
 pub struct Cloud {
     pub items: BTreeMap<Id, Option<Version>>,
+    /// 消した印：削除の番号と、消した版
+    pub tombs: BTreeMap<Id, (String, i64)>,
+    pub gone: HashSet<String>,
+    /// 本人が、どこかの端末で「消してよい」と答えた削除の番号
+    pub approved: HashSet<String>,
     pub done: HashSet<i64>,
     pub history: HashSet<Hash>,
     pub uploads: usize,
@@ -203,9 +209,10 @@ impl Cloud {
                 }
             }
             Op::Delete(id, uid, seen) => {
-                if self.done.insert(*uid) && self.items.get(id).cloned().flatten().is_some_and(|v| v.uid == *seen) {
+                if self.gone.insert(uid.clone()) && self.items.get(id).cloned().flatten().is_some_and(|v| v.uid == *seen) {
                     self.buried.extend(self.covered.get(seen).into_iter().flatten());
                     self.items.insert(id.clone(), None);
+                    self.tombs.insert(id.clone(), (uid.clone(), *seen));
                 }
             }
         }
@@ -218,17 +225,19 @@ pub struct Device {
     pub gate: Gate,
     pub settings: Settings,
     pub view: BTreeMap<Id, Option<Version>>,
+    pub tombs: BTreeMap<Id, (String, i64)>,
+    /// 本人が「消してよい」と答えたもの：件と、見せた版の印（プログラムの記録とは別に、試験が持つ）
+    pub said: HashSet<(Topic, Id, Option<String>)>,
     pub queue: Vec<Op>,
     pub skew: i64,
     pub bin: Vec<u64>,
     pub ready: bool,
 }
 
-pub fn settings(os: Os, device: &str) -> Settings {
+pub fn settings(os: Os) -> Settings {
     Settings {
         place: Place { os, root: 20, path: 1000 },
         limits: Limits::default(),
-        device: device.into(),
         offset: 0,
         most: None,
         large: 20 << 20,
@@ -237,13 +246,15 @@ pub fn settings(os: Os, device: &str) -> Settings {
 }
 
 impl Device {
-    pub fn new(os: Os, name: &str) -> Device {
+    pub fn new(os: Os) -> Device {
         Device {
             fs: Fs { loose: os != Os::Linux, ..Fs::default() },
             rows: Rows::new(),
             gate: Gate::default(),
-            settings: settings(os, name),
+            settings: settings(os),
             view: BTreeMap::new(),
+            tombs: BTreeMap::new(),
+            said: HashSet::new(),
             queue: Vec::new(),
             skew: 0,
             bin: Vec::new(),
@@ -252,14 +263,24 @@ impl Device {
     }
     pub fn server(&self) -> Server {
         let mut all: BTreeMap<&Id, (Option<&Version>, bool)> = self.view.iter().map(|(id, v)| (id, (v.as_ref(), false))).collect();
+        let mut tombs = self.tombs.clone();
         for op in &self.queue {
             match op {
                 Op::Put(id, v) => all.insert(id, (Some(v), true)),
-                Op::Delete(id, ..) => all.insert(id, (None, true)),
+                Op::Delete(id, uid, was) => {
+                    tombs.insert(id.clone(), (uid.clone(), *was));
+                    all.insert(id, (None, true))
+                }
             };
         }
         all.into_iter()
-            .map(|(id, (v, pending))| (id.clone(), v.map_or(There::Gone, |v| There::live(&v.data, v.blob.clone(), false, v.uid, pending))))
+            .map(|(id, (v, pending))| {
+                let there = match v {
+                    Some(v) => There::live(&v.data, v.blob.clone(), false, v.uid.to_string(), pending),
+                    None => There::gone(&tombs[id].0, Some(&tombs[id].1.to_string())),
+                };
+                (id.clone(), there)
+            })
             .collect()
     }
     fn current(&self, id: &Id) -> Option<Version> {
@@ -277,7 +298,7 @@ impl Device {
         }
         if lost.is_none() {
             self.queue.clear();
-            self.view = cloud.items.clone();
+            (self.view, self.tombs) = (cloud.items.clone(), cloud.tombs.clone());
             self.ready = true;
         }
     }
@@ -293,6 +314,7 @@ impl Device {
     }
     /// 一覧のとおりにする。`stop` 番目をしたところで落ちる（`Put` は控えを先に、ほかはあとに書くので、間で落ちると、片方だけになる）
     pub fn act(&mut self, plan: &Plan, inos: &[u64], scan: &Scan, cloud: &mut Cloud, now: i64, stop: Option<usize>) {
+        self.asked(plan, cloud);
         let clock = now + self.skew;
         let mut dirs: HashMap<Id, u64> = plan
             .item
@@ -335,7 +357,7 @@ impl Device {
                 }
                 Act::Put { id, node, body, ver, row } => {
                     let current = self.current(id);
-                    if current.as_ref().map(|v| v.uid) != *ver {
+                    if current.as_ref().map(|v| v.uid.to_string()) != *ver {
                         continue;
                     }
                     let mut blob = match body {
@@ -382,10 +404,17 @@ impl Device {
                         self.rows.insert(id.clone(), row);
                     }
                 }
-                Act::Delete { id, ver } => {
-                    if self.current(id).map(|v| v.uid) == Some(*ver) {
-                        cloud.uid += 1;
-                        self.queue.push(Op::Delete(id.clone(), cloud.uid, *ver));
+                Act::Agree { id, data } => {
+                    cloud.uid += 1;
+                    let version = Version { data: data.clone(), blob: None, uid: cloud.uid, stamp: clock, base: None };
+                    self.queue.push(Op::Put(id.clone(), version));
+                }
+                Act::Delete { id, ver, mark } => {
+                    if self.current(id).map(|v| v.uid.to_string()).as_ref() == Some(ver) {
+                        if self.said.contains(&(Topic::DeletedHere, id.clone(), Some(ver.clone()))) {
+                            cloud.approved.insert(mark.clone());
+                        }
+                        self.queue.push(Op::Delete(id.clone(), mark.clone(), ver.parse().unwrap()));
                         if !crash {
                             self.rows.remove(id);
                         }
@@ -509,6 +538,33 @@ impl Device {
         }
         assert!(self.fs.files.values().all(|f| f.up != PARK), "仮の場所に残った");
     }
+    /// 答えのない分が、多く消えたのに、聞かずにゴミ箱へ行くことはない。プログラムの数え方とは別に、ここで数える
+    fn asked(&self, plan: &Plan, cloud: &Cloud) {
+        let server = self.server();
+        let file = |id: &&Id| self.rows.get(*id).is_some_and(|r| r.node.kind == Kind::File);
+        let (mut open, mut done) = (0, 0);
+        for id in plan.acts.iter().filter_map(|a| if let Act::Trash { all, .. } = a { Some(all) } else { None }).flatten().filter(file) {
+            match server.get(id) {
+                Some(There::Gone(Some(mark))) if cloud.approved.contains(mark.split('.').next().unwrap()) => done += 1,
+                Some(There::Gone(_)) => open += 1,
+                _ => {}
+            }
+        }
+        let total = self.rows.values().filter(|r| r.node.kind == Kind::File).count() - done;
+        let l = &self.settings.limits;
+        assert!(open < l.files && (open < l.few || open * l.part < total), "聞かずに {open} 個をゴミ箱へ移そうとした（全体 {total}）");
+    }
+    /// 出ている質問に答える。質問がなければ false
+    pub fn say(&mut self, cloud: &mut Cloud, no: u64, answer: Answer) -> bool {
+        let Some(q) = self.gate.questions.values().find(|q| q.no == no).cloned() else { return false };
+        if answer == Answer::Allow {
+            self.said.extend(q.ids.iter().map(|(id, mark)| (q.topic, id.clone(), mark.clone())));
+            if q.topic == Topic::DeletedThere {
+                cloud.approved.extend(q.ids.values().flatten().map(|m| m.split('.').next().unwrap().to_string()));
+            }
+        }
+        self.gate.answer(no, answer)
+    }
     /// 同期して、考えて、する
     pub fn step(&mut self, cloud: &mut Cloud, now: i64, rng: &mut Rng) -> Plan {
         self.sync(cloud, None);
@@ -545,11 +601,11 @@ pub fn settle(devices: &mut [Device], cloud: &mut Cloud, now: &mut i64, rng: &mu
             log.push(format!("  {i}: {:?}", acts.iter().map(short).collect::<Vec<_>>()));
             for topic in [Topic::DeletedHere, Topic::DeletedThere, Topic::ChangedHere] {
                 if let Some(no) = d.gate.questions.get(&topic).map(|q| q.no) {
-                    d.gate.answer(no, eisdrive::gate::Answer::Allow);
+                    d.say(cloud, no, Answer::Allow);
                     any = true;
                 }
             }
-            any |= !d.queue.is_empty();
+            any |= !d.queue.is_empty() || d.gate.holding.is_some();
         }
         quiet = if any { 0 } else { quiet + 1 };
         if quiet == 2 {
@@ -574,6 +630,7 @@ pub fn short(act: &Act) -> String {
                 node.content
             )
         }
+        Act::Agree { .. } => "答えを伝える".into(),
         Act::Delete { id, .. } => format!("消す {}", &id[..4]),
         Act::Make { id, row } => format!("置く {} {} {}", &id[..4], row.spot.name, t(&row.blob)),
         Act::Replace { id, row, .. } => format!("替える {} {}", &id[..4], t(&row.blob)),

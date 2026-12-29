@@ -20,14 +20,16 @@ pub struct Limits {
     pub changed: usize,
     /// 消えたのに気づいてから、送るまで待つ
     pub wait: i64,
+    /// ほかの端末で多く消えたのに気づいてから、質問を出すまで、答えが届くのを待つ
+    pub hold: i64,
 }
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { window: 3_600_000, files: 100, few: 10, part: 4, bytes: 5 << 30, changed: 50, wait: 30_000 }
+        Limits { window: 3_600_000, files: 100, few: 10, part: 4, bytes: 5 << 30, changed: 50, wait: 30_000, hold: 120_000 }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Topic {
     /// この端末のフォルダから、多く消えた
     DeletedHere,
@@ -43,7 +45,8 @@ pub struct Question {
     pub no: u64,
     pub topic: Topic,
     pub at: i64,
-    pub ids: BTreeSet<Id>,
+    /// 画面に出した分の全部と、その版（[`Subject::mark`]）。答えは、これだけに効く
+    pub ids: BTreeMap<Id, Option<String>>,
     pub files: usize,
     pub bytes: u64,
     /// 道の例。10 まで
@@ -63,6 +66,12 @@ pub enum Answer {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Subject {
     pub id: Id,
+    /// どの版の、どの削除か。答えたあとに変わったら、答えは効かない。分からなければ None
+    pub mark: Option<String>,
+    /// ほかの端末で、もう「消してよい」と答えてある
+    pub agreed: bool,
+    /// 数によらず聞く
+    pub must: bool,
     pub file: bool,
     pub bytes: u64,
     pub path: String,
@@ -72,12 +81,16 @@ pub struct Subject {
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct Gate {
     pub questions: BTreeMap<Topic, Question>,
-    pub answers: BTreeMap<(Topic, Id), Answer>,
+    pub answers: BTreeMap<(Topic, Id), (Option<String>, Answer)>,
     /// 聞かずに通した分（時刻、大きさ）
     pub passed: BTreeMap<(Topic, Id), (i64, u64)>,
     /// はじめて気づいた時刻
     pub since: BTreeMap<(Topic, Id), i64>,
     pub last: u64,
+    /// ほかの端末で多く消えたのに気づいた時刻。質問を出すまで
+    pub holding: Option<i64>,
+    /// ほかの端末で消えた分への「消してよい」で、まだ伝えていないもの
+    pub owed: BTreeSet<String>,
 }
 
 impl Gate {
@@ -85,56 +98,82 @@ impl Gate {
     pub fn answer(&mut self, no: u64, answer: Answer) -> bool {
         let Some(topic) = self.questions.values().find(|q| q.no == no).map(|q| q.topic) else { return false };
         let question = self.questions.remove(&topic).expect("いま見つけた");
-        self.answers.extend(question.ids.into_iter().map(|id| ((topic, id), answer)));
+        if (topic, answer) == (Topic::DeletedThere, Answer::Allow) {
+            self.owed.extend(question.ids.values().flatten().cloned());
+        }
+        self.answers.extend(question.ids.into_iter().map(|(id, mark)| ((topic, id), (mark, answer))));
         true
     }
-    pub fn restores(&self, topic: Topic, id: &Id) -> bool {
-        self.answers.get(&(topic, id.clone())) == Some(&Answer::Restore)
+    fn answered(&self, topic: Topic, id: &Id, mark: &Option<String>) -> Option<Answer> {
+        // 答えたときと違う版か、消し直したものには、効かない
+        self.answers.get(&(topic, id.clone())).filter(|(m, _)| m == mark).map(|(_, a)| *a)
+    }
+    pub fn restores(&self, topic: Topic, id: &Id, mark: &Option<String>) -> bool {
+        self.answered(topic, id, mark) == Some(Answer::Restore)
+    }
+    pub fn allows(&self, topic: Topic, id: &Id, mark: &Option<String>) -> bool {
+        self.answered(topic, id, mark) == Some(Answer::Allow)
     }
     /// しようとしていること全部を渡すと、してよいものを返す。`total` は、いまあるファイルの数
     pub fn weigh(&mut self, topic: Topic, now: i64, limits: &Limits, subjects: &[Subject], total: usize) -> BTreeSet<Id> {
-        let current: BTreeSet<&Id> = subjects.iter().map(|s| &s.id).collect();
+        let current: BTreeMap<&Id, &Option<String>> = subjects.iter().map(|s| (&s.id, &s.mark)).collect();
         // もう当てはまらないものの答えは、使い回さない
-        self.answers.retain(|(t, id), _| *t != topic || current.contains(id));
-        self.since.retain(|(t, id), _| *t != topic || current.contains(id));
+        self.answers.retain(|(t, id), (mark, _)| *t != topic || current.get(id).is_some_and(|m| *m == mark));
+        self.since.retain(|(t, id), _| *t != topic || current.contains_key(id));
         self.passed.retain(|(t, _), (at, _)| *t != topic || (now - *at).abs() < limits.window);
         for s in subjects {
             self.since.entry((topic, s.id.clone())).or_insert(now);
         }
-        if self.questions.get(&topic).is_some_and(|q| !q.ids.iter().any(|id| current.contains(id))) {
+        let agreed: BTreeSet<&Id> = subjects.iter().filter(|s| s.agreed).map(|s| &s.id).collect();
+        // ほかの端末で答えた分があれば、出している質問はやめて、残りで決め直す。画面の数と、答えが効く数を、いつも同じにする
+        if self.questions.get(&topic).is_some_and(|q| {
+            !q.ids.iter().any(|(id, mark)| current.get(id).is_some_and(|m| *m == mark)) || q.ids.keys().any(|id| agreed.contains(id))
+        }) {
             self.questions.remove(&topic);
         }
 
-        let answered = |id: &Id| self.answers.contains_key(&(topic, id.clone()));
-        let open: Vec<&Subject> = subjects.iter().filter(|s| !answered(&s.id)).collect();
+        // 答えの済んだ分は、数にも、全体にも入れない
+        let settled = |s: &Subject| s.agreed || self.answered(topic, &s.id, &s.mark).is_some();
+        let open: Vec<&Subject> = subjects.iter().filter(|s| !settled(s)).collect();
         let before: Vec<u64> =
-            self.passed.iter().filter(|((t, id), _)| *t == topic && !current.contains(id)).map(|(_, (_, bytes))| *bytes).collect();
+            self.passed.iter().filter(|((t, id), _)| *t == topic && !current.contains_key(id)).map(|(_, (_, bytes))| *bytes).collect();
         let files = before.len() + open.iter().filter(|s| s.file).count();
         let bytes = before.iter().sum::<u64>() + open.iter().map(|s| s.bytes).sum::<u64>();
+        let total = total.saturating_sub(subjects.iter().filter(|s| s.file && settled(s)).count());
         let total = total + if topic == Topic::ChangedHere { 0 } else { before.len() };
         let many = match topic {
             Topic::ChangedHere => files >= limits.changed && files * 2 >= total,
             _ => files >= limits.files || files >= limits.few && files * limits.part >= total || bytes >= limits.bytes,
         };
-        if many && !open.is_empty() && !self.questions.contains_key(&topic) {
+        let many = (many || open.iter().any(|s| s.must)) && !open.is_empty() && !self.questions.contains_key(&topic);
+        // ほかの端末の答えが、少し遅れて届くことがある。待つ間も、止めたまま。質問は、出すときの一覧で作る
+        let holding = many && topic == Topic::DeletedThere && {
+            let start = *self.holding.get_or_insert(now);
+            (now - start).abs() < limits.hold
+        };
+        if topic == Topic::DeletedThere && !holding {
+            self.holding = None;
+        }
+        if many && !holding {
             self.last += 1;
             let question = ask(self.last, topic, now, &open);
             self.questions.insert(topic, question);
         }
-        let asking = self.questions.contains_key(&topic);
+        let asking = holding || self.questions.contains_key(&topic);
 
         let wait = if topic == Topic::DeletedHere { limits.wait } else { 0 };
         let mut pass = BTreeSet::new();
         for s in subjects {
             let at = (topic, s.id.clone());
-            let ok = match self.answers.get(&at) {
+            let answer = if s.agreed { Some(Answer::Allow) } else { self.answered(topic, &s.id, &s.mark) };
+            let ok = match answer {
                 Some(Answer::Allow) => true,
                 Some(Answer::Restore) => false,
                 // 時計が戻っても、待ちすぎない
                 None => !asking && (now - self.since[&at]).abs() >= wait,
             };
             if ok {
-                if s.file && !self.answers.contains_key(&at) {
+                if s.file && answer.is_none() {
                     self.passed.entry(at).or_insert((now, s.bytes));
                 }
                 pass.insert(s.id.clone());
@@ -153,7 +192,7 @@ fn ask(no: u64, topic: Topic, at: i64, subjects: &[&Subject]) -> Question {
         no,
         topic,
         at,
-        ids: subjects.iter().map(|s| s.id.clone()).collect(),
+        ids: subjects.iter().map(|s| (s.id.clone(), s.mark.clone())).collect(),
         files: subjects.iter().filter(|s| s.file).count(),
         bytes: subjects.iter().map(|s| s.bytes).sum(),
         examples: subjects.iter().filter(|s| s.file).take(10).map(|s| s.path.clone()).collect(),

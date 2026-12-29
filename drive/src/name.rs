@@ -169,17 +169,27 @@ fn shorten(stem: &str, tail: &str, os: Os) -> String {
 
 /// `名前 (2).txt`。`taken` に入っていない、いちばん小さい数にする
 pub fn numbered(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    numbered_from(name, &mut 2, taken)
+}
+/// `next` から探し、次に見る数を入れる。同じ名前が何千も並んでも、毎回はじめから数えない
+pub fn numbered_from(name: &str, next: &mut u32, taken: impl Fn(&str) -> bool) -> String {
     let (stem, ext) = split(name);
-    (2u32..).map(|n| shorten(stem, &format!(" ({n}){ext}"), Os::Linux)).find(|s| !taken(&key(s))).expect("数は尽きない")
+    loop {
+        let new = shorten(stem, &format!(" ({next}){ext}"), Os::Linux);
+        *next += 1;
+        if !taken(&key(&new)) {
+            return new;
+        }
+    }
 }
 
-/// 両方で直したとき、フォルダのほうに付ける名前。`資料（ノート の変更 12-29 14.03）.txt`
-pub fn conflict(name: &str, device: &str, local_ms: i64, taken: impl Fn(&str) -> bool) -> String {
+/// 両方で直したとき、フォルダのほうに付ける名前。`資料（12-29 14.03 の変更）.txt`。
+/// `local_ms` は、名前を付ける端末の時計とタイムゾーンでの時刻。付けた名前は件の名前になり、ほかの端末は付け直さない
+pub fn conflict(name: &str, local_ms: i64, taken: impl Fn(&str) -> bool) -> String {
     let (stem, ext) = split(name);
     let (month, day) = month_day(local_ms.div_euclid(86_400_000));
     let minute = local_ms.rem_euclid(86_400_000) / 60_000;
-    let device: String = windows(&normal(device)).chars().take(30).collect();
-    let tail = format!("（{device} の変更 {month:02}-{day:02} {:02}.{:02}）{ext}", minute / 60, minute % 60);
+    let tail = format!("（{month:02}-{day:02} {:02}.{:02} の変更）{ext}", minute / 60, minute % 60);
     let made = shorten(stem, &tail, Os::Linux);
     if taken(&key(&made)) { numbered(&made, taken) } else { made }
 }

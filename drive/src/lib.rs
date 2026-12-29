@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod consent;
 pub mod gate;
 /// サーバーと同じ読み書き。写しを作らず、同じファイルを読む
 #[path = "../../server/src/json.rs"]

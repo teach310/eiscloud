@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 /// そろえるフォルダ。`.eisdrive/` の外のものを消す口は、ない
 pub trait Disk {
     fn root(&self) -> io::Result<Root>;
-    /// リンクはたどらない。読めない所は、`unread` にして続ける
+    /// リンクはたどらない。読めない所は、`unread` にして続ける。
+    /// 中のフォルダのディスクの番号が、そろえるフォルダと違えば、それも `unread` にする（中に別のディスクをつないである）
     fn scan(&self) -> io::Result<Scan>;
     /// 読む前とあとで姿が違えば None
     fn hash(&self, path: &Path) -> io::Result<Option<(Hash, Stat)>>;
@@ -32,6 +33,7 @@ pub trait Bin {
 
 /// 本人に聞く口。画面は、開き直しても同じ質問を出せるように、いつでも `show` し直せる
 pub trait Ask {
+    /// 画面に出す数は、質問の `ids` と同じにする。番号が替わったら、出し直す（前の番号への答えは、効かない）
     fn show(&self, questions: &[&Question]);
     /// 届いた答え。質問の番号と一緒に
     fn answers(&self) -> Vec<(u64, Answer)>;

@@ -15,9 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub struct Settings {
     pub place: Place,
     pub limits: Limits,
-    /// ぶつかったときの名前に付ける、この端末の呼び名
-    pub device: String,
-    /// この端末の時刻と UTC の差（ミリ秒）
+    /// この端末の時刻と UTC の差（ミリ秒）。両方を残すときの名前は、この端末の日時で付ける
     pub offset: i64,
     /// 件の数の上限（フォルダも数える）。「自分だけ」には付けない
     pub most: Option<usize>,
@@ -44,9 +42,12 @@ pub enum Act {
     /// 件を書く。`ver` は、比べたときの版（なければ、件がないか、消えている）。違っていたら書かず、もう一度決める。
     /// 控えを先に `row` にしてから書く（送ったら、ファイルの ID を入れる）。間で落ちると、次に、届いていない分として書き直す。
     /// 逆の順だと、自分が書いたものを、ほかの端末のものと取り違える
-    Put { id: Id, node: Node, body: Body, ver: Option<i64>, row: Option<Box<Row>> },
+    Put { id: Id, node: Node, body: Body, ver: Option<String>, row: Option<Box<Row>> },
     /// 件を消す。`ver` が違っていたら、消さない。書けたら、控えの行を消す
-    Delete { id: Id, ver: i64 },
+    /// `mark` は、この削除の番号に使う（サーバーの消した印の `ver` になる）
+    Delete { id: Id, ver: String, mark: String },
+    /// 「消してよい」の答えの件を足す。同じ一覧の `Delete` より先に送信待ちへ入れる。断られたら捨てる（ほかの端末が聞くだけ）
+    Agree { id: Id, data: String },
     /// フォルダに置く。置いたら、控えを `row` にする（`stat` と `seen` は、置いたものに合わせる）
     Make { id: Id, row: Box<Row> },
     /// 中身を入れ替える。`old` と違っていたら、しない。
@@ -93,6 +94,10 @@ pub enum Note {
     NoBody(Id),
     /// ほかの端末と直し合いになったので、やめた
     Fighting(Id),
+    /// 入れるフォルダの件が読めないので、中のものを置けない
+    Unreadable(Id),
+    /// 番号が上限に来ていて、書くと、どの端末でも読めなくなる
+    Spent(Id),
     /// サーバーの姿から、件が見えなくなった
     Vanished(Id),
 }
@@ -151,6 +156,9 @@ struct Maker<'a, 'f> {
     inside: HashMap<Option<usize>, Vec<usize>>,
     /// 預けてある中身
     stored: HashMap<Hash, &'a str>,
+    /// フォルダとサーバーにある名前。使うときに作る
+    used_here: HashMap<Option<usize>, HashSet<String>>,
+    used_there: Option<HashMap<Option<Id>, HashSet<String>>>,
     /// この回で、名前が決まったもの（フォルダごと）
     taken: HashMap<Option<Id>, HashSet<String>>,
     /// フォルダにあるか、この回で置くフォルダ
@@ -159,13 +167,15 @@ struct Maker<'a, 'f> {
     /// 行き先のフォルダがまだないので、動かせないもの
     stuck: HashMap<usize, (Id, Box<Row>)>,
     sends: Vec<(Subject, usize, Act)>,
-    deletes: BTreeMap<Id, i64>,
+    deletes: BTreeMap<Id, String>,
     trash: BTreeMap<Id, usize>,
     /// 消えたフォルダを、作り直す
     revive: BTreeSet<Id>,
+    /// どれかの端末で「消してよい」と答えてある印
+    agreed: HashSet<&'a str>,
 }
 
-/// `fresh` は、新しい件の ID を作る
+/// `fresh` は、新しい件の ID と、削除の番号を作る。どちらも、同期の部品と同じ、使い回さない乱数
 pub fn plan(input: &Input, gate: &mut Gate, fresh: &mut dyn FnMut() -> Id) -> Plan {
     let seen = find(input.rows, input.scan);
     let known = |id: &Id| input.rows.get(id).is_some_and(|r| r.node.kind == Kind::Dir);
@@ -180,6 +190,8 @@ pub fn plan(input: &Input, gate: &mut Gate, fresh: &mut dyn FnMut() -> Id) -> Pl
             stored.entry(blob.hash).or_insert(blob.file.as_str());
         }
     }
+    let agreed = input.server.values().filter_map(|t| if let There::Consent(c, _) = t { Some(c) } else { None });
+    let agreed = agreed.flat_map(|c| c.marks.iter().map(String::as_str)).collect();
     let item = seen.item.iter().map(|id| id.cloned()).collect();
     let mut m = Maker {
         i: input,
@@ -192,6 +204,8 @@ pub fn plan(input: &Input, gate: &mut Gate, fresh: &mut dyn FnMut() -> Id) -> Pl
         item,
         inside,
         stored,
+        used_here: HashMap::new(),
+        used_there: None,
         taken: HashMap::new(),
         ready: HashSet::new(),
         moves: Vec::new(),
@@ -200,6 +214,7 @@ pub fn plan(input: &Input, gate: &mut Gate, fresh: &mut dyn FnMut() -> Id) -> Pl
         deletes: BTreeMap::new(),
         trash: BTreeMap::new(),
         revive: BTreeSet::new(),
+        agreed,
     };
     m.acts.extend(m.seen.read.iter().map(|&entry| Act::Read { entry }));
     m.revive = m.tree.revive.clone();
@@ -213,6 +228,8 @@ pub fn plan(input: &Input, gate: &mut Gate, fresh: &mut dyn FnMut() -> Id) -> Pl
     m.makes();
     m.deletes();
     m.trash();
+    m.answers();
+    m.readable();
     Plan { acts: m.acts, item: m.item, notes: m.notes }
 }
 
@@ -274,9 +291,23 @@ impl<'a> Maker<'a, '_> {
     fn is_taken(&mut self, entry: usize, name: &str) -> bool {
         let parent = self.parent(entry).flatten();
         let up = self.i.scan[entry].up;
-        let on_disk = self.inside.get(&up).into_iter().flatten().any(|&e| self.i.scan[e].name.as_ref().is_some_and(|n| key(n) == name));
-        let there = self.tree.want.iter().any(|(id, w)| w.parent == parent && self.live(id).is_some_and(|l| key(&l.node.name) == name));
-        on_disk || there || self.taken.get(&parent).is_some_and(|t| t.contains(name))
+        let (scan, inside, server) = (self.i.scan, &self.inside, self.i.server);
+        let here = self
+            .used_here
+            .entry(up)
+            .or_insert_with(|| inside.get(&up).into_iter().flatten().filter_map(|&e| scan[e].name.as_deref()).map(key).collect());
+        let there = self.used_there.get_or_insert_with(|| {
+            let mut out: HashMap<Option<Id>, HashSet<String>> = HashMap::new();
+            for (id, want) in &self.tree.want {
+                if let Some(live) = server.get(id).and_then(There::as_live) {
+                    out.entry(want.parent.clone()).or_default().insert(key(&live.node.name));
+                }
+            }
+            out
+        });
+        here.contains(name)
+            || there.get(&parent).is_some_and(|t| t.contains(name))
+            || self.taken.get(&parent).is_some_and(|t| t.contains(name))
     }
     fn aside(&mut self, id: Option<Id>, entry: usize) {
         if self.i.scan[entry].locked {
@@ -286,7 +317,7 @@ impl<'a> Maker<'a, '_> {
         let name = normal(self.i.scan[entry].name.as_deref().unwrap_or_default());
         let mut used = HashSet::new();
         let new = loop {
-            let new = conflict(&name, &s.device, self.i.now + s.offset, |k| used.contains(k));
+            let new = conflict(&name, self.i.now + s.offset, |k| used.contains(k));
             let k = key(&new);
             if !self.is_taken(entry, &k) {
                 break new;
@@ -308,7 +339,7 @@ impl<'a> Maker<'a, '_> {
             }
         }
         let slots: HashMap<(Option<Id>, String), Id> = slots.into_iter().map(|((p, k), id)| ((p.cloned(), k), id.clone())).collect();
-        let mut count = self.i.server.values().filter(|t| !matches!(t, There::Gone)).count();
+        let mut count = self.i.server.values().filter(|t| !matches!(t, There::Gone(_) | There::Consent(..))).count();
         let most = self.i.settings.most.unwrap_or(usize::MAX);
         if count >= most / 10 * 9 {
             self.notes.insert(Note::Nearly);
@@ -379,13 +410,14 @@ impl<'a> Maker<'a, '_> {
                 blob,
                 spot: self.spot(e, parent.clone()),
                 mine: true,
+                again: false,
                 confirmed: false,
                 sent_at: self.i.now,
                 fixes: (0, 0),
             };
             self.item[e] = Some(id.clone());
             // 消えたフォルダに足したなら、フォルダを作り直す
-            if let Some(p) = parent.filter(|p| matches!(self.i.server.get(p), Some(There::Gone))) {
+            if let Some(p) = parent.filter(|p| matches!(self.i.server.get(p), Some(There::Gone(_)))) {
                 self.revive.insert(p);
             }
             self.acts.push(Act::Put { id, node, body, ver: None, row: Some(boxed(row)) });
@@ -408,23 +440,24 @@ impl<'a> Maker<'a, '_> {
                 self.ready.insert(id.clone());
             }
             match (self.i.server.get(id), here) {
-                (Some(There::Strange), _) | (_, Here::Hidden) => {}
+                (Some(There::Strange | There::Consent(..)), _) | (_, Here::Hidden) => {}
                 (_, Here::At { look: Look::Wait, .. }) => {}
                 (None, Here::At { entry, .. }) if !row.confirmed => self.put_again(id, row, entry),
                 (None, Here::Absent) if !row.confirmed => self.acts.push(Act::Forget { id: id.clone() }),
                 (None, _) => drop(self.notes.insert(Note::Vanished(id.clone()))),
-                (Some(There::Gone), Here::Absent) => {
+                (Some(There::Gone(_)), Here::Absent) => {
                     if !self.tree.revive.contains(id) {
                         self.acts.push(Act::Forget { id: id.clone() });
                     }
                 }
-                (Some(There::Gone), Here::At { entry, moved, look }) => {
+                (Some(There::Gone(mark)), Here::At { entry, moved, look }) => {
+                    // 答えがあっても、この端末で直したものは残す
                     let kept = moved || look == Look::Changed || self.exec_changed(row, entry) || !row.confirmed;
-                    if row.node.kind == Kind::File && (kept || self.gate.restores(Topic::DeletedThere, id)) {
+                    if row.node.kind == Kind::File && (kept || self.gate.restores(Topic::DeletedThere, id, mark)) {
                         self.put_again(id, row, entry);
                     } else if row.node.kind == Kind::File {
                         self.trash.insert(id.clone(), entry);
-                    } else if kept || self.gate.restores(Topic::DeletedThere, id) {
+                    } else if kept || self.gate.restores(Topic::DeletedThere, id, mark) {
                         self.revive.insert(id.clone());
                     }
                 }
@@ -454,10 +487,10 @@ impl<'a> Maker<'a, '_> {
     fn absent(&mut self, id: &Id, row: &Row, live: &Live) {
         let (content, place) = Self::ahead(row, live);
         // 消していないほうを残す。行を消すと、次に置く
-        if content || place || live.missing || self.gate.restores(Topic::DeletedHere, id) {
+        if content || place || live.missing || self.gate.restores(Topic::DeletedHere, id, &Some(live.ver.clone())) {
             self.acts.push(Act::Forget { id: id.clone() });
         } else {
-            self.deletes.insert(id.clone(), live.ver);
+            self.deletes.insert(id.clone(), live.ver.clone());
         }
     }
     /// いまフォルダにある場所を、件の形に
@@ -481,6 +514,7 @@ impl<'a> Maker<'a, '_> {
         let mut seen = row.clone();
         if hash != row.blob.as_ref().map(|b| b.hash) || self.exec_changed(row, entry) {
             self.edit(&mut node, row, entry, row.node.content);
+            seen.again = if hash != row.blob.as_ref().map(|b| b.hash) { row.mine } else { row.again };
             (seen.mine, seen.sent_at) = (true, self.i.now);
         }
         let (body, blob) = self.body(entry, hash);
@@ -491,7 +525,7 @@ impl<'a> Maker<'a, '_> {
     fn edit(&self, node: &mut Node, row: &Row, entry: usize, most: i64) {
         let e = &self.i.scan[entry];
         if let Some(turn) = row.turn().filter(|t| e.hash.is_some_and(|h| h != *t.hash)) {
-            node.past = next_past(turn);
+            node.past = next_past(turn, row.mine && row.again);
             node.mtime = e.stat.mtime;
         }
         node.content = most.max(row.node.content) + 1;
@@ -500,6 +534,10 @@ impl<'a> Maker<'a, '_> {
 
     /// 3つともある
     fn both(&mut self, id: &Id, row: &Row, live: &Live, entry: usize, moved: bool, look: Look) {
+        if self.seen.emptied.contains(id) {
+            // 中のものをどうするか決まるまで、替わったことを控えに書かない。書くと、次から、ただ消えたように見える
+            return;
+        }
         let scanned = &self.i.scan[entry];
         let (newer_content, newer_place) = Self::ahead(row, live);
         let relation = match (row.turn(), live.turn()) {
@@ -512,7 +550,8 @@ impl<'a> Maker<'a, '_> {
         let met = local && live.blob.as_ref().is_some_and(|b| scanned.hash == Some(b.hash));
 
         // 両方で直した。フォルダのほうの名前を変えて、残す
-        let apart = relation == Order::Apart || relation == Order::Unknown && !row.confirmed;
+        // 間が空きすぎて分からないときも、中身を替えられるなら、届いたあとでも残す
+        let apart = relation == Order::Apart || relation == Order::Unknown && newer_content;
         if !met && (local && newer_content && relation != Order::Same || !local && apart && row.mine) {
             return self.aside(Some(id.clone()), entry);
         }
@@ -551,11 +590,11 @@ impl<'a> Maker<'a, '_> {
                 row_new.blob = live.blob.clone();
                 take(&mut row_new.node, &live.node);
                 // 送ったあと、控えに書く前に落ちたときも、ここに来る。自分が直したものとして扱う
-                row_new.mine = true;
+                (row_new.mine, row_new.again) = (true, false);
             } else if local || exec && !newer_content {
                 let wait = blob.size.max(scanned.stat.size) > self.i.settings.large
                     && (self.i.now - row.sent_at).abs() < self.i.settings.large_wait;
-                if wait || self.gate.restores(Topic::ChangedHere, id) {
+                if wait || self.gate.restores(Topic::ChangedHere, id, &None) {
                     if !wait {
                         // 送らないと答えた。フォルダのほうをゴミ箱へ移し、サーバーのものを置く
                         self.trash.insert(id.clone(), entry);
@@ -570,9 +609,18 @@ impl<'a> Maker<'a, '_> {
                 let (from, new) = self.body(entry, Some(hash));
                 body = from;
                 take(&mut row_new.node, &node);
+                row_new.again = if local { row.mine } else { row.again };
                 (row_new.blob, row_new.mine, row_new.sent_at) = (new, true, self.i.now);
                 if local {
-                    sending = Some(Subject { id: id.clone(), file: true, bytes: scanned.stat.size, path: self.path(entry) });
+                    sending = Some(Subject {
+                        id: id.clone(),
+                        mark: None,
+                        agreed: false,
+                        must: false,
+                        file: true,
+                        bytes: scanned.stat.size,
+                        path: self.path(entry),
+                    });
                 }
                 put = true;
             } else if relation == Order::Older || relation == Order::Unknown && !newer_content {
@@ -614,10 +662,10 @@ impl<'a> Maker<'a, '_> {
                 }
             }
             row_new.confirmed = false;
-            if let Some(p) = node.parent.as_ref().filter(|p| matches!(self.i.server.get(*p), Some(There::Gone))) {
+            if let Some(p) = node.parent.as_ref().filter(|p| matches!(self.i.server.get(*p), Some(There::Gone(_)))) {
                 self.revive.insert(p.clone());
             }
-            let act = Act::Put { id: id.clone(), node, body, ver: Some(live.ver), row: Some(boxed(row_new)) };
+            let act = Act::Put { id: id.clone(), node, body, ver: Some(live.ver.clone()), row: Some(boxed(row_new)) };
             match sending {
                 Some(subject) => self.sends.push((subject, entry, act)),
                 None => self.acts.push(act),
@@ -663,7 +711,7 @@ impl<'a> Maker<'a, '_> {
     fn gone_dirs(&mut self) {
         let mut dirs: Vec<(&Id, usize)> = Vec::new();
         for id in self.i.rows.keys() {
-            if let (Some(There::Gone), Here::At { entry, .. }) = (self.i.server.get(id), self.here(id))
+            if let (Some(There::Gone(_)), Here::At { entry, .. }) = (self.i.server.get(id), self.here(id))
                 && self.i.rows[id].node.kind == Kind::Dir
                 && !self.revive.contains(id)
             {
@@ -682,7 +730,7 @@ impl<'a> Maker<'a, '_> {
                         all = false;
                         // 中に、消えていないものがある
                         keep |= self.revive.contains(child)
-                            || matches!(self.i.server.get(child), None | Some(There::Gone))
+                            || matches!(self.i.server.get(child), None | Some(There::Gone(_)))
                                 && !self.i.rows.get(child).is_some_and(|r| r.confirmed);
                     }
                     None => {
@@ -712,7 +760,7 @@ impl<'a> Maker<'a, '_> {
             let mut node = live.node.clone();
             (node.name, node.place) = (name.clone(), node.place + 1);
             // 控えはそのまま。次に見たときに、サーバーが動かしたものとして、フォルダも動かす
-            out.push(Act::Put { id: id.clone(), node, body: Body::Keep, ver: Some(live.ver), row: None });
+            out.push(Act::Put { id: id.clone(), node, body: Body::Keep, ver: Some(live.ver.clone()), row: None });
         }
         self.acts.retain(|a| !matches!(a, Act::Know { id, .. } if self.tree.rename.contains_key(id) && self.i.rows.contains_key(id)));
         self.acts.extend(out);
@@ -721,6 +769,11 @@ impl<'a> Maker<'a, '_> {
     fn revives(&mut self) {
         let list = std::mem::take(&mut self.revive);
         for id in &list {
+            if matches!(self.i.server.get(id), Some(There::Strange | There::Consent(..))) {
+                // 読めない形なので、作り直せない。中のものは、置かずに待つ
+                self.notes.insert(Note::Unreadable(id.clone()));
+                continue;
+            }
             if self.live(id).is_some() || self.acts.iter().filter_map(put_id).any(|put| put == id) {
                 continue;
             }
@@ -762,7 +815,7 @@ impl<'a> Maker<'a, '_> {
             .trash
             .iter()
             .filter(|(id, _)| self.live(id).is_some())
-            .map(|(id, &e)| Subject { id: id.clone(), file: true, bytes: 0, path: self.path(e) })
+            .map(|(id, &e)| Subject { id: id.clone(), mark: None, agreed: false, must: false, file: true, bytes: 0, path: self.path(e) })
             .collect();
         let all: Vec<Subject> = subjects.into_iter().chain(changed_back).collect();
         let total = self.files();
@@ -808,7 +861,8 @@ impl<'a> Maker<'a, '_> {
                 // 消えるのを待っているフォルダと、同じ名前になる。隣に出してから、名前を変える。
                 // 中のものが、ここへ出てくるのを待っていることがあるので、ただ待つと止まる
                 if let Some(&e) = other
-                    && (self.holds(e, *entry) || self.item[e].as_ref().is_some_and(|id| matches!(self.i.server.get(id), Some(There::Gone))))
+                    && (self.holds(e, *entry)
+                        || self.item[e].as_ref().is_some_and(|id| matches!(self.i.server.get(id), Some(There::Gone(_)))))
                 {
                     let names: HashSet<String> = self
                         .inside
@@ -965,10 +1019,19 @@ impl<'a> Maker<'a, '_> {
 
         let subjects: Vec<Subject> = self
             .deletes
-            .keys()
-            .map(|id| {
+            .iter()
+            .map(|(id, ver)| {
                 let blob = &self.i.rows[id].blob;
-                Subject { id: id.clone(), file: blob.is_some(), bytes: blob.as_ref().map_or(0, |b| b.size), path: self.row_path(id) }
+                // 届いている答えは、使わない。ほかの端末が消した分への答えで、この端末でなくなったものには効かない
+                Subject {
+                    id: id.clone(),
+                    mark: Some(ver.clone()),
+                    agreed: false,
+                    must: blob.is_some() && self.emptied(id),
+                    file: blob.is_some(),
+                    bytes: blob.as_ref().map_or(0, |b| b.size),
+                    path: self.row_path(id),
+                }
             })
             .collect();
         let total = self.files();
@@ -984,11 +1047,58 @@ impl<'a> Maker<'a, '_> {
         let mut order: Vec<(usize, Id)> = pass.iter().map(|id| (self.row_depth(id), id.clone())).collect();
         order.sort_by(|a, b| b.cmp(a));
         let mut sent: HashSet<Id> = HashSet::new();
+        let (mut acts, mut marks) = (Vec::new(), Vec::new());
         for (_, id) in order {
             // 中から先に消す。途中まで届いた端末が、親だけがないと見て、作り直さないように
             if inside.get(&id).into_iter().flatten().all(|c| sent.contains(*c)) {
-                self.acts.push(Act::Delete { id: id.clone(), ver: self.deletes[&id] });
+                let (ver, mark) = (self.deletes[&id].clone(), (self.fresh)());
+                if self.gate.allows(Topic::DeletedHere, &id, &Some(ver.clone())) {
+                    marks.push(crate::consent::mark(&mark, &ver));
+                }
+                acts.push(Act::Delete { id: id.clone(), ver, mark });
                 sent.insert(id);
+            }
+        }
+        // 答えを先に送る。あとだと、消えたことだけが届いた端末が、聞いてしまう
+        self.agree(&marks);
+        self.acts.extend(acts);
+    }
+    /// 本人の「消してよい」を、ほかの端末に伝える
+    fn agree(&mut self, marks: &[String]) {
+        for some in marks.chunks(crate::consent::MOST) {
+            let id = (self.fresh)();
+            self.acts.push(Act::Agree { id, data: crate::consent::write(self.i.now, some) });
+        }
+    }
+    /// 自分で読めない形のものは、書かない
+    fn readable(&mut self) {
+        let notes = &mut self.notes;
+        self.acts.retain(|act| match act {
+            Act::Put { id, node, .. } if crate::node::read(&crate::node::write(node)).is_none() => {
+                notes.insert(Note::Spent(id.clone()));
+                false
+            }
+            _ => true,
+        });
+    }
+    /// 入っていたフォルダのどれかが、別の空のフォルダに替わっている
+    fn emptied(&self, id: &Id) -> bool {
+        let up = |id: &Id| self.i.rows.get(id).and_then(|r| r.spot.parent.as_ref());
+        std::iter::successors(up(id), |&id| up(id)).take(1000).any(|id| self.seen.emptied.contains(id))
+    }
+    /// ほかの端末で消えた分への答えを伝え、古い答えを片づける
+    fn answers(&mut self) {
+        // もう一度消し直された分や、ほかの端末が先に伝えた分は、いらない。伝えるのは1回だけ。届かなければ、ほかの端末が聞く
+        let owed = std::mem::take(&mut self.gate.owed);
+        let gone: HashSet<&str> = self.i.server.values().filter_map(|t| if let There::Gone(m) = t { m.as_deref() } else { None }).collect();
+        let marks: Vec<String> = owed.into_iter().filter(|m| gone.contains(m.as_str()) && !self.agreed.contains(m.as_str())).collect();
+        self.agree(&marks);
+        for (id, there) in self.i.server {
+            if let There::Consent(c, ver) = there
+                && c.at.is_some_and(|at| (self.i.now - at).abs() > crate::consent::KEEP)
+            {
+                let mark = (self.fresh)();
+                self.acts.push(Act::Delete { id: id.clone(), ver: ver.clone(), mark });
             }
         }
     }
@@ -1004,7 +1114,20 @@ impl<'a> Maker<'a, '_> {
             .filter(|(id, _)| self.live(id).is_none())
             .map(|(id, &e)| {
                 let blob = &self.i.rows[id].blob;
-                Subject { id: id.clone(), file: blob.is_some(), bytes: blob.as_ref().map_or(0, |b| b.size), path: self.path(e) }
+                let mark = match self.i.server.get(id) {
+                    Some(There::Gone(mark)) => mark.clone(),
+                    _ => None,
+                };
+                let agreed = mark.as_deref().is_some_and(|m| self.agreed.contains(m));
+                Subject {
+                    id: id.clone(),
+                    mark,
+                    agreed,
+                    must: false,
+                    file: blob.is_some(),
+                    bytes: blob.as_ref().map_or(0, |b| b.size),
+                    path: self.path(e),
+                }
             })
             .collect();
         let total = self.files();
@@ -1057,6 +1180,7 @@ fn placed(live: &Live) -> Row {
         blob: live.blob.clone(),
         spot: Spot { parent: None, name: String::new(), stat: Stat::default(), seen: 0 },
         mine: false,
+        again: false,
         confirmed: !live.pending,
         sent_at: 0,
         fixes: (0, 0),

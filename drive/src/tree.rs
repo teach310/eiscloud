@@ -4,7 +4,7 @@
 //! どの端末でも、同じ件からは同じ形になるようにする。
 
 use crate::Id;
-use crate::name::{Os, ignored, key, numbered, on_disk};
+use crate::name::{Os, ignored, key, numbered_from, on_disk};
 use crate::node::Kind;
 use crate::state::{Live, Server, There};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -72,7 +72,7 @@ pub fn resolve(server: &Server, known: impl Fn(&Id) -> bool, place: Place) -> Tr
                 Some(There::Live(d)) if d.node.kind == Kind::Dir => Up::In(Some(p)),
                 Some(There::Strange) => Up::Wait,
                 _ if id == LOST => Up::In(None),
-                Some(There::Gone) | None if known(p) => {
+                Some(There::Gone(_)) | None if known(p) => {
                     tree.revive.insert(p.clone());
                     Up::Wait
                 }
@@ -124,12 +124,13 @@ pub fn resolve(server: &Server, known: impl Fn(&Id) -> bool, place: Place) -> Tr
         let keys: Vec<String> = ids.iter().map(|id| key(&live[id].node.name)).collect();
         let mut taken: HashSet<String> = keys.iter().cloned().collect();
         let mut held: HashSet<&str> = HashSet::new();
+        let mut next: HashMap<&str, u32> = HashMap::new();
         for (id, k) in ids.into_iter().zip(&keys) {
             let node = &live[id].node;
             let name = on_disk(&node.name, place.os, id);
             let length = length + 1 + units(&name);
             let not = if !held.insert(k) {
-                let new = numbered(&node.name, |k| taken.contains(k));
+                let new = numbered_from(&node.name, next.entry(&node.name).or_insert(2), |k| taken.contains(k));
                 taken.insert(key(&new));
                 tree.rename.insert(id.into(), new);
                 Some(not.unwrap_or(Why::Wait))

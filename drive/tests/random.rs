@@ -33,9 +33,9 @@ impl Run {
         let mut rng = Rng(seed);
         let count = 2 + rng.below(2);
         let devices = (0..count)
-            .map(|i| {
+            .map(|_| {
                 let os = [Os::Mac, Os::Linux, Os::Windows][rng.below(3)];
-                let mut d = Device::new(os, ["M", "L", "W"][i]);
+                let mut d = Device::new(os);
                 d.skew = rng.below(3) as i64 * 100_000 - 100_000;
                 if rng.one_in(3) {
                     (d.settings.limits.files, d.settings.limits.few) = (4, 3);
@@ -167,6 +167,27 @@ impl Run {
         };
         self.log.push(format!("{d}: {log}"));
     }
+    fn old(&mut self, times: u64) {
+        if times == 0 {
+            return;
+        }
+        let mut inos = Vec::new();
+        for name in ["a.txt", "b.txt"] {
+            let new = self.token();
+            inos.push(self.devices[0].fs.add(None, name, Sort::File, new, self.now));
+        }
+        for n in 0..=times {
+            for &ino in inos.iter().filter(|_| n > 0) {
+                let new = self.token();
+                self.now += 10_000;
+                let f = self.devices[0].fs.files.get_mut(&ino).unwrap();
+                self.next.entry(f.token).or_default().push(new);
+                (f.token, f.mtime, f.ctime) = (new, self.now, self.now);
+            }
+            settle(&mut self.devices, &mut self.cloud, &mut self.now, &mut self.rng, &mut self.log);
+        }
+        self.log.clear();
+    }
     fn chaos(&mut self) {
         for _ in 0..self.rng.below(self.steps) + 5 {
             let d = self.rng.below(self.devices.len());
@@ -190,7 +211,7 @@ impl Run {
                     if let Some(no) = no {
                         let answer = if self.rng.one_in(2) { Answer::Allow } else { Answer::Restore };
                         self.log.push(format!("{d}: 答える {answer:?}"));
-                        self.devices[d].gate.answer(no, answer);
+                        self.devices[d].say(&mut self.cloud, no, answer);
                     }
                 }
                 _ => {
@@ -273,6 +294,8 @@ fn number(key: &str) -> Option<u64> {
 
 fn one(seed: u64) -> Result<(), String> {
     let mut run = Run::new(seed);
+    // 何回も直したことのあるファイルから始める。前の中身の印が、埋まっていることがある
+    run.old(number("DRIVE_OLD").unwrap_or([0, 0, 0, 0, 0, 0, 3, 9][seed as usize / 2 % 8]));
     for _ in 0..2 {
         run.chaos();
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run.check())).unwrap_or_else(|_| Err("panic".into()));

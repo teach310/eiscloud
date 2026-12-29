@@ -1,5 +1,6 @@
 //! 比べる3つの姿の形。
 
+use crate::consent::Consent;
 use crate::node::{Kind, Node, Turn};
 use crate::{Hash, Id};
 use std::collections::BTreeMap;
@@ -24,6 +25,8 @@ pub struct Row {
     pub spot: Spot,
     /// この端末で直した中身で、ほかのものに替わっていない。負けたときに、両方残すのはこの端末
     pub mine: bool,
+    /// その1つ前の中身も、この端末で直した（[`crate::node::next_past`]）
+    pub again: bool,
     /// サーバーが、この姿を受け取っている
     pub confirmed: bool,
     /// 中身を最後に送った時刻
@@ -58,8 +61,10 @@ pub type Rows = BTreeMap<Id, Row>;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum There {
     Live(Box<Live>),
-    /// 消した印が届いている
-    Gone,
+    /// 消した印が届いている。中身は、どの版をいつ消したかの印（[`crate::consent::mark`]）。分からなければ None
+    Gone(Option<String>),
+    /// 「消してよい」の答え。フォルダにもファイルにもならない
+    Consent(Box<Consent>, String),
     /// 形が読めない。触らない
     Strange,
 }
@@ -70,7 +75,8 @@ pub struct Live {
     pub blob: Option<Blob>,
     /// サーバーに中身がない
     pub missing: bool,
-    pub ver: i64,
+    /// この版の番号。サーバーの `ver` か、まだ送っていない自分の書き込みなら、その番号（届くと、そのまま `ver` になる）
+    pub ver: String,
     /// まだ送っていない、自分の変更がある
     pub pending: bool,
 }
@@ -79,8 +85,15 @@ pub struct Live {
 pub type Server = BTreeMap<Id, There>;
 
 impl There {
+    /// `ver` は消した印の番号、`was` は消した版の番号
+    pub fn gone(ver: &str, was: Option<&str>) -> There {
+        There::Gone(was.map(|was| crate::consent::mark(ver, was)))
+    }
     /// 件の `data` を読む
-    pub fn live(data: &str, blob: Option<Blob>, missing: bool, ver: i64, pending: bool) -> There {
+    pub fn live(data: &str, blob: Option<Blob>, missing: bool, ver: String, pending: bool) -> There {
+        if let Some(consent) = crate::consent::read(data) {
+            return There::Consent(Box::new(consent), ver);
+        }
         match crate::node::read(data) {
             Some(node) if (node.kind == Kind::File) == blob.is_some() => There::Live(Box::new(Live { node, blob, missing, ver, pending })),
             _ => There::Strange,

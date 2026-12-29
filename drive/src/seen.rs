@@ -35,6 +35,9 @@ pub struct Seen<'a> {
     pub item: Vec<Option<&'a Id>>,
     /// 中身を読んでほしいもの
     pub read: Vec<usize>,
+    /// 番号の違う同じ名前のフォルダに替わり、入っていたものが1つも見つからないフォルダ。
+    /// 中につないだディスクが外れて、つなぐ先の空のフォルダが見えているだけかもしれない
+    pub emptied: HashSet<&'a Id>,
 }
 
 /// 時刻が、見た時刻に近すぎる。そのあと同じ時刻のうちに書き換わったかもしれない
@@ -79,7 +82,8 @@ impl<'a> Finder<'a> {
     /// 同じフォルダの、同じ名前。番号が替わっていても、中身を直したものとみなす（別名で書いて置き換えるアプリがある）
     fn by_name(&mut self, dir: Option<&'a Id>, at: Option<usize>) {
         let (Some(ids), Some(entries)) = (self.children.get(&dir).cloned(), self.inside.get(&at).cloned()) else { return };
-        for shape in [normal, key] {
+        // そのままの名前から。NFC と NFD で同じ字の2つが並んでいると、そろえた名前では取り違える
+        for shape in [|name: &str| name.to_string(), normal, key] {
             let mut names: HashMap<String, usize> = HashMap::new();
             for &e in entries.iter().filter(|&&e| self.item[e].is_none()) {
                 if let Some(name) = &self.scan[e].name {
@@ -208,7 +212,14 @@ pub fn find<'a>(rows: &'a Rows, scan: &'a Scan) -> Seen<'a> {
     }
     let mut read: Vec<_> = read.into_iter().collect();
     read.sort();
-    Seen { of, item: f.item, read }
+    let emptied = f.found.iter().filter(|&(&id, &e)| {
+        let (old, new) = (rows[id].spot.stat.ino, scan[e].stat.ino);
+        let mut inside = f.children.get(&Some(id)).into_iter().flatten().peekable();
+        let swapped = scan[e].sort == Sort::Dir && old != 0 && new != 0 && old != new;
+        swapped && inside.peek().is_some() && inside.all(|c| f.found.get(c).is_none_or(|&c| scan[c].up != Some(e)))
+    });
+    let emptied = emptied.map(|(id, _)| *id).collect();
+    Seen { of, item: f.item, read, emptied }
 }
 
 /// 見つからなかった件が、「ない」のか「見えない」のか
