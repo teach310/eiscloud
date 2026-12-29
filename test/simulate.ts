@@ -78,8 +78,8 @@ class Simulation {
   readonly shown = new Map<unknown, Set<string>>();
   /** 利用者が消した件の中身のうち、消した画面に出たことのあるもの。直しが断られて、削除だけが前の版に届くこともある */
   readonly removed = new Set<string>();
-  /** 控えから戻したあとに届いた、利用者の削除（uid）と、押したとき画面に出ていた版。削除の変更は、利用者が押したときにしかできない */
-  readonly removedLater = new Map<string, { at: string; rev: number; ver: string | null }>();
+  /** 控えから戻したあとに届いた、利用者の削除（uid）と、押したとき画面に出ていた版と、届く直前のいまの版（stood。返事が切れると、同じ削除が何度も届く）。since は、それがいまの版になった番号（送り直された版では rev。docs/design.md の「見ていたか」と同じ）。削除の変更は、利用者が押したときにしかできない */
+  readonly removedLater = new Map<string, { at: string; rev: number; ver: string | null; stood: { ver: string; since: number }[] }>();
   rewound = false;
   /** 「まとまり/件 版」ごとの、いまの版になったときに付いてよい番号。負けて履歴にあった版が、いまの版に戻ると、もう1つ増える */
   readonly borns = new Map<string, Set<number>>();
@@ -719,6 +719,8 @@ class Simulation {
       b.family = isFamily(g);
       b.seq = now(g)?.seq;
     }
+    const stood = new Map(touched.map(([at, op]) => [at, db.get<{ ver: string; since: number }>(
+      'SELECT ver, CASE recovered WHEN 1 THEN rev ELSE born END AS since FROM items WHERE group_id = ? AND id = ? AND deleted = 0', op.group, op.id)]));
     for (const [at, op] of touched) for (const v of db.all<{ ver: string }>('SELECT ver FROM versions WHERE group_id = ? AND id = ? AND lost = 1', op.group, op.id)) losers.add(`${at} ${v.ver}`);
     return (reply) => {
       const results = (reply as { results?: OpResult[] }).results;
@@ -743,7 +745,11 @@ class Simulation {
         }
         if (results[i] && results[i].status !== 'no_file') this.inOrder(d, op);
         if (results[i]?.status !== 'ok') return;
-        if (op.kind === 'delete' && this.rewound) this.removedLater.set(op.uid, { at: `${op.group}/${op.id}`, rev: op.base, ver: op.baseVer });
+        if (op.kind === 'delete' && this.rewound) {
+          const at = `${op.group}/${op.id}` as const;
+          const cur = stood.get(at);
+          this.removedLater.set(op.uid, { at, rev: op.base, ver: op.baseVer, stood: [...(this.removedLater.get(op.uid)?.stood ?? []), ...(cur ? [cur] : [])] });
+        }
         const b = before.get(op.group)!;
         const { family, screen } = b;
         // 1回の送信の中で何度か切り替わることがある。番号が同じままなら、別の端末の新しい切り替えに負けていて、何も変わっていない
@@ -1047,13 +1053,13 @@ class Simulation {
     // 「書けていない」と返したが届いていた分は、画面にないまま、同じ画面の削除で消えることがある
     // 控えから戻したときは、失われた新しい版を画面で見て消した操作が、残っていた古い版に効くこともある。
     // 認めるのは、消えた版がゴミ箱にあるときだけ。消した人が見ていない、あとから書かれた版は、認めない
-    for (const x of db.all<{ g: string; id: string; data: string; by: string; ver: string; rev: number; trash: number }>(
-      `SELECT i.group_id AS g, i.id, i.ver AS by, v.data, v.ver, v.rev, v.trash
+    for (const x of db.all<{ g: string; id: string; data: string; by: string; ver: string; trash: number }>(
+      `SELECT i.group_id AS g, i.id, i.ver AS by, v.data, v.ver, v.trash
          FROM items i JOIN versions v ON v.group_id = i.group_id AND v.id = i.id AND v.ver = i.was WHERE i.deleted = 1`,
     )) {
       const data = JSON.parse(x.data) as string;
       const press = this.removedLater.get(x.by);
-      const sawNewer = press?.at === `${x.g}/${x.id}` && press.ver !== x.ver && press.rev > x.rev && x.trash > 0;
+      const sawNewer = press?.at === `${x.g}/${x.id}` && press.ver !== x.ver && press.stood.some((s) => s.ver === x.ver && press.rev >= s.since) && x.trash > 0;
       assert.ok(this.removed.has(`${x.g}/${x.id}/${data}`) || this.mayVanish.has(data) || sawNewer, `${x.id}（${data}）は、誰も消していないのに消えた`);
     }
 
