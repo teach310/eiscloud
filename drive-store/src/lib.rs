@@ -87,6 +87,8 @@ pub struct Store {
     db: Connection,
     /// 2つ目を断るためのロック。[`Drop`] で外す
     lock: File,
+    /// [`Store::before_write`]
+    hook: Option<Box<dyn Fn()>>,
 }
 
 impl Drop for Store {
@@ -138,11 +140,22 @@ impl Store {
             "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;
              PRAGMA journal_size_limit = 4194304;",
         )?;
-        let store = Store { db, lock };
+        let store = Store { db, lock, hook: None };
         if version == 0 {
             store.tx(|db| Ok(db.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {VERSION};"))?))?;
         }
         Ok(store)
+    }
+
+    /// 記録に書く直前に、毎回呼ぶものを決める。試験で、そこで落ちたことにするために使う
+    pub fn before_write(&mut self, hook: Box<dyn Fn()>) {
+        self.hook = Some(hook);
+    }
+
+    fn writing(&self) {
+        if let Some(hook) = &self.hook {
+            hook();
+        }
     }
 
     /// 片方のフォルダだけを扱う口
@@ -198,6 +211,7 @@ impl<'a> Space<'a> {
 
     /// そろえるフォルダの番号を残す。端末の番号は、はじめてのときだけ `random` にして、あとは変えない
     pub fn adopt(&self, device: u64, ino: u64, random: u64) -> Result<Folder> {
+        self.store.writing();
         self.store.db.execute(
             "UPDATE spaces SET device = ?2, ino = ?3, terminal = ifnull(terminal, ?4) WHERE space = ?1",
             params![self.space, device as i64, ino as i64, random as i64],
@@ -214,6 +228,7 @@ impl<'a> Space<'a> {
 
     /// 控えを進めた回数を1つ増やして返す。見直し1回につき1回、`Writer::mark` で `.eisdrive/id` を先に進めてから呼ぶ
     pub fn advance(&self) -> Result<u64> {
+        self.store.writing();
         self.store.tx(|db| {
             let count: i64 = db.query_row("SELECT count FROM spaces WHERE space = ?", [self.space], |r| r.get(0))?;
             let next = (count as u64).wrapping_add(1);
@@ -238,6 +253,7 @@ impl<'a> Space<'a> {
 
     /// まとめて書く。途中で失敗したら、1つも残らない
     pub fn apply(&self, change: &Change<'_>) -> Result<()> {
+        self.store.writing();
         self.store.tx(|db| {
             for id in change.remove {
                 rows::remove(db, self.space, id)?;
@@ -264,6 +280,7 @@ impl<'a> Space<'a> {
     /// 控えを空にする（フォルダか控えが古い時点に戻ったとき）。質問と答えも消す。
     /// 「これからすること」、`old/` の一覧、質問の番号、まだ伝えていない答え、端末の番号は残す
     pub fn clear(&self) -> Result<()> {
+        self.store.writing();
         self.store.tx(|db| {
             // question_ids は、questions と一緒に消える
             for table in ["rows", "questions", "answers", "passed", "since"] {
@@ -292,6 +309,7 @@ impl Records<'_> {
     fn add(&self, record: &Record) -> Result<u64> {
         let Space { store, space } = self.0;
         let step = codec::step(&record.step)?;
+        store.writing();
         store.db.prepare_cached("INSERT INTO records (space, note, step) VALUES (?, ?, ?)")?.execute(params![space, record.note, step])?;
         Ok(store.db.last_insert_rowid() as u64)
     }
@@ -314,6 +332,7 @@ impl Journal for Records<'_> {
         Ok(self.add(record)?)
     }
     fn done(&mut self, no: u64) -> io::Result<()> {
+        self.0.store.writing();
         Ok(done(&self.0.store.db, self.0.space, no)?)
     }
     fn open(&self) -> io::Result<Vec<(u64, Record)>> {

@@ -1,0 +1,323 @@
+//! 見直しの、1つずつの試験
+
+mod common;
+
+use common::*;
+use eisdrive_store::Area;
+use eisdrive_sync::{State, Stop, Why};
+use std::fs;
+
+const ONE: &[Area] = &[Area::Mine];
+const M: Area = Area::Mine;
+
+/// 2台が、同じ中身でそろっている
+fn pair(files: &[(&str, &str)]) -> World {
+    let mut world = World::new(2, ONE);
+    for (path, text) in files {
+        world.devices[0].write(M, path, text);
+    }
+    world.settle();
+    world
+}
+
+fn same(world: &World) {
+    assert_eq!(world.devices[0].shape(M), world.devices[1].shape(M));
+}
+
+#[test]
+fn make_replace_move_mode_and_trash_reach_the_other_device() {
+    let mut world = pair(&[("a.txt", "one"), ("dir/b.txt", "two")]);
+    same(&world);
+    assert_eq!(world.devices[1].read(M, "dir/b.txt").as_deref(), Some("two"));
+
+    world.devices[0].write(M, "a.txt", "one, changed");
+    world.settle();
+    assert_eq!(world.devices[1].read(M, "a.txt").as_deref(), Some("one, changed"));
+
+    let a = world.devices[0].folder(M);
+    fs::rename(a.join("a.txt"), a.join("dir/c.txt")).unwrap();
+    fs::rename(a.join("dir"), a.join("moved")).unwrap();
+    world.settle();
+    same(&world);
+    assert_eq!(world.devices[1].read(M, "moved/c.txt").as_deref(), Some("one, changed"));
+
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(a.join("moved/c.txt"), fs::Permissions::from_mode(0o700)).unwrap();
+    world.settle();
+    let mode = fs::metadata(world.devices[1].folder(M).join("moved/c.txt")).unwrap().permissions().mode();
+    assert_ne!(mode & 0o100, 0);
+
+    fs::remove_dir_all(a.join("moved")).unwrap();
+    world.settle();
+    assert!(world.devices[1].shape(M).is_empty());
+    let trashed: Vec<_> = world.devices[1].files("bin").into_values().flatten().collect();
+    assert!(trashed.contains(&b"two".to_vec()) && trashed.contains(&b"one, changed".to_vec()));
+}
+
+#[test]
+fn swapped_names_follow() {
+    let mut world = pair(&[("a", "A"), ("b", "B")]);
+    let root = world.devices[0].folder(M);
+    fs::rename(root.join("a"), root.join("t")).unwrap();
+    fs::rename(root.join("b"), root.join("a")).unwrap();
+    fs::rename(root.join("t"), root.join("b")).unwrap();
+    world.settle();
+    same(&world);
+    assert_eq!(world.devices[1].read(M, "a").as_deref(), Some("B"));
+}
+
+#[test]
+fn both_edited_keeps_both() {
+    let mut world = pair(&[("a.txt", "base")]);
+    world.devices[0].write(M, "a.txt", "from zero");
+    world.devices[1].write(M, "a.txt", "from one!");
+    world.settle();
+    same(&world);
+    let texts: Vec<_> = world.devices[0].shape(M).into_values().collect();
+    assert!(texts.contains(&"from zero".into()) && texts.contains(&"from one!".into()), "{texts:?}");
+}
+
+#[test]
+fn many_deletes_are_asked_and_agreed() {
+    let mut world = World::with(2, ONE, eisdrive::gate::Limits { files: 4, few: 3, ..Default::default() });
+    for i in 0..6 {
+        world.devices[0].write(M, &format!("f{i}"), &format!("text {i}"));
+    }
+    world.settle();
+    for i in 0..6 {
+        fs::remove_file(world.devices[0].folder(M).join(format!("f{i}"))).unwrap();
+    }
+    world.offset += 40_000;
+    world.round(0);
+    world.offset += 40_000;
+    world.round(0);
+    assert_eq!(world.devices[0].screen.borrow().shown.len(), 1);
+    assert_eq!(world.devices[1].shape(M).len(), 6);
+    world.settle();
+    assert!(world.devices[1].shape(M).is_empty());
+}
+
+#[test]
+fn unchanged_old_content_is_swept_later() {
+    let mut world = pair(&[("a.txt", "one")]);
+    world.devices[0].write(M, "a.txt", "two!");
+    world.round(0);
+    world.round(1);
+    assert_eq!(world.devices[1].read(M, "a.txt").as_deref(), Some("two!"));
+    let old = |w: &World| w.devices[1].files("mine/.eisdrive/old").into_values().flatten().collect::<Vec<_>>();
+    assert_eq!(old(&world), vec![b"one".to_vec()]);
+    world.round(1);
+    assert_eq!(old(&world).len(), 1, "10分たつまで残す");
+    world.offset += 700_000;
+    world.round(1);
+    assert!(old(&world).is_empty());
+    assert_eq!(world.devices[1].shape(M).len(), 1);
+}
+
+#[test]
+fn old_content_touched_later_comes_back_to_the_folder() {
+    let mut world = pair(&[("dir/a.txt", "one")]);
+    world.devices[0].write(M, "dir/a.txt", "two!");
+    world.round(0);
+    world.round(1);
+    // 開いたままのアプリが、`old/` に移った前のファイルに書いた
+    let dir = world.devices[1].folder(M).join(".eisdrive/old");
+    let name = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    fs::write(name, "written late").unwrap();
+    world.offset += 700_000;
+    world.round(1);
+    let shape = world.devices[1].shape(M);
+    let back = shape.iter().find(|(_, t)| *t == "written late").expect("戻っている");
+    assert!(back.0.starts_with("dir/a（") && back.0.ends_with(".txt"), "{}", back.0);
+    world.settle();
+    same(&world);
+    assert!(world.devices[0].shape(M).values().any(|t| t == "written late"));
+}
+
+/// 置いたあと、控えを進める前に本人が直しても、「直した」になる
+#[test]
+fn edit_right_after_placing_is_sent() {
+    let mut world = pair(&[]);
+    world.devices[0].write(M, "a.txt", "from zero");
+    world.round(0);
+    let target = world.devices[1].folder(M).join("a.txt");
+    let done = std::cell::Cell::new(false);
+    let path = target.clone();
+    world.devices[1].control.borrow_mut().meddle = Some(Box::new(move |name, _| {
+        if name == "sync" && path.exists() && !done.replace(true) {
+            fs::write(&path, "edited at once").unwrap();
+        }
+    }));
+    world.round(1);
+    world.devices[1].control.borrow_mut().meddle = None;
+    assert_eq!(fs::read_to_string(&target).unwrap(), "edited at once");
+    world.settle();
+    same(&world);
+    assert!(world.devices[0].shape(M).values().any(|t| t == "edited at once"));
+}
+
+/// 替える直前に本人が直したら、替えずに、次の見直しで決め直す
+#[test]
+fn edit_right_before_replacing_is_kept() {
+    let mut world = pair(&[("a.txt", "base")]);
+    world.devices[0].write(M, "a.txt", "from zero");
+    world.round(0);
+    let path = world.devices[1].folder(M).join("a.txt");
+    let done = std::cell::Cell::new(false);
+    world.devices[1].control.borrow_mut().meddle = Some(Box::new(move |name, _| {
+        if name == "swap" && !done.replace(true) {
+            fs::write(&path, "typed just now").unwrap();
+        }
+    }));
+    world.round(1);
+    world.devices[1].control.borrow_mut().meddle = None;
+    world.settle();
+    same(&world);
+    let texts: Vec<_> = world.devices[0].shape(M).into_values().collect();
+    assert!(texts.contains(&"typed just now".into()) && texts.contains(&"from zero".into()), "{texts:?}");
+}
+
+#[test]
+fn not_adopted_folder_is_not_touched() {
+    let mut world = World::new(1, ONE);
+    fs::remove_dir_all(world.devices[0].folder(M).join(".eisdrive")).unwrap();
+    fs::remove_dir_all(world.devices[0].base.join("state")).unwrap();
+    world.devices[0].open();
+    world.devices[0].write(M, "a", "a");
+    let report = world.round(0);
+    assert_eq!(report.folders, vec![(M, State::Stopped(Stop::NotAdopted))]);
+    assert!(!world.devices[0].folder(M).join(".eisdrive").exists());
+    // 印を書く前に落ちても、もう一度呼べる
+    world.devices[0].control.borrow_mut().broken.insert("put_mark");
+    assert!(world.devices[0].engine().adopt(M).is_err());
+    world.devices[0].control.borrow_mut().broken.clear();
+    world.devices[0].engine().adopt(M).unwrap();
+    assert_eq!(world.round(0).folders, vec![(M, State::Running)]);
+}
+
+fn stopped(world: &mut World, stop: Stop) {
+    let before = world.devices[0].shape(M);
+    let report = world.round(0);
+    assert_eq!(report.folders, vec![(M, State::Stopped(stop))]);
+    assert_eq!(report.done, 0);
+    assert_eq!(world.devices[0].shape(M), before);
+    assert!(world.devices[0].nets.borrow()[0].queue.is_empty());
+}
+
+#[test]
+fn stops_on_a_wrong_folder() {
+    let mut world = pair(&[("a", "a")]);
+    let root = world.devices[0].folder(M);
+    let aside = world.base.join("aside");
+
+    fs::rename(root.join("a"), &aside).unwrap();
+    stopped(&mut world, Stop::Empty);
+    fs::rename(&aside, root.join("a")).unwrap();
+
+    fs::rename(&root, &aside).unwrap();
+    stopped(&mut world, Stop::Missing);
+    fs::create_dir(&root).unwrap();
+    let report = world.round(0);
+    assert!(matches!(report.folders[0].1, State::Stopped(Stop::Missing | Stop::Replaced)));
+    fs::remove_dir(&root).unwrap();
+    fs::rename(&aside, &root).unwrap();
+
+    let mark = fs::read_to_string(root.join(".eisdrive/id")).unwrap();
+    fs::write(root.join(".eisdrive/id"), "1 1\n").unwrap();
+    stopped(&mut world, Stop::Replaced);
+    fs::write(root.join(".eisdrive/id"), mark).unwrap();
+    assert_eq!(world.round(0).folders, vec![(M, State::Running)]);
+}
+
+#[test]
+fn stops_until_synced_once() {
+    let mut world = World::new(1, ONE);
+    world.devices[0].write(M, "a", "a");
+    let now = world.now();
+    let report = world.devices[0].look(now).unwrap();
+    assert_eq!(report.folders, vec![(M, State::Stopped(Stop::NotReady))]);
+    assert_eq!(report.done, 0);
+}
+
+#[test]
+fn rewound_folder_is_compared_again() {
+    let mut world = pair(&[("a", "a")]);
+    let id = world.devices[0].folder(M).join(".eisdrive/id");
+    let mark = fs::read_to_string(&id).unwrap();
+    let (terminal, count) = mark.trim().split_once(' ').unwrap();
+    fs::write(&id, format!("{terminal} {}\n", count.parse::<u64>().unwrap() + 5)).unwrap();
+    let report = world.round(0);
+    assert_eq!(report.folders, vec![(M, State::Running)]);
+    world.settle();
+    same(&world);
+    assert_eq!(world.devices[0].shape(M).len(), 1);
+}
+
+#[test]
+fn busy_fetch_does_not_block_others() {
+    let mut world = pair(&[]);
+    world.devices[0].write(M, "a", "first");
+    world.devices[0].write(M, "b", "second");
+    world.round(0);
+    world.devices[1].nets.borrow_mut()[0].busy = 1;
+    world.round(1);
+    assert_eq!(world.devices[1].shape(M).len(), 1);
+    world.round(1);
+    assert_eq!(world.devices[1].shape(M).len(), 2);
+}
+
+#[test]
+fn same_failure_is_not_repeated_at_once() {
+    let mut world = pair(&[("a", "a"), ("keep", "keep")]);
+    fs::remove_file(world.devices[0].folder(M).join("a")).unwrap();
+    world.offset += 40_000;
+    world.round(0);
+    world.offset += 40_000;
+    world.round(0);
+    world.devices[1].control.borrow_mut().broken.insert("bin");
+    let failures = |w: &mut World| w.round(1).notes.iter().filter(|n| matches!(n.why, Why::Failed(_))).count();
+    world.offset += 40_000;
+    assert_eq!(failures(&mut world), 1);
+    assert_eq!(failures(&mut world), 0, "すぐには試さない");
+    world.offset += 61_000;
+    assert_eq!(failures(&mut world), 1);
+    world.offset += 61_000;
+    assert_eq!(failures(&mut world), 0, "間は延びる");
+    // フォルダが変わったら、すぐ試す
+    world.devices[1].write(M, "new", "new");
+    assert_eq!(failures(&mut world), 1);
+    world.devices[1].control.borrow_mut().broken.clear();
+    world.settle();
+    same(&world);
+}
+
+#[test]
+fn moving_between_folders_waits_for_the_destination() {
+    let areas = [Area::Mine, Area::Family];
+    let mut world = World::new(2, &areas);
+    world.devices[0].write(M, "a", "shared soon");
+    world.settle();
+    let (from, to) = (world.devices[0].folder(M), world.devices[0].folder(Area::Family));
+    fs::rename(from.join("a"), to.join("a")).unwrap();
+    // 「家族」が止まっている間は、「自分だけ」でも消さない
+    let id = to.join(".eisdrive/id");
+    let mark = fs::read_to_string(&id).unwrap();
+    fs::write(&id, "1 1\n").unwrap();
+    for _ in 0..4 {
+        world.offset += 40_000;
+        world.round(0);
+    }
+    world.round(1);
+    assert_eq!(world.devices[1].read(M, "a").as_deref(), Some("shared soon"));
+    fs::write(&id, mark).unwrap();
+    // 届くまでは、元を消さない
+    world.offset += 40_000;
+    let now = world.now();
+    world.devices[0].look(now).unwrap();
+    assert!(!world.devices[0].nets.borrow()[0].queue.iter().any(|op| matches!(op, Op::Delete(..))));
+    world.settle();
+    for d in &world.devices {
+        assert_eq!(d.shape(Area::Family).values().collect::<Vec<_>>(), ["shared soon"]);
+        assert!(d.shape(M).is_empty());
+    }
+}
