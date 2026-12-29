@@ -4,9 +4,8 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, w
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { type CloudError, NotSavedError } from '../src/client/index.ts';
-import { MemoryStore } from '../src/client/store.ts';
 import type { FileRef } from '../src/shared/protocol.ts';
-import { DAY, Device, World } from './harness.ts';
+import { DAY, Device, testing, World } from './harness.ts';
 import { PART, tool } from './testkit.ts';
 
 async function family() {
@@ -33,18 +32,6 @@ const attach = async (d: Device, group: string, item: string, text: string): Pro
 const send = async (d: Device) => {
   await d.sync();
   assert.equal(await d.cloud.sendFiles(), 'ok');
-};
-/** 端末の置き場に上限がある端末 */
-const small = (limit: number): MemoryStore => {
-  const store = new MemoryStore();
-  const { put, keys, get } = store.bodies;
-  store.bodies.put = async (k, body) => {
-    let total = body.size;
-    for (const key of await keys()) if (key !== k) total += (await get(key))?.size ?? 0;
-    if (total > limit) throw new DOMException('full', 'QuotaExceededError');
-    return put(k, body);
-  };
-  return store;
 };
 /** 次の受け取りを、半分まで届いたところで止める。返ってきた関数を呼ぶと、続きが届く */
 const halfway = (d: Device): { half: Promise<void>; go: () => void } => {
@@ -818,7 +805,7 @@ test('送っているファイルを取りやめると、それを使う書き�
 
 test('端末の置き場がいっぱいなら、サーバーから取り直せるものを古い順に捨て、まだ送っていないものは捨てない', async () => {
   const { w, phone, mac } = await family();
-  const mini = await w.device(phone.person, { store: small(100) });
+  const mini = await w.device(phone.person, { store: w.store(100) });
   const g = await phone.create('things', 'private');
   const ids: string[] = [];
   for (let i = 0; i < 4; i++) ids.push(await attach(phone, g, `i${i}`, String(i).repeat(30)));
@@ -1249,7 +1236,7 @@ test('記録があるのに中身がなくなっていたら、次の起動で�
 
 test('置き場が足りない端末で、いくつも同時に開いても、どれも開ける。別のタブが、受け取っている最中のものを捨てても開ける', async () => {
   const { w, phone } = await family();
-  const mac = await w.device(phone.person, { store: small(100) });
+  const mac = await w.device(phone.person, { store: w.store(100) });
   const g = await phone.create('things', 'private');
   const texts = ['a', 'b', 'c', 'd'].map((x) => x.repeat(60));
   const ids: string[] = [];
@@ -1266,7 +1253,7 @@ test('置き場が足りない端末で、いくつも同時に開いても、�
 test('同じファイルを2か所で開いて、先に開いたほうがやめても、もう片方は開ける。みんながやめたら受け取るのも止まり、また開ける', async () => {
   const { w, phone, mac } = await family();
   const g = await phone.create('things', 'private');
-  const id = await attach(phone, g, 'a', TEXT);
+  const [id, again] = [await attach(phone, g, 'a', TEXT), await attach(phone, g, 'b', TEXT)];
   await send(phone);
   await mac.sync();
   const { receive } = mac.files;
@@ -1284,30 +1271,28 @@ test('同じファイルを2か所で開いて、先に開いたほうがやめ�
     });
     return receive(key, file, from, stop);
   };
-  const start = (stop: AbortController) => mac.cloud.openFile(g, id, { signal: stop.signal });
+  const start = (stop: AbortController, id: string) => mac.cloud.openFile(g, id, { signal: stop.signal });
   const begun = () => new Promise((done) => setTimeout(done, 5));
   const [one, two, three] = [new AbortController(), new AbortController(), new AbortController()];
-  const first = start(one);
+  const first = start(one, id);
   const second = open(mac, g, id);
   await begun();
   one.abort();
   await assert.rejects(first, code('offline'));
   assert.equal(await second, TEXT);
-  assert.equal(count, 1);
+  // Rust 版は、別の仕事を裏で動かさない。先に開いたほうがやめると、待っていたほうが続きから受け取る
+  if (testing.client === 'ts') assert.equal(count, 1);
+  count = 0;
 
-  await mac.store.tx('readwrite', async (tx) => {
-    for (const f of await tx.all('files')) tx.del('files', f.k);
-    for (const h of await tx.all('hashes')) tx.del('hashes', h.k);
-  });
-  const both = [start(two), start(three)];
+  const both = [start(two, again), start(three, again)];
   await begun();
   two.abort();
   assert.equal(signal.aborted, false);
   three.abort();
   for (const b of both) await assert.rejects(b, code('offline'));
   assert.equal(signal.aborted, true);
-  assert.equal(await open(mac, g, id), TEXT);
-  assert.equal(count, 3);
+  assert.equal(await open(mac, g, again), TEXT);
+  if (testing.client === 'ts') assert.equal(count, 2);
   w.end();
 });
 
@@ -1317,13 +1302,15 @@ test('ファイルを預けた直後に止まり、使う件を送っていな�
   await phone.sync();
   const id = await attach(phone, g, 'a', TEXT);
   // 預かったと記録したあと、使う件を送る前に、アプリが落ちる
+  const { promise: stopped, resolve: stop } = Promise.withResolvers<void>();
   phone.onArrive = async (path) => {
     if (path !== '/v1/sync') return () => undefined;
     phone.cloud.close();
+    stop();
     return new Promise(() => undefined);
   };
   void phone.cloud.sendFiles();
-  while ((await phone.cloud.files())[0]!.state !== 'here') await new Promise((done) => setTimeout(done, 1));
+  await stopped;
   phone.onArrive = null;
   await phone.reopen();
   w.now += 16_000; // 落ちたアプリが持っていた、送る役の期限が切れるまで
@@ -1359,7 +1346,7 @@ test('受け取っている最中のものを別のタブが捨てても、記�
   const g = await phone.create('things', 'private');
   const id = await attach(phone, g, 'a', 'a'.repeat(60));
   await send(phone);
-  const mac = await w.device(phone.person, { store: small(100) });
+  const mac = await w.device(phone.person, { store: w.store(100) });
   const tab = new Device(w, phone.person, { store: mac.store });
   await tab.reopen();
   await mac.sync();
@@ -1380,7 +1367,7 @@ test('置き場が足りない端末でも、受け取っている間に、自�
   const g = await phone.create('things', 'private');
   const [first, id] = [await attach(phone, g, 'a', 'a'.repeat(20)), await attach(phone, g, 'b', 'b'.repeat(60))];
   await send(phone);
-  const mac = await w.device(phone.person, { store: small(100) });
+  const mac = await w.device(phone.person, { store: w.store(100) });
   await mac.sync();
   await open(mac, g, first);
   const { half, go } = halfway(mac);
@@ -1404,7 +1391,7 @@ test('受け取っている間にまとまりが見えなくなったら、端�
     const g = await phone.create('things', 'family');
     const id = await attach(phone, g, 'a', 'a'.repeat(60));
     await send(phone);
-    const other = await w.device(two, { store: small(limit) });
+    const other = await w.device(two, { store: w.store(limit) });
     await other.sync();
     const { half, go } = halfway(other);
     const opening = open(other, g, id);
@@ -1418,4 +1405,43 @@ test('受け取っている間にまとまりが見えなくなったら、端�
     assert.deepEqual(await other.store.bodies.keys(), []);
     w.end();
   }
+});
+
+test('入れ直したファイルをまだ送っていないとき、元のファイルを受け取り直して途中でやめても、入れ直したほうの中身は残る', async () => {
+  const { w, phone, mac } = await family();
+  const g = await phone.create('things', 'private');
+  const text = 'a'.repeat(60);
+  const id = await attach(phone, g, 'a', text);
+  await send(phone);
+  const small = await w.device(phone.person, { store: w.store(100) });
+  await small.sync();
+  assert.equal(await open(small, g, id), text);
+  small.offline = true;
+  await small.cloud.write((x) => x.put(g, 'b', 'もう1つの件でも使う', [id]));
+  await phone.share(g, 'family');
+  await phone.sync();
+  small.offline = false;
+  await small.sync();
+  const [h] = await small.cloud.held();
+  small.offline = true;
+  const fresh = await small.cloud.saveHeldAsNew(h!.k, (_, ids) => [...ids.values()]);
+  const mine = (await small.cloud.files(fresh))[0]!;
+  // 置き場を空けるために、元のほうの記録が捨てられる
+  await assert.rejects(small.cloud.addFile(fresh, blob('b'.repeat(50))), code('device_full'));
+  assert.deepEqual((await small.cloud.files()).map((f) => f.group), [fresh]);
+  small.offline = false;
+  const { half } = halfway(small);
+  const stop = new AbortController();
+  const opening = small.cloud.openFile(g, id, { signal: stop.signal });
+  await half;
+  stop.abort();
+  await assert.rejects(opening, code('offline'));
+  await phone.cloud.write((x) => x.remove(g, 'a'));
+  await phone.sync();
+  assert.equal(await open(small, fresh, mine.id), text);
+  assert.equal(await small.cloud.sendFiles(), 'ok');
+  assert.deepEqual(await small.cloud.held(), []);
+  await mac.sync();
+  assert.equal(await open(mac, fresh, mine.id), text);
+  w.end();
 });

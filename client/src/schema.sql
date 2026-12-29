@@ -1,7 +1,8 @@
 -- 端末の手元の記録。中身は src/client/store.ts の表と同じで、一覧で持っていたものを別の表に分けてある。
 -- 形を変えたら、store.rs の VERSION を上げ、前の形から移す
 
--- me（登録）、token、seen（画面がどこまで届いているか）、n（送信待ちの番号）、mark、sweep、erasing（store.rs の ERASING）。値は JSON
+-- me（登録）、token、seen（画面がどこまで届いているか）、n（送信待ちの番号）、mark、sweep、
+-- sending（ファイルを送っているものと、その期限）、erasing（store.rs の ERASING）。値は JSON
 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT;
 
 CREATE TABLE groups (
@@ -77,6 +78,7 @@ CREATE TABLE outbox_files (
   id TEXT NOT NULL,
   PRIMARY KEY (k, pos)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX outbox_files_id ON outbox_files (id);
 -- 「家族にする」を押した画面にあった件と版
 CREATE TABLE outbox_shown (
   k INTEGER NOT NULL REFERENCES outbox ON DELETE CASCADE ON UPDATE CASCADE,
@@ -104,4 +106,38 @@ CREATE TABLE held_files (
   pos INTEGER NOT NULL,
   id TEXT NOT NULL,
   PRIMARY KEY (k, pos)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX held_files_id ON held_files (id);
+
+-- この端末にあるファイル。中身は bodies フォルダに置く
+CREATE TABLE files (
+  group_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  hash TEXT,                 -- 全部を読み終えるまでは空
+  -- adding : 足している途中
+  -- unsent : 中身は端末にあり、まだサーバーが預かったと言っていない
+  -- getting: 受け取っている途中
+  -- here   : 端末にもサーバーにもある。置き場が足りなければ捨ててよい（送信待ちの変更が使っていなければ）
+  state TEXT NOT NULL,
+  body TEXT NOT NULL,        -- 中身の名前。別のまとまりに入れ直したときは、2つの行が同じ中身を指す
+  added INTEGER NOT NULL,    -- この端末で足した
+  at INTEGER NOT NULL,       -- 最後に開いた時
+  sent INTEGER NOT NULL,     -- サーバーに届いた量
+  resend INTEGER NOT NULL,   -- サーバーにないと分かったので、使う変更がなくても送る
+  ask INTEGER NOT NULL,      -- 控えから戻したあと、サーバーに残っているかを尋ねる。なくても、使う版がなければ送らない
+  denied INTEGER NOT NULL,   -- まとまりが見えないと断られたので、送るのをやめている。中身は端末にしかない
+  lost TEXT,                 -- 控えから戻して失われた時点の印。まとまりが見えなくなっていても、中身だけは送り直す
+  gone INTEGER NOT NULL,     -- まとまりは見えなくなった。送り終えたら消す。それまでも、画面には出さない
+  checking INTEGER NOT NULL, -- まとまりを受け取り直している。終わったときに、まだ使われているかを見る
+  error TEXT,
+  PRIMARY KEY (group_id, id)
+) STRICT;
+CREATE INDEX files_body ON files (body);
+-- 部分ごとのハッシュ。受け取っているときは、ここにある分だけが、ディスクに書き切ってある
+CREATE TABLE hashes (
+  body TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  hash TEXT NOT NULL,
+  PRIMARY KEY (body, n)
 ) STRICT, WITHOUT ROWID;

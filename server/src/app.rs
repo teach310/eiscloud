@@ -1,5 +1,6 @@
 //! HTTP を知らない、窓口の本体
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -422,15 +423,39 @@ impl App {
 }
 
 /// 消してよいと言われたものを、ディスクから消す。返すのは、消したものと、最近使われていたので残したもの。
-/// 消せなかったものは、次の片づけでもう一度消す
-pub fn tidy(disk: &Disk, due: Vec<(bool, String)>, now: i64) -> (Vec<String>, Vec<(String, i64)>) {
-    let (mut gone, mut kept) = (Vec::new(), Vec::new());
+/// 消せなかったものは、次の片づけでもう一度消す。3つ目は、その失敗の種類ごとの数
+pub fn tidy(disk: &Disk, due: Vec<(bool, String)>, now: i64) -> (Vec<String>, Vec<(String, i64)>, Failures) {
+    let (mut gone, mut kept, mut failed) = (Vec::new(), Vec::new(), Failures::new());
     for (whole, name) in due {
         match disk.expire(whole, &name, now - KEEP_MS) {
             Ok(None) => gone.push(name),
             Ok(Some(used)) => kept.push((name, used)),
-            Err(_) => {}
+            Err(e) => *failed.entry(Error::from(e).kind()).or_default() += 1,
         }
     }
-    (gone, kept)
+    (gone, kept, failed)
+}
+/// 失敗の種類と、その数
+pub type Failures = BTreeMap<String, usize>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 片づけられなかったものは_種類ごとに数える() {
+        let dir = std::env::temp_dir().join(format!("eiscloud-tidy-{}", std::process::id()));
+        let disk = Disk::open(&dir).unwrap();
+        let [a, b, gone] = ["a", "b", "c"].map(|c| c.repeat(32));
+        // 自分を指すリンクは、最後に使われた時を調べられない
+        for name in [&a, &b] {
+            let path = dir.join("whole").join(name);
+            std::os::unix::fs::symlink(&path, &path).unwrap();
+        }
+        let (done, kept, failed) = tidy(&disk, [a, b, gone.clone()].map(|name| (true, name)).into(), 0);
+        assert_eq!((done, kept), (vec![gone], vec![]));
+        assert_eq!(failed.values().copied().collect::<Vec<_>>(), [2]);
+        assert!(failed.keys().all(|kind| kind.starts_with("disk:")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

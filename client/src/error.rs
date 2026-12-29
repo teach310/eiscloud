@@ -29,6 +29,12 @@ pub enum Code {
     Unseen,
     NoFile,
     Invalid,
+    /// サーバーに、ファイルを置く場所がない
+    Full,
+    /// 端末に、ファイルを置く場所がない
+    DeviceFull,
+    /// ファイルを送るのを取りやめた
+    Stopped,
     /// 手元の記録を読み書きできない。TypeScript 版では、ブラウザの例外がそのまま出る
     Local,
     /// 手元の記録が、もっと新しい版のアプリで作られている。何も変えていない
@@ -54,6 +60,9 @@ impl Code {
             Code::Unseen => "unseen",
             Code::NoFile => "no_file",
             Code::Invalid => "invalid",
+            Code::Full => "full",
+            Code::DeviceFull => "device_full",
+            Code::Stopped => "stopped",
             Code::Local => "local",
             Code::NewerStore => "newer_store",
         }
@@ -86,6 +95,11 @@ impl From<Code> for Error {
 }
 impl From<rusqlite::Error> for Error {
     fn from(_: rusqlite::Error) -> Error {
+        Error(Code::Local)
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(_: std::io::Error) -> Error {
         Error(Code::Local)
     }
 }

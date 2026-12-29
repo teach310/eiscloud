@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Params, Row, TransactionBehavior};
 
+use crate::bodies::Bodies;
 use crate::error::{Code, Result};
 use crate::json::{Raw, push_string};
 use crate::wire::Account;
@@ -39,20 +40,21 @@ pub struct Store {
     spare: Option<PathBuf>,
     /// 消したものが、まだ残っている
     erasing: Cell<bool>,
+    pub(crate) bodies: Bodies,
 }
 
 impl Store {
     /// フォルダの中の記録を開く。なければ作る。ほかの利用者には読めない形にする
     pub fn open(dir: &Path) -> Result<Store> {
         let path = dir.join("cloud.db");
-        private(dir, &path).map_err(|_| Code::Local)?;
-        Store::with(Connection::open(path)?, Some(dir.join("cloud.spare")))
+        private_db(dir, &path).map_err(|_| Code::Local)?;
+        Store::with(Connection::open(path)?, Some(dir.join("cloud.spare")), dir.join("bodies"))
     }
-    /// 端末に残さない
-    pub fn in_memory() -> Result<Store> {
-        Store::with(Connection::open_in_memory()?, None)
+    /// 記録を端末に残さない。ファイルの中身だけは、bodies に置く
+    pub fn in_memory(bodies: PathBuf) -> Result<Store> {
+        Store::with(Connection::open_in_memory()?, None, bodies)
     }
-    fn with(raw: Connection, spare: Option<PathBuf>) -> Result<Store> {
+    fn with(raw: Connection, spare: Option<PathBuf>, bodies: PathBuf) -> Result<Store> {
         raw.set_prepared_statement_cache_capacity(96);
         raw.execute_batch("PRAGMA cache_size = -2048; PRAGMA foreign_keys = ON;")?;
         raw.busy_timeout(WAIT)?;
@@ -67,7 +69,7 @@ impl Store {
             "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;
              PRAGMA secure_delete = ON; PRAGMA journal_size_limit = 4194304;",
         )?;
-        let store = Store { raw, spare, erasing: Cell::new(false) };
+        let store = Store { raw, spare, erasing: Cell::new(false), bodies: Bodies::new(bodies) };
         store.tx(|tx| match version(&tx.0.raw)? {
             0 => Ok(tx.0.raw.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {VERSION};"))?),
             VERSION => Ok(()),
@@ -81,16 +83,29 @@ impl Store {
 
     /// 全部消す。中身を塗りつぶすと、記録と同じだけの空きが要るので、行を外してから、ファイルを小さく作り直す
     pub(crate) fn erase(&self) -> Result<Forgot> {
-        self.with_spare(|| self.wipe())?;
-        self.erasing.set(true);
-        let all = self.with_spare(|| self.clean()).unwrap_or(false);
+        let all = self.unhurried(|| {
+            self.with_spare(|| self.wipe())?;
+            self.erasing.set(true);
+            Ok(self.with_spare(|| self.clean()).unwrap_or(false))
+        });
+        // だめだったときも、次のために取り直す
         self.keep_spare();
-        Ok(if all { Forgot::All } else { Forgot::Partly })
+        Ok(if all? { Forgot::All } else { Forgot::Partly })
+    }
+    /// 追記用のファイルから記録のファイルへの書き戻しを、work の間は、SQLite に任せない。
+    /// 途中で書き戻すと、空けた場所を先に使い切り、最後まで消せなくなる
+    fn unhurried<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let usual: i64 = self.raw.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?;
+        let set = |pages: i64| self.raw.query_row(&format!("PRAGMA wal_autocheckpoint = {pages}"), [], |_| Ok(()));
+        set(0)?;
+        let done = work();
+        set(usual)?;
+        done
     }
     /// 前に消し切れなかったものがあれば、もう一度試す。読んでいる相手は待たない
     pub(crate) fn erase_rest(&self) {
         if self.erasing.get() && self.raw.busy_timeout(Duration::ZERO).is_ok() {
-            let _ = self.clean();
+            let _ = self.unhurried(|| self.clean());
             let _ = self.raw.busy_timeout(WAIT);
         }
     }
@@ -122,10 +137,15 @@ impl Store {
         self.erasing.set(false);
         Ok(true)
     }
-    /// できなければ、取っておいた場所を空けて、もう一度
+    /// できなければ、取っておいた場所を空けて、もう一度。ほかの接続を待つのは、1度だけにする
     fn with_spare<T>(&self, work: impl Fn() -> Result<T>) -> Result<T> {
         work().or_else(|e| match &self.spare {
-            Some(path) if std::fs::remove_file(path).is_ok() => work(),
+            Some(path) if std::fs::remove_file(path).is_ok() => {
+                self.raw.busy_timeout(Duration::ZERO)?;
+                let done = work();
+                self.raw.busy_timeout(WAIT)?;
+                done
+            }
             _ => Err(e),
         })
     }
@@ -157,32 +177,79 @@ impl Store {
     }
 }
 
-/// フォルダと記録のファイルを、本人だけのものにして用意する。登録の鍵を置くので、前からあるものも直す。
-/// -wal と -shm は、SQLite が記録のファイルと同じ権限で作る
-///
-/// 前からある記録のファイルは、開かない。SQLite のロックは、同じプロセスがそのファイルをどこかで閉じると、全部外れる
+/// フォルダの中の名前を、ディスクへ書き切る
 #[cfg(unix)]
-fn private(dir: &Path, file: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+/// フォルダを、ファイルのようには開けない
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+/// path そのものの名前を、ディスクへ書き切る。書き切ったら true。
+/// 親のフォルダは、使う側のものとは限らない。通れて書けるだけで読めないと、書き切れないが、使うのには困らないので、失敗にせず false
+pub(crate) fn sync_parent(path: &Path) -> std::io::Result<bool> {
+    let synced = match path.parent() {
+        Some(dir) if dir.as_os_str().is_empty() => sync_dir(Path::new(".")),
+        Some(dir) => sync_dir(dir),
+        None => Ok(()),
+    };
+    match synced {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+        synced => synced.map(|()| true),
+    }
+}
+/// 本人だけのフォルダにする。なければ作る
+#[cfg(unix)]
+fn private_dir(dir: &Path) -> std::io::Result<()> {
     use std::fs::{DirBuilder, set_permissions};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    set_permissions(dir, PermissionsExt::from_mode(0o700))?;
-    match create(file) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
-        _ => set_permissions(file, PermissionsExt::from_mode(0o600)),
-    }
+    set_permissions(dir, PermissionsExt::from_mode(0o700))
 }
 /// 権限の仕組みが違う OS では、置き場所のフォルダの決まりに任せる。使う側が、本人だけのフォルダを渡す
 #[cfg(not(unix))]
-fn private(dir: &Path, _file: &Path) -> std::io::Result<()> {
+fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
+}
+/// 前からあるファイルを、開かずに、本人だけのものに直す
+fn private_file(_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(())
+}
+/// 本人だけのフォルダの中の、本人だけのファイルを、読み書きできるように開く。なければ作る。前からあるものも、本人だけのものに直す
+pub(crate) fn private(dir: &Path, name: &str) -> std::io::Result<File> {
+    private_dir(dir)?;
+    let path = dir.join(name);
+    let mut how = private_options();
+    let file = how.read(true).create(true).truncate(false).open(&path)?;
+    private_file(&path)?;
+    Ok(file)
+}
+/// 登録の鍵を置く記録のファイルを、本人だけのものにして用意する。-wal と -shm は、SQLite が同じ権限で作る。
+/// 前からあるファイルは、開かない。SQLite のロックは、同じプロセスがそのファイルをどこかで閉じると、全部外れる
+fn private_db(dir: &Path, path: &Path) -> std::io::Result<()> {
+    private_dir(dir)?;
+    match create(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => private_file(path),
+        Err(e) => Err(e),
+        // 電源が切れても、フォルダごとなくならないように。親を書き切れない置き場所では、OS が書き切るのに任せる
+        Ok(_) => sync_dir(dir).and_then(|()| sync_parent(dir)).map(drop),
+    }
 }
 /// ないときだけ、本人だけのファイルを作る
 fn create(path: &Path) -> std::io::Result<File> {
+    private_options().create_new(true).open(path)
+}
+/// 作るときは、はじめから本人だけのものにする
+fn private_options() -> OpenOptions {
     let mut how = OpenOptions::new();
+    how.write(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
-    how.write(true).create_new(true).open(path)
+    how
 }
 /// 追記して書く形にする。はじめて開くのが、ほかのプロセスと同時だと、SQLite は待たずに断るので、ここで待つ
 fn to_wal(raw: &Connection) -> Result<()> {
@@ -226,10 +293,10 @@ impl Tx<'_> {
 
     // ---- meta ----
 
-    fn meta(&self, k: &str) -> Result<Option<String>> {
+    pub(crate) fn meta(&self, k: &str) -> Result<Option<String>> {
         self.get("SELECT v FROM meta WHERE k = ?", [k], |r| r.get(0))
     }
-    fn set_meta(&self, k: &str, v: &str) -> Result<()> {
+    pub(crate) fn set_meta(&self, k: &str, v: &str) -> Result<()> {
         self.run("INSERT OR REPLACE INTO meta VALUES (?, ?)", [k, v]).map(drop)
     }
     pub(crate) fn text(&self, k: &str) -> Result<Option<String>> {

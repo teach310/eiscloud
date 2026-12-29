@@ -1,4 +1,8 @@
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Cloud, CloudError, type CloudErrorCode, type CloudOptions, type SyncOutcome, type Writer } from '../src/client/index.ts';
+import type { Reply } from '../src/client/transport.ts';
 import { type Bodies, type Store, type StoredItem, TABLES, type Table, type Tables, type Tx } from '../src/client/store.ts';
 import { askClient } from './testkit.ts';
 
@@ -12,6 +16,8 @@ let tasks = 0;
 /** 終わりを待っている頼みごと */
 const waiting = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
 const opened = new Map<number, RustCloud>();
+/** 記録を残さない端末の、ファイルの中身を置く所。Linux ではメモリ。ディスクへ書き切るのを、試験のあいだ何万回も待たずに済む */
+const MEMORY = existsSync('/dev/shm') ? '/dev/shm' : tmpdir();
 
 /** TypeScript 版では項目ごと省くものを、同じように省く */
 function tidy(table: Table, row: Row): Row {
@@ -30,12 +36,29 @@ function tidy(table: Table, row: Row): Row {
 /** Rust 版の手元の記録。試験の側からは、TypeScript 版の表と同じ形に見える */
 export class RustStore implements Store {
   readonly id = stores++;
-  readonly bodies: Bodies = { put: async () => undefined, get: async () => undefined, keys: async () => [], del: async () => undefined };
-  /** dir を渡すと、ディスクに置く */
-  constructor(dir?: string) {
-    const { error } = JSON.parse(askClient('store', { id: this.id, ...(dir !== undefined && { dir }) }).text) as { error?: CloudErrorCode };
+  /** 中身のフォルダ。使うまでは、ない */
+  readonly #bodies: string;
+  /** 中身の、全部の大きさの上限 */
+  readonly limit: number | null;
+  /** 名前は、TypeScript 版の「中身#何番目」に合わせる。Rust 版は、1つのファイルを分けない */
+  readonly bodies: Bodies = {
+    put: () => none(),
+    get: async (k) => {
+      const path = join(this.#bodies, k.replace(/#0{6}$/, ''));
+      return existsSync(path) ? new Blob([readFileSync(path)]) : undefined;
+    },
+    keys: async () => (existsSync(this.#bodies) ? readdirSync(this.#bodies).map((name) => `${name}#000000`) : []),
+    del: () => none(),
+  };
+  /** dir を渡すと、記録をディスクに置く。なければ、ファイルの中身だけを置く */
+  constructor({ dir, limit = null }: { dir?: string; limit?: number | null } = {}) {
+    this.limit = limit;
+    this.#bodies = dir === undefined ? join(MEMORY, `eiscloud-bodies-${process.pid}-${this.id}`) : join(dir, 'bodies');
+    const { error } = JSON.parse(askClient('store', { id: this.id, ...(dir === undefined ? { bodies: this.#bodies } : { dir }) }).text) as { error?: CloudErrorCode };
     if (error) throw new CloudError(error);
+    this.#temporary = dir === undefined;
   }
+  readonly #temporary: boolean;
   text(table: Table): string {
     return askClient('table', { id: this.id, table }).text;
   }
@@ -50,7 +73,10 @@ export class RustStore implements Store {
     return (JSON.parse(askClient('sql', { id: this.id }, sql).text) as { ok: boolean }).ok;
   }
   async tx<T>(_mode: 'readonly' | 'readwrite', fn: (tx: Tx) => Promise<T>): Promise<T> {
-    const save = (table: Table, rows: Row[]) => this.load(JSON.stringify({ [table]: rows }));
+    const save = (table: Table, rows: Row[]) => {
+      if (table === 'files' || table === 'hashes') throw new Error('まだ書けない');
+      this.load(JSON.stringify({ [table]: rows }));
+    };
     return fn({
       get: async <K extends Table>(table: K, key: string | number) => this.rows(table).find((r) => r['k'] === key) as Tables[K] | undefined,
       all: async <K extends Table>(table: K) => this.rows(table) as unknown as Tables[K][],
@@ -60,7 +86,10 @@ export class RustStore implements Store {
     });
   }
   close(): void {
+    // 端末が残っていると、試験の世界が、丸ごとメモリに残る
+    for (const cloud of opened.values()) if (cloud.store === this) cloud.kill();
     askClient('closeStore', { id: this.id });
+    if (this.#temporary) rmSync(this.#bodies, { recursive: true, force: true });
   }
 }
 
@@ -103,7 +132,19 @@ export class RustSnapStore extends RustStore {
 type Event =
   | { t: 'call'; cloud: number; call: number; path: string; key: string | null; body: unknown }
   | { t: 'done'; task: number; value?: unknown; error?: CloudErrorCode }
-  | { t: 'changed'; cloud: number };
+  | { t: 'changed'; cloud: number }
+  | { t: 'part'; cloud: number; call: number; key: string; group: string; id: string; part: number; hash: string; hex: string }
+  | { t: 'get'; cloud: number; call: number; key: string; group: string; id: string; hash: string; from: number }
+  | { t: 'next'; cloud: number; call: number; stream: number }
+  | { t: 'sleep'; cloud: number; call: number; ms: number }
+  | { t: 'stop'; call: number }
+  | { t: 'close'; stream: number }
+  | { t: 'progress'; task: number; done: number; size: number };
+type Call = Extract<Event, { cloud: number; call: number }>;
+/** 途中でやめられるもの。通信と、待っている時間 */
+const going = new Map<number, AbortController>();
+const streams = new Map<number, AsyncIterator<Uint8Array>>();
+const watching = new Map<number, (done: number, size: number) => void>();
 
 /**
  * Rust 版（client/）を、TypeScript 版と同じ窓口で動かす。通信は、試験が渡した transport を通る。
@@ -113,7 +154,7 @@ export class RustCloud implements Client {
   readonly id = clouds++;
   readonly #o: CloudOptions;
   readonly #random: { state: number } | null;
-  readonly #store: RustStore;
+  readonly store: RustStore;
   readonly #listeners = new Set<() => void>();
   readonly #tasks = new Set<number>();
   #person: string | null = null;
@@ -121,11 +162,11 @@ export class RustCloud implements Client {
   #dead = false;
 
   constructor(store: RustStore, o: CloudOptions, random: { state: number } | null) {
-    this.#store = store;
+    this.store = store;
     this.#o = o;
     this.#random = random;
     opened.set(this.id, this);
-    const text = askClient('open', { id: this.id, store: store.id, now: this.#now(), mergeMs: o.mergeMs ?? 60_000 }).text;
+    const text = askClient('open', { id: this.id, store: store.id, now: this.#now(), mergeMs: o.mergeMs ?? 60_000, partBytes: o.partBytes ?? 4 * 1024 * 1024, ...(store.limit !== null && { keepBytes: store.limit }) }).text;
     this.#state(text);
   }
   #now(): number {
@@ -136,32 +177,69 @@ export class RustCloud implements Client {
     if (s.error) throw new CloudError(s.error);
     [this.#person, this.#rebuilt] = [s.person, s.rebuilt];
     for (const e of s.events) {
-      const cloud = e.t === 'done' ? undefined : opened.get(e.cloud);
-      if (e.t === 'call') {
-        if (cloud) void cloud.#send(e);
-      } else if (e.t === 'changed') {
-        if (cloud) cloud.#listeners.forEach((fn) => fn());
-      } else {
+      if (e.t === 'done') {
         const task = waiting.get(e.task);
         waiting.delete(e.task);
         if (e.error) task?.reject(new CloudError(e.error));
         else task?.resolve(e.value);
+      } else if (e.t === 'progress') watching.get(e.task)?.(e.done, e.size);
+      else if (e.t === 'stop') {
+        going.get(e.call)?.abort();
+        going.delete(e.call);
+      } else if (e.t === 'close') {
+        void streams.get(e.stream)?.return?.();
+        streams.delete(e.stream);
+      } else {
+        const cloud = opened.get(e.cloud);
+        if (!cloud) continue;
+        if (e.t === 'changed') cloud.#listeners.forEach((fn) => fn());
+        else void cloud.#answer(e);
       }
     }
   }
   #ask(op: string, header: object, body: string): void {
     const r = askClient(op, { id: this.id, now: this.#now(), random: this.#random?.state ?? null, ...header }, body);
     if (this.#random) this.#random.state = r.random;
-    if (this.#store instanceof RustSnapStore) this.#store.touched();
+    if (this.store instanceof RustSnapStore) this.store.touched();
     this.#state(r.text);
   }
-  async #send({ call, path, key, body }: Extract<Event, { t: 'call' }>): Promise<void> {
-    const reply = await this.#o.transport!(path, key, body).catch(() => null);
-    if (this.#dead) return;
-    this.#ask('reply', { call, ...(reply && { status: reply.status, ...(reply.server && { server: reply.server }) }) }, reply ? JSON.stringify(reply.body) : '');
+  /** 頼まれた通信をして、返事を渡す。失敗したら、届かなかったことにする */
+  async #answer(e: Call): Promise<void> {
+    const stop = new AbortController();
+    going.set(e.call, stop);
+    const got = await this.#serve(e, stop.signal).catch(() => ({ header: {}, body: '' }));
+    going.delete(e.call);
+    if (this.#dead || stop.signal.aborted) return;
+    this.#ask('reply', { call: e.call, ...got.header }, got.body);
   }
-  #do<T>(what: string, args: object = {}): Promise<T> {
-    const task = tasks++;
+  async #serve(e: Call, signal: AbortSignal): Promise<{ header: { status?: number; server?: string }; body: string }> {
+    const reply = ({ status, body, server }: Reply) => ({ header: { status, ...(server && { server }) }, body: JSON.stringify(body) });
+    switch (e.t) {
+      case 'call': return reply(await this.#o.transport!(e.path, e.key, e.body));
+      case 'part': {
+        const { key, group, id, part, hash } = e;
+        const sent = (bytes: number) => void (this.#dead || signal.aborted || this.#ask('sent', { call: e.call, bytes }, ''));
+        return reply(await this.#o.files!.send(key, { group, id, part, hash }, new Blob([Buffer.from(e.hex, 'hex')]), sent, signal));
+      }
+      case 'get': {
+        const { key, group, id, hash, from } = e;
+        const { status, body } = await this.#o.files!.receive(key, { group, id, hash }, from, signal);
+        if (body) streams.set(e.call, body[Symbol.asyncIterator]());
+        return { header: { status }, body: body ? 'stream' : '' };
+      }
+      case 'next': {
+        const got = await streams.get(e.stream)!.next();
+        return { header: { status: got.done ? 204 : 200 }, body: got.done ? '' : Buffer.from(got.value).toString('hex') };
+      }
+      case 'sleep':
+        await new Promise<void>((done) => {
+          const timer = setTimeout(done, e.ms);
+          signal.addEventListener('abort', () => (clearTimeout(timer), done()));
+        });
+        return { header: { status: 200 }, body: '' };
+    }
+  }
+  #do<T>(what: string, args: object = {}, task = tasks++): Promise<T> {
     this.#tasks.add(task);
     const done = new Promise<T>((resolve, reject) => waiting.set(task, { resolve: resolve as (v: unknown) => void, reject }));
     try {
@@ -178,7 +256,7 @@ export class RustCloud implements Client {
     this.#dead = true;
     this.#tasks.forEach((t) => waiting.delete(t));
     opened.delete(this.id);
-    askClient('kill', { id: this.id });
+    this.#state(askClient('kill', { id: this.id }).text);
   }
 
   get person(): string | null {
@@ -221,7 +299,16 @@ export class RustCloud implements Client {
   held: Client['held'] = (service) => this.#do('held', { ...(service !== undefined && { service }) });
   blockedShares: Client['blockedShares'] = (service) => this.#do('blockedShares', { ...(service !== undefined && { service }) });
   resendHeld: Client['resendHeld'] = (key, scope) => this.#do('resendHeld', { key, scope });
-  saveHeldAsNew: Client['saveHeldAsNew'] = (key) => this.#do('saveHeldAsNew', { key });
+  saveHeldAsNew: Client['saveHeldAsNew'] = async (key, fix) => {
+    const held = this.store.rows('held').find((h) => h['k'] === key) as { group: string; data: unknown; files?: string[] } | undefined;
+    if (!fix || !held) return this.#do('saveHeldAsNew', { key });
+    // 新しい ID を先に決めておき、fix が書き直した中身と一緒に渡す。順番は、まとまり、ファイル
+    const newId = () => this.#o.newId!();
+    const group = newId();
+    const there = new Set(this.store.rows('files').filter((f) => f['state'] === 'here' || f['state'] === 'unsent').map((f) => f['k']));
+    const ids = new Map((held.files ?? []).map((id) => [id, there.has(`${held.group}/${id}`) ? newId() : null]));
+    return this.#do('saveHeldAsNew', { key, ids: [group, ...[...ids.values()].filter((id) => id !== null)], data: JSON.stringify(fix(held.data, ids)) });
+  };
   discardHeld: Client['discardHeld'] = (key) => this.#do('discardHeld', { key });
   history: Client['history'] = (group, id, before = null) => this.#do('history', { group, id, before });
   trash: Client['trash'] = (before = null) => this.#do('trash', { before });
@@ -238,18 +325,43 @@ export class RustCloud implements Client {
     this.kill();
   }
 
-  // まだない
-  files: Client['files'] = async () => [];
-  sendFiles: Client['sendFiles'] = async () => 'ok';
-  addFile: Client['addFile'] = () => none();
-  openFile: Client['openFile'] = () => none();
-  stopFile: Client['stopFile'] = () => none();
-  fileUsage: Client['fileUsage'] = () => none();
-  start(): void {
-    void none();
+  files: Client['files'] = (group) => this.#do('files', { ...(group !== undefined && { group }) });
+  sendFiles: Client['sendFiles'] = () => this.#do('sendFiles');
+  addFile: Client['addFile'] = async (group, blob) => this.#do('addFile', { group, hex: Buffer.from(await blob.arrayBuffer()).toString('hex') });
+  openFile: Client['openFile'] = async (group, id, { ref, onProgress, signal } = {}) => {
+    if (signal?.aborted) throw new CloudError('offline');
+    const task = tasks++;
+    if (onProgress) watching.set(task, onProgress);
+    const stop = () => {
+      const wait = waiting.get(task);
+      waiting.delete(task);
+      if (!wait || this.#dead) return;
+      this.#ask('cancel', { task }, '');
+      wait.reject(new CloudError('offline'));
+    };
+    signal?.addEventListener('abort', stop);
+    try {
+      return new Blob([Buffer.from(await this.#do<string>('openFile', { group, id, ...(ref && { ref }) }, task), 'hex')]);
+    } finally {
+      watching.delete(task);
+      signal?.removeEventListener('abort', stop);
+    }
+  };
+  stopFile: Client['stopFile'] = (group, id) => this.#do('stopFile', { group, id });
+  fileUsage: Client['fileUsage'] = () => this.#do('fileUsage');
+
+  /** 動かし続けている頼みごと */
+  #running: number | null = null;
+  start(everyMs = 15_000): void {
+    if (this.#running !== null) return;
+    this.#running = tasks++;
+    void this.#do('run', { every: everyMs }, this.#running);
   }
   stop(): void {
-    void none();
+    if (this.#running === null || this.#dead) return;
+    waiting.delete(this.#running);
+    this.#ask('cancel', { task: this.#running }, '');
+    this.#running = null;
   }
 }
-const none = (): Promise<never> => Promise.reject(new Error('Rust 版には、まだない'));
+const none = (): Promise<never> => Promise.reject(new Error('中身は、Rust 版が書く'));

@@ -851,16 +851,25 @@ fn take(home: &Home<'_>, vault: &Vault<'_>, rules: &Rules, r: &mut Report) -> Re
         needed.iter().chain(&store.bodies).map(|(id, b)| (*id, *b)).filter(|(id, b)| !added.contains(id) && shelf.has(id, b)).collect();
     old.sort_by_key(|(id, _)| *id);
     old.dedup_by_key(|(id, _)| *id);
+    // 控えにあるのに、一番新しい世代に載っていないものは、前の回に取り直せなかったもの（か、途中で切れた回に写したもの）。
+    // 順番とは別に、はじめに読み直す。大きさだけでは、壊れているのか分からないため
+    let listed: HashSet<Id> = store.generations.last().map_or_else(HashSet::new, |g| g.files.iter().copied().collect());
+    let (again, mut old): (Vec<_>, Vec<_>) = old.into_iter().partition(|(id, _)| needed.contains_key(id) && !listed.contains(id));
     let from = store.generations.last().map_or([0; 16], |g| g.checked);
     let start = old.partition_point(|(id, _)| *id <= from);
     old.rotate_left(start);
     let enough = old.iter().map(|(_, b)| b.size).sum::<u64>() / RECHECK;
     let mut checked = from;
-    for (id, body) in old {
-        if checked != from && r.checked_bytes >= enough {
-            break;
+    // 前の回の分は、順番の量に数えない。何度も取り直せないものがあっても、ほかの読み直しは進む
+    let mut turned = 0;
+    for (turn, (id, body)) in again.into_iter().map(|f| (false, f)).chain(old.into_iter().map(|f| (true, f))) {
+        if turn {
+            if checked != from && turned >= enough {
+                break;
+            }
+            checked = id;
+            turned += body.size;
         }
-        checked = id;
         r.checked_bytes += body.size;
         let (source, target) = (home.whole(&id, body), vault.file(&id, &body));
         if needed.contains_key(&id) {
@@ -878,6 +887,10 @@ fn take(home: &Home<'_>, vault: &Vault<'_>, rules: &Rules, r: &mut Report) -> Re
             Err(e) => {
                 unread(e)?;
                 r.unread += 1;
+                // 前の回に取り直せなかったものは、確認できるまで、世代に載せない
+                if !turn {
+                    shelf.lose(&id);
+                }
             }
             Ok(false) if matches!(copy(&source, &target).map_err(there)?, Copied::Done) => r.repaired += 1,
             Ok(false) => {
