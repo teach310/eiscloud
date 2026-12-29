@@ -1,8 +1,11 @@
 //! サーバーの返事を、手元の記録に入れる
 
+use std::cell::Cell;
+
 use rusqlite::{Row, params};
 
 use crate::error::{Code, Result};
+use crate::files;
 use crate::protocol::Status;
 use crate::store::Tx;
 use crate::wire::{Fields, GroupRow, ItemRow, status};
@@ -10,6 +13,8 @@ use crate::wire::{Fields, GroupRow, ItemRow, status};
 pub(crate) struct Receiver<'a> {
     pub tx: &'a Tx<'a>,
     pub person: &'a str,
+    /// 消したファイルの中身が、まだ置き場にある
+    pub dropped: &'a Cell<bool>,
 }
 
 impl Receiver<'_> {
@@ -42,14 +47,18 @@ impl Receiver<'_> {
         tx.set_text("seen", &token)?;
 
         // ここまで来たら、サーバーのある時点の姿が全部そろっている
-        if tx.flag("sweep")? {
+        let sweep = tx.flag("sweep")?;
+        if sweep {
             for group in tx.all("SELECT k FROM groups WHERE mark <> ?", [mark], |r| r.get::<_, String>(0))? {
                 self.drop_group(&group)?;
             }
+        }
+        tx.run("UPDATE groups SET ready = 1 WHERE ready = 0", [])?;
+        files::check(tx, self.dropped)?;
+        if sweep {
             tx.run("DELETE FROM items WHERE mark <> ?", [mark])?;
             tx.set_flag("sweep", false)?;
         }
-        tx.run("UPDATE groups SET ready = 1 WHERE ready = 0", [])?;
         Ok(true)
     }
 
@@ -66,6 +75,9 @@ impl Receiver<'_> {
         // なければ、別の Cloud が先に受け取った
         let Some(op) = tx.get("SELECT k, kind, group_id, id FROM outbox WHERE uid = ?", [&uid], read)? else { return Ok(()) };
         let status = status(r.get("status").ok_or(Code::Server)?)?;
+        if status == Status::NoFile && op.kind == "put" && files::send_first(tx, &op.group, op.k)? {
+            return Ok(());
+        }
         if status != Status::Ok {
             tx.run(
                 "INSERT OR REPLACE INTO held
@@ -111,7 +123,8 @@ impl Receiver<'_> {
         // 家族のまとまりは、共有され直すたびに中身を丸ごと受け取り直す。
         // 「自分だけ」の間に消えた件は、そのことが家族には届かないため
         if old.is_some() && !mine {
-            self.drop_group(&row.group)?;
+            self.delete_group(&row.group)?;
+            files::group_again(tx, &row.group)?;
         }
         let ready = mine && old.map_or(from_result, |(_, ready)| ready);
         tx.run(
@@ -146,11 +159,19 @@ impl Receiver<'_> {
                 "INSERT INTO refs VALUES (?, ?, ?, ?, ?, ?, ?)",
                 params![row.group, row.id, pos as i64, f.id, f.size, f.hash, f.missing],
             )?;
+            if f.missing {
+                files::missing(tx, &row.group, f)?;
+            }
         }
         Ok(())
     }
 
+    /// まとまりが見えなくなった
     fn drop_group(&self, group: &str) -> Result<()> {
+        self.delete_group(group)?;
+        files::group_gone(self.tx, group, self.dropped)
+    }
+    fn delete_group(&self, group: &str) -> Result<()> {
         self.tx.run("DELETE FROM items WHERE group_id = ?", [group])?;
         self.tx.run("DELETE FROM groups WHERE k = ?", [group]).map(drop)
     }

@@ -308,6 +308,17 @@ impl Trash {
         Ok(Trash { items: f.list("items")?.into_iter().map(one).collect::<Result<_>>()?, next: f.maybe_int("next") })
     }
 }
+/// ファイルを置く場所の、使っている量と上限（バイト）
+pub struct Usage {
+    pub used: i64,
+    pub limit: i64,
+}
+impl Usage {
+    pub(crate) fn parse(text: &str) -> Result<Usage> {
+        let f = Fields::parse(text)?;
+        Ok(Usage { used: f.int("used")?, limit: f.int("limit")? })
+    }
+}
 #[derive(Clone)]
 pub struct Person {
     pub id: String,

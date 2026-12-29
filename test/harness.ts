@@ -14,10 +14,24 @@ export const DAY = 24 * 60 * MIN;
 export type Engine = 'ts' | 'rust' | 'mix';
 /** 試験で使う版。環境変数 EISCLOUD_CLIENT で変える */
 export const testing: { client: Engine } = { client: (process.env['EISCLOUD_CLIENT'] ?? 'ts') as Engine };
-/** ファイルを使う試験に付ける。Rust 版には、まだファイルがない */
-export const withFiles = { skip: testing.client !== 'ts' && 'Rust 版には、まだファイルがない' };
+/** 乱数試験の回数。Rust 版では、同じことの繰り返しなので減らす（たくさん回すのは npm run test:long） */
+export const rounds = (n: number): number => (testing.client === 'ts' ? n : Math.ceil(n / 10));
 
 export type Fault = 'none' | 'drop_request' | 'drop_reply';
+
+/** 端末の置き場に上限がある端末 */
+class SmallStore extends MemoryStore {
+  constructor(limit: number) {
+    super();
+    const { put, get, keys } = this.bodies;
+    this.bodies.put = async (k, body) => {
+      let total = body.size;
+      for (const key of await keys()) if (key !== k) total += (await get(key))?.size ?? 0;
+      if (total > limit) throw new DOMException('full', 'QuotaExceededError');
+      return put(k, body);
+    };
+  }
+}
 
 /** HTTP の代わりに、同じ窓口を直接呼ぶサーバー。控えと復元、通信の失敗を試せる */
 export class World implements Outside {
@@ -37,11 +51,11 @@ export class World implements Outside {
   readonly #people = new Map<string, string>();
   #files = 0;
   readonly #stores: Store[] = [];
-  /** 端末の、手元の記録の置き場所。これで、どちらの版を使うかが決まる */
-  store(): Store {
+  /** 端末の、手元の記録の置き場所。これで、どちらの版を使うかが決まる。limit は、置けるファイルの、全部の大きさ */
+  store(limit: number | null = null): Store {
     const { client } = testing;
     const rust = client === 'rust' || (client === 'mix' && (this.random ? this.random.chance(0.5) : this.#stores.length % 2 === 0));
-    const store = rust ? new RustStore() : new MemoryStore();
+    const store = rust ? new RustStore({ limit }) : limit === null ? new MemoryStore() : new SmallStore(limit);
     this.#stores.push(store);
     return store;
   }

@@ -1,17 +1,20 @@
 //! 端末の側の同期の部品。`src/client/`（TypeScript）と同じ動きをする。決まりは docs/design.md にある。
 //!
-//! - OS に依るのは、手元の記録を本人だけのものにする所だけ（`store.rs`）。通信、時計、乱数は、使う側が渡す（[`outside`]）
+//! - OS に依るのは、手元の記録を本人だけのものにする所だけ（`store.rs`）。通信、時計、乱数、別のスレッドは、使う側が渡す（[`outside`]）
 //! - 1つのスレッドで動かす。件もファイルの中身も、丸ごとメモリに載せない
 //! - 待っている途中で呼び出しをやめても、手元の記録は「そこで落ちた」ときと同じ姿になる
 
 #![forbid(unsafe_code)]
 
+pub mod bodies;
 pub mod cloud;
 mod enqueue;
 pub mod error;
+pub mod files;
 /// サーバーと同じ読み書き。写しを作らず、同じファイルを読む
 #[path = "../../server/src/json.rs"]
 pub mod json;
+mod once;
 pub mod outside;
 /// サーバーと同じ上限と ID の形
 #[path = "../../server/src/protocol.rs"]
@@ -21,7 +24,9 @@ mod recover;
 pub mod store;
 mod wire;
 
-pub use cloud::{Cloud, GroupView, Held, ItemFile, ItemView, Options, Outcome, Writer};
+pub use bodies::Body;
+pub use cloud::{Cloud, GroupView, Held, ItemFile, ItemView, NewFile, Options, Outcome, Writer};
 pub use error::{Code, Error, Result};
+pub use files::{FileState, FileView, Progress};
 pub use store::Forgot;
-pub use wire::{Device, FileRef, History, Me, Person, Trash, Trashed, Version};
+pub use wire::{Device, FileRef, History, Me, Person, Trash, Trashed, Usage, Version};

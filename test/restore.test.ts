@@ -1253,8 +1253,9 @@ test('「家族」にして番号が進んでも、オフラインで待って�
       await settle(mac, phone, other);
       const seen = [await phone.view(), await mac.view(), await other.view()].map((v) => v[`${g}/x`] ?? null);
       const { versions } = await phone.cloud.history(g, 'x');
+      const held = await mac.cloud.held();
       w.end();
-      return [seen, versions.map((v) => [v.data, v.lost]), (await mac.cloud.held()).length];
+      return [seen, versions.map((v) => [v.data, v.lost]), held.length];
     };
     const [plain, toggled] = [await run(false), await run(true)];
     assert.deepEqual(toggled, plain, [act, saw, clock, loser].join());

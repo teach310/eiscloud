@@ -4,6 +4,7 @@ use rusqlite::{Row, params};
 
 use crate::cloud::GroupView;
 use crate::error::{Code, Result};
+use crate::files::unlink_op;
 use crate::json::Raw;
 use crate::protocol::{CANCELS, DATA_BYTES, DATA_DEPTH, FILES, SHOWN, Scope, is_file_id, is_group_id, is_item_id, is_service, owner_of};
 use crate::store::Tx;
@@ -288,12 +289,15 @@ impl Queue<'_> {
             // 本人が選んで送り直した分や、履歴から戻した分はまとめない。前後の版も履歴に残す
             let merged = last.filter(|l| approved.is_none() && l.put && !l.tried && (self.at - l.since).abs() < self.merge_ms);
             if let Some(last) = &merged {
+                unlink_op(self.tx, group, last.k, self.at)?;
                 self.remove(last.k)?;
             }
             let since = if approved.is_some() { 0 } else { merged.map_or(self.at, |l| l.since) };
             let scope = approved.unwrap_or(g.scope).as_str();
             let k = self.append(uid, &g.service, group, &Entry { kind: "put", data: Some(&data), scope: Some(scope), since, ..seen })?;
             for (pos, file) in files.iter().enumerate() {
+                // 一度見えなくなったまとまりが、また見えている。送り終えても端末に残す。また見えなくなれば、そのときに決め直す
+                self.tx.run("UPDATE files SET gone = 0 WHERE group_id = ? AND id = ? AND gone = 1", [group, file])?;
                 self.tx.run("INSERT INTO outbox_files VALUES (?, ?, ?)", params![k, pos as i64, file])?;
             }
         } else {
