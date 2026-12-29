@@ -106,6 +106,8 @@ pub fn resolve(server: &Server, known: impl Fn(&Id) -> bool, place: Place) -> Tr
         }
         done.extend(path);
     }
+    // 件の数だけの一時的な表は、要らなくなったら捨てる
+    drop(done);
 
     let mut inside: BTreeMap<Option<&str>, Vec<&str>> = BTreeMap::new();
     for (&id, at) in &up {
@@ -118,6 +120,7 @@ pub fn resolve(server: &Server, known: impl Fn(&Id) -> bool, place: Place) -> Tr
     let units = |s: &str| if place.os == Os::Windows { s.encode_utf16().count() } else { s.len() };
     let mut dirs: Vec<(Option<&str>, usize, usize, Option<Why>)> = vec![(None, place.root, 0, None)];
     dirs.extend(up.iter().filter(|(_, at)| **at == Up::Wait).map(|(id, _)| (Some(*id), 0, 0, Some(Why::Wait))));
+    drop(up);
     while let Some((dir, length, depth, not)) = dirs.pop() {
         let Some(mut ids) = inside.remove(&dir) else { continue };
         ids.sort_by_key(|id| (live[id].node.made, *id));
