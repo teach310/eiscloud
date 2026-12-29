@@ -33,8 +33,6 @@ const send = async (d: Device) => {
   await d.sync();
   assert.equal(await d.cloud.sendFiles(), 'ok');
 };
-/** 定期的な同期は、本物の通信と一緒に Rust 版にも作る */
-const withStart = { skip: testing.client !== 'ts' && 'Rust 版には、まだない' };
 /** 次の受け取りを、半分まで届いたところで止める。返ってきた関数を呼ぶと、続きが届く */
 const halfway = (d: Device): { half: Promise<void>; go: () => void } => {
   const { receive } = d.files;
@@ -1324,7 +1322,7 @@ test('ファイルを預けた直後に止まり、使う件を送っていな�
   w.end();
 });
 
-test('start() で動かしていて、置き場がいっぱいで送れないファイルが残っても、同期を続けて繰り返さない', withStart, async () => {
+test('start() で動かしていて、置き場がいっぱいで送れないファイルが残っても、同期を続けて繰り返さない', async () => {
   const { w, phone } = await family();
   const g = await phone.create('things', 'private');
   await phone.sync();

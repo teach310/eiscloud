@@ -1,14 +1,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::rc::Rc;
 
 use rusqlite::{Row, params};
+use tokio::sync::Notify;
 
 use crate::enqueue::{Change, Queue, view};
 use crate::error::{Code, Error, Result};
 use crate::files::{self, Files};
 use crate::json::Raw;
-use crate::once::Once;
+use crate::once::{First, Once, first};
 use crate::outside::{Net, Outside, Reply, new_id};
 use crate::protocol::{OPS_PER_REQUEST, PART_BYTES, SERVERS, Scope, owner_of};
 use crate::receive::Receiver;
@@ -143,6 +145,8 @@ pub struct Cloud {
     listener: RefCell<Option<Listener>>,
     syncing: Once<Outcome>,
     again: Cell<bool>,
+    /// [`Cloud::run`] に、次の間隔を待たずに同期してもらう
+    wake: Notify,
 }
 
 impl Cloud {
@@ -160,6 +164,7 @@ impl Cloud {
             listener: RefCell::new(None),
             syncing: Once::default(),
             again: Cell::new(false),
+            wake: Notify::new(),
         };
         // できなくても、次に開いたときに片づける
         let _ = cloud.tidy().await;
@@ -362,6 +367,7 @@ impl Cloud {
         })?;
         self.changed();
         self.clean_up().await;
+        self.wake();
         Ok(())
     }
 
@@ -499,7 +505,9 @@ impl Cloud {
 
     pub(crate) async fn call(&self, path: &str, body: String, key: Option<&str>) -> Result<Reply> {
         let reply = self.net.call(path, key, body).await.map_err(|_| Code::Offline)?;
-        if !Raw::parse(&reply.body).is_some_and(|v| v.is_object() || v.is_array()) {
+        // JSON でないのは、途中の機械が代わりに答えたとき。サーバーには届いていない
+        let body = Raw::parse(&reply.body).ok_or(Code::Offline)?;
+        if !body.is_object() && !body.is_array() {
             return Err(Code::Server.into());
         }
         // 待つ間に登録が変わっていたら、いまの登録のことではない
@@ -536,6 +544,33 @@ impl Cloud {
         self.store.erase_rest();
         let work = async || self.sync_all().await.map_or_else(Outcome::from, |()| Outcome::Ok);
         self.syncing.run(|| self.again.set(true), work).await
+    }
+    /// すぐに一度、そのあと every ミリ秒ごとと、書いたときに同期する。ファイルは、その横で送る。
+    /// 終わらないので、やめるときは、待つのをやめる
+    pub async fn run(&self, every: u64) -> Infallible {
+        let synced = Notify::new();
+        let sync = async {
+            loop {
+                if self.sync().await == Outcome::Ok {
+                    synced.notify_one();
+                }
+                first(self.outside.sleep(every), self.wake.notified()).await;
+            }
+        };
+        let send = async {
+            loop {
+                synced.notified().await;
+                // 同期し終えたところなので、送るファイルがなければ、もう同期しない。送れないものが残っていても、休みなく繰り返さない
+                self.send_after(true).await;
+            }
+        };
+        match first(sync, send).await {
+            First::A(never) | First::B(never) => never,
+        }
+    }
+    /// [`Cloud::run`] に、すぐ同期してもらう。つながったときや、画面に戻ったときに呼ぶ
+    pub fn wake(&self) {
+        self.wake.notify_one();
     }
     async fn sync_all(&self) -> Result<()> {
         loop {

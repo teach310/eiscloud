@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { type TestContext, test } from 'node:test';
+import { DEVICE, Program } from './device.ts';
+import { cli, kill, serve, side } from './process.ts';
+
+// Rust 版の端末を、本物の通信で、本物のサーバーにつなぐ
+
+const MB = 1024 * 1024;
+async function site(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'eiscloud-device-'));
+  const db = join(dir, 'x.db');
+  const person = cli(db, 'person', 'add', 'one', '--admin');
+  const env = { EISCLOUD_FREE_GB: '0' };
+  let { child, port } = await serve(db, 0, env);
+  const programs: Program[] = [];
+  t.after(async () => {
+    for (const p of programs) await p.kill();
+    await kill(child, 'SIGKILL');
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const start = async (name: string): Promise<Program> => {
+    const p = await Program.start(join(dir, name), `http://127.0.0.1:${port}`);
+    programs.push(p);
+    return p;
+  };
+  return {
+    dir, start, db: side(db),
+    /** 登録した端末 */
+    device: async (name: string): Promise<Program> => {
+      const p = await start(name);
+      assert.equal(await p.ask('register', cli(db, 'code', person)), 'ok');
+      return p;
+    },
+    restart: async (while_: () => Promise<void>): Promise<void> => {
+      await kill(child, 'SIGKILL');
+      await while_();
+      ({ child } = await serve(db, port, env));
+    },
+    file: (name: string, size: number): { path: string; bytes: Buffer } => {
+      const [path, bytes] = [join(dir, name), randomBytes(size)];
+      writeFileSync(path, bytes);
+      return { path, bytes };
+    },
+  };
+}
+const until = async (what: () => boolean | Promise<boolean>): Promise<void> => {
+  const end = Date.now() + 20_000;
+  while (!(await what())) {
+    assert.ok(Date.now() < end, '20秒たっても、そうならない');
+    await new Promise((done) => setTimeout(done, 5));
+  }
+};
+
+test('登録して、書いて、ファイルを送ると、別の端末で同じ中身になる。サーバーが止まっていても書けて、動けば届く', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.device('one'), await s.device('two')];
+  const g = await one.ask('group');
+  assert.equal(await one.ask('many', g, 450, 5000), 'ok'); // 1回では送りきれない量
+  const files = [s.file('a', 0), s.file('b', 1), s.file('c', 4 * MB), s.file('d', 9 * MB + 5)];
+  const ids: string[] = [];
+  await s.restart(async () => {
+    for (const [i, f] of files.entries()) ids.push(await one.ask('attach', g, `f${i}`, f.path));
+    assert.equal(await one.ask('sync'), 'offline');
+    assert.equal(await one.ask('send'), 'offline');
+  });
+  assert.equal(await one.ask('send'), 'ok');
+  assert.equal(await one.ask('pending'), '0');
+  assert.equal(await two.ask('sync'), 'ok');
+  assert.equal(await two.ask('items', g), await one.ask('items', g));
+  const to = join(s.dir, 'got');
+  mkdirSync(to);
+  assert.equal(await two.ask('open', g, to, ...ids), String(13 * MB + 6));
+  for (const [i, f] of files.entries()) assert.ok(readFileSync(join(to, ids[i]!)).equals(f.bytes));
+});
+
+test('送っている途中、受け取っている途中で強制終了しても、続きから始まり、同じ中身になる', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.device('one'), await s.device('two')];
+  const g = await one.ask('group');
+  const f = s.file('big', 60 * MB);
+  const id = await one.ask('attach', g, 'a', f.path);
+  assert.equal(await one.ask('sync'), 'ok');
+  one.tell('send');
+  const parts = () => s.db.get<{ n: number }>('SELECT count(*) AS n FROM parts')!.n;
+  await until(() => parts() >= 3);
+  await one.kill();
+  const there = parts();
+  assert.ok(there >= 3 && there < 15, `${there}`);
+  const again = await s.start('one');
+  // 落ちた端末が持っていた、送る役の期限（15秒）が切れるまでは送らない
+  await until(async () => (await again.ask('send')) === 'ok' && (await again.ask('pending')) === '0');
+  assert.equal(await two.ask('sync'), 'ok');
+
+  const to = join(s.dir, 'got');
+  mkdirSync(to);
+  two.tell('open', g, to, id);
+  const got = () => two.rows<{ n: number }>('SELECT count(*) AS n FROM hashes')[0]!.n;
+  await until(() => got() >= 3);
+  await two.kill();
+  const had = got();
+  assert.ok(had >= 3 && had < 15, `${had}`);
+  const next = await s.start('two');
+  assert.equal(await next.ask('open', g, to, id), String(60 * MB));
+  assert.ok(readFileSync(join(to, id)).equals(f.bytes));
+});
+
+test('run で動かしていると、書いたらすぐ、ファイルも一緒に届き、もう1台にも伝わる', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.device('one'), await s.device('two')];
+  const g = await one.ask('group');
+  assert.equal(await one.ask('run', 3_600_000), 'ok');
+  assert.equal(await two.ask('run', 50), 'ok');
+  await one.ask('many', g, 3, 10);
+  const id = await one.ask('attach', g, 'f', s.file('x', 5 * MB).path);
+  await until(async () => (await two.ask('items', g)) === '4 42');
+  assert.equal(await one.ask('files'), `here:${5 * MB}/${5 * MB} `);
+  mkdirSync(join(s.dir, 'got'));
+  assert.equal(await two.ask('open', g, join(s.dir, 'got'), id), String(5 * MB));
+  // 止めたら、もう送らない
+  assert.equal(await one.ask('stop'), 'ok');
+  await one.ask('many', g, 1, 20);
+  await new Promise((done) => setTimeout(done, 200));
+  assert.equal(await one.ask('pending'), '1');
+});
+
+test('途中の機械が、JSON でない返事や、とちゅうで切れた返事をしたら、つながらないのと同じ。書いたものは残る', async (t) => {
+  const s = await site(t);
+  const one = await s.device('one');
+  const g = await one.ask('group');
+  assert.equal(await one.ask('sync'), 'ok');
+  await one.ask('many', g, 1, 10);
+  await one.kill();
+  const replies: [number, string][] = [[502, '<html>bad gateway</html>'], [200, '<html>please sign in</html>'], [200, ''], [200, '{"status":"ok",']];
+  let next = 0;
+  const middle = createServer((_, res) => void res.writeHead(replies[next]![0]).end(replies[next]![1]));
+  await new Promise<void>((done) => middle.listen(0, '127.0.0.1', done));
+  t.after(() => middle.close());
+  const there = await Program.start(join(s.dir, 'one'), `http://127.0.0.1:${(middle.address() as AddressInfo).port}`);
+  t.after(() => there.kill());
+  for (; next < replies.length; next++) assert.equal(await there.ask('sync'), 'offline', replies[next]![1]);
+  assert.equal(await there.ask('pending'), '1');
+  await there.kill();
+  const back = await s.start('one');
+  assert.deepEqual([await back.ask('sync'), await back.ask('pending')], ['ok', '0']);
+});
+
+test('登録した端末でも、暗号にならない道でほかの機械につなぐ設定なら、何も送らずに断る', async (t) => {
+  const s = await site(t);
+  const one = await s.device('one');
+  await one.ask('stop');
+  await one.kill();
+  let came = 0;
+  const other = createServer((_, res) => void (came++, res.end('{}'))).on('connection', () => came++);
+  await new Promise<void>((done) => other.listen(0, done));
+  t.after(() => other.close());
+  const { port } = other.address() as AddressInfo;
+  for (const url of [`http://localhost:${port}`, `http://0.0.0.0:${port}`, `http://[::ffff:127.0.0.1]:${port}`, 'http://192.0.2.1:8080', 'http://example.com']) {
+    assert.equal(execFileSync(DEVICE, [join(s.dir, 'one'), url], { encoding: 'utf8', input: 'sync\n' }), 'Insecure\n', url);
+  }
+  assert.equal(came, 0);
+});

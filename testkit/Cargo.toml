@@ -9,3 +9,4 @@ publish = false
 eiscloud = { path = "../server" }
 eiscloud-client = { path = "../client" }
 rusqlite = { version = "=0.44.0", default-features = false }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "sync"] }

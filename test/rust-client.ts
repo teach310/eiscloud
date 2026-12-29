@@ -350,12 +350,18 @@ export class RustCloud implements Client {
   stopFile: Client['stopFile'] = (group, id) => this.#do('stopFile', { group, id });
   fileUsage: Client['fileUsage'] = () => this.#do('fileUsage');
 
-  // まだない
-  start(): void {
-    void none();
+  /** 動かし続けている頼みごと */
+  #running: number | null = null;
+  start(everyMs = 15_000): void {
+    if (this.#running !== null) return;
+    this.#running = tasks++;
+    void this.#do('run', { every: everyMs }, this.#running);
   }
   stop(): void {
-    void none();
+    if (this.#running === null || this.#dead) return;
+    waiting.delete(this.#running);
+    this.#ask('cancel', { task: this.#running }, '');
+    this.#running = null;
   }
 }
-const none = (): Promise<never> => Promise.reject(new Error('Rust 版には、まだない'));
+const none = (): Promise<never> => Promise.reject(new Error('中身は、Rust 版が書く'));
