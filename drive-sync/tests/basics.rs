@@ -450,3 +450,30 @@ fn a_move_into_a_folder_inside_a_renamed_folder() {
     same(&world);
     assert_eq!(world.devices[0].read(M, "y/d/y").as_deref(), Some("file"));
 }
+
+/// 「家族」で作り、届く前に「自分だけ」へ移し、これも届く前に消す（乱数の試験で見つけた）
+#[test]
+fn deleting_a_copy_moved_before_it_arrived_reaches_the_others() {
+    let areas = [Area::Mine, Area::Family];
+    let mut world = World::new(2, &areas);
+    world.devices[0].write(M, "keep", "keep");
+    world.devices[0].write(Area::Family, "keep", "family");
+    world.settle();
+    let (from, to) = (world.devices[0].folder(Area::Family), world.devices[0].folder(M));
+    world.devices[0].write(Area::Family, "x", "content");
+    let look = |world: &mut World| {
+        for _ in 0..3 {
+            world.offset += 3_000;
+            let now = world.now();
+            world.devices[0].look(now).unwrap();
+        }
+    };
+    look(&mut world);
+    fs::rename(from.join("x"), to.join("x")).unwrap();
+    look(&mut world);
+    fs::remove_file(to.join("x")).unwrap();
+    world.settle();
+    for d in &world.devices {
+        assert_eq!((d.read(M, "x"), d.read(Area::Family, "x")), (None, None));
+    }
+}

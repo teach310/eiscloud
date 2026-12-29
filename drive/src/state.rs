@@ -27,7 +27,7 @@ pub struct Row {
     pub mine: bool,
     /// その1つ前の中身も、この端末で直した（[`crate::node::next_past`]）
     pub again: bool,
-    /// サーバーが、この姿を受け取っている
+    /// サーバーが、この姿を受け取っている（手元で消えた件は、中身が同じなら、名前や場所が違っても true にする）
     pub confirmed: bool,
     /// 中身を最後に送った時刻
     pub sent_at: i64,

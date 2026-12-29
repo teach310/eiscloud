@@ -1079,6 +1079,23 @@ impl<'a> Maker<'a, '_> {
         // 答えを先に送る。あとだと、消えたことだけが届いた端末が、聞いてしまう
         self.agree(&marks);
         self.acts.extend(acts);
+        self.arrived(&sent);
+    }
+    /// 手元で消えて、まだ消せない件も、送った中身が届いていれば控えに書く。
+    /// 書かないと、もう片方のまとまりの同じ中身の削除と、互いに「移している途中」と見て待ち合う
+    fn arrived(&mut self, sent: &HashSet<Id>) {
+        let known: Vec<Act> = self
+            .deletes
+            .keys()
+            .filter(|id| !sent.contains(*id))
+            .filter_map(|id| {
+                let (row, live) = (&self.i.rows[id], self.live(id)?);
+                let same = matches!((row.turn(), live.turn()), (Some(a), Some(b)) if a.hash == b.hash && order(a, b) == Order::Same);
+                (!row.confirmed && !live.pending && !live.missing && same)
+                    .then(|| Act::Know { id: id.clone(), row: boxed(Row { confirmed: true, ..row.clone() }) })
+            })
+            .collect();
+        self.acts.extend(known);
     }
     /// 本人の「消してよい」を、ほかの端末に伝える
     fn agree(&mut self, marks: &[String]) {
