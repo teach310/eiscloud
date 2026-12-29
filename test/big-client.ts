@@ -8,11 +8,12 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { Program } from './device.ts';
 import { cli, kill, serve } from './process.ts';
+import { Authority, front } from './tls.ts';
 
 // Rust 版の端末のメモリと速さを、本物の通信で測る。たくさんの件と、大きなファイル。
-// 場面ごとに別のプロセスにして、最大のメモリを OS に聞く
+// 場面ごとに別のプロセスにして、最大のメモリを OS に聞く。--https なら、https で受けるものを間に置く
 
-const { values } = parseArgs({ options: { gb: { type: 'string', default: '2' }, items: { type: 'string', default: '100000' } } });
+const { values } = parseArgs({ options: { gb: { type: 'string', default: '2' }, items: { type: 'string', default: '100000' }, https: { type: 'boolean', default: false } } });
 const MB = 1024 * 1024;
 const size = Math.round(Number(values.gb) * 64) * 16 * MB;
 const items = Number(values.items);
@@ -21,7 +22,10 @@ const dir = mkdtempSync(join(tmpdir(), 'eiscloud-big-client-'));
 const db = join(dir, 'data', 'x.db');
 const person = cli(db, 'person', 'add', 'one', '--admin');
 let { child, port } = await serve(db);
-const url = `http://127.0.0.1:${port}`;
+const authority = values.https ? new Authority(join(dir, 'ca')) : null;
+const tls = authority && (await front(port, authority.server('localhost')));
+const url = tls ? `https://localhost:${tls.port}` : `http://127.0.0.1:${port}`;
+const ca = authority ? [authority.ca] : [];
 
 /** いまのメモリ（MB）。Mac では、ほかと共有しているものと、捨ててよいものを除いた量 */
 const memory = (pid: number): number => {
@@ -32,7 +36,7 @@ const memory = (pid: number): number => {
 const all: { name: string; max: number }[] = [];
 /** 1つの場面を、別のプロセスでして、終わるまでの最大のメモリを出す */
 async function scene<T>(name: string, device: string, work: (p: Program) => Promise<[T, string]>): Promise<T> {
-  const p = await Program.start(join(dir, device), url, mac ? ['/usr/bin/time', '-l'] : []);
+  const p = await Program.start(join(dir, device), url, mac ? ['/usr/bin/time', '-l'] : [], ca);
   let told = '';
   p.child.stderr?.on('data', (b) => (told += b));
   const from = performance.now();
@@ -67,13 +71,13 @@ const hashOf = async (path: string): Promise<string> => {
 };
 
 try {
-  const none = await Program.start('-', url);
+  const none = await Program.start('-', url, [], ca);
   await new Promise((done) => setTimeout(done, 500));
   const base = memory(none.child.pid!);
   await none.end();
 
   for (const name of ['one', 'two']) {
-    const p = await Program.start(join(dir, name), url);
+    const p = await Program.start(join(dir, name), url, [], ca);
     await ok(p, 'register', cli(db, 'code', person));
     await ok(p, 'sync');
     await p.end();
@@ -128,7 +132,7 @@ try {
     return [null, speed(from, (size / 16) * 6)];
   });
 
-  const idle = await Program.start(join(dir, 'two'), url);
+  const idle = await Program.start(join(dir, 'two'), url, [], ca);
   await ok(idle, 'run', 1000);
   await new Promise((done) => setTimeout(done, 6000));
   const now = memory(idle.child.pid!);
@@ -149,6 +153,7 @@ try {
   const most = Math.max(...all.map((s) => s.max));
   console.log(`増える分：何もない間 ${(now - base).toFixed(1)} MB（目標 5 MB）、最大 ${(most - base).toFixed(1)} MB（目標 20 MB）`);
 } finally {
+  tls?.close();
   await kill(child, 'SIGKILL');
   if (existsSync(dir)) rmSync(dir, { recursive: true });
 }

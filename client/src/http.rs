@@ -1,4 +1,4 @@
-//! 本物の通信（http/1.1）と、本物の時計、乱数、別のスレッド。tokio の、1つのスレッドで動く実行環境の中で使う。
+//! 本物の通信（http/1.1。ほかの機械とは TLS 1.3 で暗号にする）と、本物の時計、乱数、別のスレッド。tokio の、1つのスレッドで動く実行環境の中で使う。
 //!
 //! 1回のやりとりごとに、つなぎ直す。何もしていない間は、サーバーの接続を1つも占めない
 
@@ -8,6 +8,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -17,16 +18,22 @@ use hyper::client::conn::http1::{self, Connection, SendRequest};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue, RANGE};
 use hyper::{Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
+use rustls::client::Resumption;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::{TcpSocket, TcpStream, lookup_host};
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio_rustls::TlsConnector;
 
 use crate::bodies::{Body, CHUNK};
 use crate::outside::{Incoming, Later, Net, Offline, Outside, PartInfo, Received, Reply, Wanted, clock, entropy};
 
 /// 少しも進まない時間の上限。全体の長さでは切らない。遅い回線で、大きいものを送れなくなるため
 const SILENT: Duration = Duration::from_secs(60);
+/// 1つの名前にアドレスがいくつもあるとき、つながらなければ次へ移るまで
+const NEXT: Duration = Duration::from_secs(5);
 /// OS に預ける、送りかけの量。多いと、もう OS に渡したのに届いていない分が増え、遅いだけの回線を、止まっていると間違える
 const SENDING: u32 = 256 * 1024;
 /// 読み書きのために、1つの接続が持つ量
@@ -54,24 +61,40 @@ impl Outside for System {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadUrl {
-    /// `http://アドレス:ポート` の形でない
+    /// `https://名前` か `http://アドレス:ポート` の形でない
     Invalid,
     /// 暗号にならない http で、ほかの機械につなごうとした。登録の鍵が、途中で読まれる
     Insecure,
 }
 
-/// サーバーへの道。いまは http だけなので、同じ機械（127.0.0.0/8 と ::1）にしかつながない
+/// サーバーへの道。ほかの機械とは https だけで、http でつなぐのは同じ機械（127.0.0.0/8 と ::1）だけ
 pub struct Http {
-    to: SocketAddr,
+    to: To,
     host: HeaderValue,
     /// いつもは SILENT。このファイルの試験だけが、短くする
     silent: Duration,
 }
+enum To {
+    /// 暗号にしない
+    Here(SocketAddr),
+    /// 相手が、この名前の証明書を持っていることを確かめてから、鍵を送る
+    Far { name: String, port: u16, server: ServerName<'static>, tls: TlsConnector },
+}
 impl Http {
-    /// つなぐ先が違えば、ここで断る。名前（localhost など）は、別の機械を指すように変えられるので、アドレスだけを受け取る
+    /// つなぐ先が違えば、ここで断る。http では、名前（localhost など）は別の機械を指すように変えられるので、アドレスだけを受け取る。
+    /// https の証明書は、ブラウザが信じるのと同じ認証局（webpki-roots）のものだけを受け取る
     pub fn new(url: &str) -> Result<Http, BadUrl> {
+        Http::with_roots(url, RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() })
+    }
+    /// 自前の認証局だけを信じる。ca は、その証明書（DER）
+    pub fn with_ca(url: &str, ca: Vec<u8>) -> Result<Http, BadUrl> {
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ca)).map_err(|_| BadUrl::Invalid)?;
+        Http::with_roots(url, roots)
+    }
+    fn with_roots(url: &str, roots: RootCertStore) -> Result<Http, BadUrl> {
         let uri: Uri = url.parse().map_err(|_| BadUrl::Invalid)?;
-        let (Some("http"), Some(at), "/", None) = (uri.scheme_str(), uri.authority(), uri.path(), uri.query()) else {
+        let (Some(scheme @ ("http" | "https")), Some(at), "/", None) = (uri.scheme_str(), uri.authority(), uri.path(), uri.query()) else {
             return Err(BadUrl::Invalid);
         };
         // 利用者の名前や、読めないポートが付いていない
@@ -79,12 +102,45 @@ impl Http {
         if port.map_or_else(|| at.host().to_owned(), |p| format!("{}:{p}", at.host())) != at.as_str() {
             return Err(BadUrl::Invalid);
         }
-        let ip: IpAddr = at.host().trim_matches(['[', ']']).parse().map_err(|_| BadUrl::Insecure)?;
-        if !ip.is_loopback() {
-            return Err(BadUrl::Insecure);
-        }
         let host = HeaderValue::from_str(at.as_str()).map_err(|_| BadUrl::Invalid)?;
-        Ok(Http { to: SocketAddr::new(ip, port.unwrap_or(80)), host, silent: SILENT })
+        let name = at.host().trim_matches(['[', ']']);
+        let to = if scheme == "https" {
+            let server = ServerName::try_from(name.to_owned()).map_err(|_| BadUrl::Invalid)?;
+            To::Far { name: name.into(), port: port.unwrap_or(443), server, tls: tls(roots).ok_or(BadUrl::Invalid)? }
+        } else {
+            let ip: IpAddr = name.parse().map_err(|_| BadUrl::Insecure)?;
+            if !ip.is_loopback() {
+                return Err(BadUrl::Insecure);
+            }
+            To::Here(SocketAddr::new(ip, port.unwrap_or(80)))
+        };
+        Ok(Http { to, host, silent: SILENT })
+    }
+    /// つないで、https なら相手を確かめるところまで
+    async fn connect(&self, moved: &Rc<Cell<Instant>>) -> Result<Box<dyn Stream>, Offline> {
+        let open = async |to: SocketAddr, wait| {
+            let socket = if to.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }.map_err(|_| Offline)?;
+            let _ = socket.set_send_buffer_size(SENDING);
+            let stream = timeout(wait, socket.connect(to)).await.map_err(|_| Offline)?.map_err(|_| Offline)?;
+            let _ = stream.set_nodelay(true);
+            Ok(Watched { stream, moved: moved.clone() })
+        };
+        match &self.to {
+            To::Here(to) => Ok(Box::new(open(*to, self.silent).await?)),
+            To::Far { name, port, server, tls } => {
+                let all = timeout(self.silent, lookup_host((name.as_str(), *port))).await.map_err(|_| Offline)?.map_err(|_| Offline)?;
+                let mut all = all.peekable();
+                while let Some(to) = all.next() {
+                    // つながらない道（使えない IPv6 など）で、長く待たない
+                    let wait = if all.peek().is_some() { self.silent.min(NEXT) } else { self.silent };
+                    if let Ok(stream) = open(to, wait).await {
+                        let done = timeout(self.silent, tls.connect(server.clone(), stream)).await.map_err(|_| Offline)?;
+                        return Ok(Box::new(done.map_err(|_| Offline)?));
+                    }
+                }
+                Err(Offline)
+            }
+        }
     }
 
     fn request(
@@ -108,12 +164,8 @@ impl Http {
     }
     /// 送って、返事のはじめを受け取る。sent には、本文のうち送れた量を渡す
     async fn talk(&self, req: Request<Sending>, sent: &dyn Fn(u64)) -> Result<(Link, Response<hyper::body::Incoming>), Offline> {
-        let socket = if self.to.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }.map_err(|_| Offline)?;
-        let _ = socket.set_send_buffer_size(SENDING);
-        let stream = timeout(self.silent, socket.connect(self.to)).await.map_err(|_| Offline)?.map_err(|_| Offline)?;
-        let _ = stream.set_nodelay(true);
         let moved = Rc::new(Cell::new(Instant::now()));
-        let io = TokioIo::new(Watched { stream, moved: moved.clone() });
+        let io = TokioIo::new(self.connect(&moved).await?);
         let (mut ask, connection) = http1::Builder::new().max_buf_size(BUFFER).handshake(io).await.map_err(|_| Offline)?;
         let read = req.body().read();
         let mut link = Link { connection: Some(Box::pin(connection)), moved, silent: self.silent, _ask: None };
@@ -180,23 +232,38 @@ impl Net for Http {
             if status != if from > 0 { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK } {
                 return Ok(Received { status: if status.is_success() { 500 } else { status.as_u16() }, body: None });
             }
-            Ok(Received { status: 200, body: Some(Box::new(Stream { link, body: reply.into_body() })) })
+            Ok(Received { status: 200, body: Some(Box::new(Receiving { link, body: reply.into_body() })) })
         })
     }
 }
 
+/// 新しい版（1.3）だけを使う
+fn tls(roots: RootCertStore) -> Option<TlsConnector> {
+    let mut config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .ok()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // 相手は1つだけ
+    config.resumption = Resumption::in_memory_sessions(1);
+    Some(TlsConnector::from(Arc::new(config)))
+}
+
 /// 受け取っている途中のファイル
-struct Stream {
+struct Receiving {
     link: Link,
     body: hyper::body::Incoming,
 }
-impl Incoming for Stream {
+impl Incoming for Receiving {
     fn next(&mut self) -> Later<'_, Result<Option<Vec<u8>>, Offline>> {
         Box::pin(async { Ok(self.link.next(&mut self.body).await?.map(Vec::from)) })
     }
 }
 
-type Wire = Connection<TokioIo<Watched>, Sending>;
+/// 暗号にするかどうかによらず、読み書きできるもの
+trait Stream: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> Stream for T {}
+type Wire = Connection<TokioIo<Box<dyn Stream>>, Sending>;
 /// 1つの接続。別の仕事にはせず、待っている間だけ動かす。捨てると、通信もそこで終わる
 struct Link {
     /// 終わったら、ない
@@ -461,7 +528,12 @@ mod tests {
 
     /// 鍵を持って動き出す前に、つなぐ先を断る
     #[test]
-    fn only_this_machine() {
+    fn only_https_leaves_this_machine() {
+        for ok in
+            ["https://example.com", "https://a.example.com:8443/", "https://localhost:1", "https://192.0.2.1", "https://[2001:db8::1]:443"]
+        {
+            assert!(Http::new(ok).is_ok(), "{ok}");
+        }
         for ok in ["http://127.0.0.1:8080", "http://127.0.0.1:8080/", "http://127.9.8.7", "http://[::1]:8080"] {
             assert!(Http::new(ok).is_ok(), "{ok}");
         }
@@ -483,7 +555,12 @@ mod tests {
         let odd = [
             "",
             "127.0.0.1:8080",
-            "https://127.0.0.1",
+            "https://",
+            "https://example.com/path",
+            "https://example.com/?q",
+            "https://a@example.com",
+            "https://example.com:x",
+            "https://exa_mple..com",
             "ftp://127.0.0.1",
             "http://192.0.2.1@127.0.0.1",
             "http://127.0.0.1@192.0.2.1",

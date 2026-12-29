@@ -19,9 +19,9 @@ export class Program {
     createInterface(child.stdout!).on('line', (line) => this.#waiting.shift()?.done(line));
     child.once('exit', () => this.#waiting.splice(0).forEach(({ fail }) => fail(new Error('端末が終わった'))));
   }
-  /** wrap は、この端末を動かすプログラム（メモリを測るもの）と、その引数 */
-  static async start(dir: string, url: string, wrap: string[] = []): Promise<Program> {
-    const [program, ...args] = [...wrap, DEVICE, dir, url];
+  /** wrap は、この端末を動かすプログラム（メモリを測るもの）と、その引数。ca は、代わりに信じる認証局の証明書 */
+  static async start(dir: string, url: string, wrap: string[] = [], ca: string[] = []): Promise<Program> {
+    const [program, ...args] = [...wrap, DEVICE, dir, url, ...ca];
     const p = new Program(dir, spawn(program!, args, { stdio: ['pipe', 'pipe', wrap.length > 0 ? 'pipe' : 'inherit'] }));
     const line = await p.#line();
     if (line !== 'ready') throw new Error(line);
