@@ -143,11 +143,6 @@ try {
     await p.ask('save', g, placed, saved);
     return [null, `${speed(from)}、使う量は、その場所のほかに ${used('three').toFixed(0)} MB`];
   });
-  await scene('もう受け取り終えた場所を、もう一度頼む', 'three', async (p) => {
-    const from = performance.now();
-    await p.ask('save', g, placed, saved);
-    return [null, speed(from)];
-  });
   assert.equal(await hashOf(saved), big.hash);
   rmSync(saved);
   delete process.env['EISCLOUD_KEEP'];

@@ -131,15 +131,18 @@ test('写しを増やさずに渡し、指定した場所に受け取る。途�
   assert.equal(await two.ask('sync'), 'ok');
   const to = join(s.dir, 'to');
   two.tell('save', g, id, to);
-  const got = () => (existsSync(to) ? statSync(to).size : 0);
+  // 受け取り終わるまでは、to の名前はなく、同じフォルダの書きかけに入る
+  const temp = () => readdirSync(s.dir).find((n) => n.startsWith('.eiscloud-') && !n.endsWith('.p'));
+  const got = () => (temp() ? statSync(join(s.dir, temp()!)).size : 0);
   await until(() => got() >= 12 * MB);
   await two.kill();
   const had = got();
   assert.ok(had < 60 * MB, `${had}`);
-  const { ino } = statSync(to);
+  assert.ok(!existsSync(to));
+  const { ino } = statSync(join(s.dir, temp()!));
   const next = await s.start('two');
   assert.equal(await next.ask('save', g, id, to), hash);
-  assert.deepEqual([statSync(to).ino, readFileSync(to).equals(f.bytes), bodies(next)], [ino, true, []]);
+  assert.deepEqual([statSync(to).ino, statSync(to).nlink, temp(), readFileSync(to).equals(f.bytes), bodies(next)], [ino, 1, undefined, true, []]);
 });
 
 test('run で動かしていると、書いたらすぐ、ファイルも一緒に届き、もう1台にも伝わる', async (t) => {
