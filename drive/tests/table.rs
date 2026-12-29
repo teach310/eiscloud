@@ -1284,9 +1284,10 @@ fn a_swapped_folder_is_remembered_while_asking() {
     let inside = s.synced("in", Kind::File, Some(dir), "中.txt", 500);
     // 先に、ほかの20個が消えて、聞いている
     let gone: BTreeSet<String> = (0..20).map(|i| format!("f{i:03}")).collect();
-    for e in 0..20 {
-        s.scan[e] = Entry { sort: Sort::File, name: Some(".DS_Store".into()), ..s.scan[e].clone() };
-        s.scan[e].stat.ino += 10_000;
+    for e in s.scan.iter_mut().take(20) {
+        // 送らない名前の、別のもの
+        e.name = Some(".DS_Store".into());
+        e.stat.ino += 10_000;
     }
     assert!(s.plan().acts.is_empty());
     assert_eq!(s.gate.questions[&Topic::DeletedHere].files, 20);
