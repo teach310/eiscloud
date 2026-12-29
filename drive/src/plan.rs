@@ -2,7 +2,7 @@
 //!
 //! 1つの件には、1回に1つのことだけをする。残りは、次に見たときに決まる。
 
-use crate::gate::{Gate, Limits, Subject, Topic};
+use crate::gate::{Answer, Gate, Limits, Subject, Topic};
 use crate::name::{conflict, ignored, key, normal, numbered};
 use crate::node::{Kind, Node, Order, next_past, order};
 use crate::seen::{Here, Look, Seen, find, too_close};
@@ -824,27 +824,43 @@ impl<'a> Maker<'a, '_> {
     /// 「戻す」と決めた件は、この回から一覧に入らないので、書けなかったときに、次の回で答えがなくなる。
     /// 捨てると、残りが聞く数より少ないときに、聞かずに進む
     fn weigh(&mut self, topic: Topic, subjects: &[Subject]) -> BTreeSet<Id> {
-        let pending = |id: &Id, mark: &Option<String>| {
+        let pending = |id: &Id, mark: &Option<String>, answer: Answer| {
             let here = self.here(id);
             // まだ読んでいない、見えない
             let unsure = matches!(here, Here::Hidden | Here::At { look: Look::Wait, .. });
+            let there = self.i.server.get(id);
+            // サーバーの姿が分からない回。変わったとは言えないので、手元だけを見る
+            let unknown = matches!(there, None | Some(There::Strange));
             self.i.rows.contains_key(id)
-                && match (topic, self.i.server.get(id)) {
+                && match topic {
                     // 書き直しが届いていない
-                    (Topic::DeletedThere, Some(There::Gone(gone))) => gone == mark && here != Here::Absent,
-                    // 控えの行を、まだ消していない
-                    (Topic::DeletedHere, Some(There::Live(live))) => mark.as_ref() == Some(&live.ver) && (unsure || here == Here::Absent),
-                    (Topic::ChangedHere, Some(There::Live(_))) => {
-                        unsure || matches!(here, Here::At { entry, look: Look::Changed, .. } if self.content_mark(entry) == *mark)
+                    Topic::DeletedThere => {
+                        here != Here::Absent
+                            && match there {
+                                Some(There::Gone(gone)) => gone == mark,
+                                // 番号がないと、この間の別の削除を見分けられない。「消してよい」は残さない
+                                _ => unknown && (mark.is_some() || answer == Answer::Restore),
+                            }
                     }
-                    _ => false,
+                    // 控えの行を、まだ消していない
+                    Topic::DeletedHere => {
+                        (unsure || here == Here::Absent)
+                            && match there {
+                                Some(There::Live(live)) => mark.as_ref() == Some(&live.ver),
+                                _ => unknown,
+                            }
+                    }
+                    Topic::ChangedHere => {
+                        (unknown || matches!(there, Some(There::Live(_))))
+                            && (unsure || matches!(here, Here::At { entry, look: Look::Changed, .. } if self.content_mark(entry) == *mark))
+                    }
                 }
         };
         let held: Vec<_> = self
             .gate
             .answers
             .iter()
-            .filter(|((t, id), (mark, _))| *t == topic && pending(id, mark))
+            .filter(|((t, id), (mark, answer))| *t == topic && pending(id, mark, *answer))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let total = self.files();
