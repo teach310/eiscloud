@@ -10,6 +10,7 @@ iCloud のように使える、自宅サーバー。どのサービス（ファ�
 - **eisdrive の決める所**（`drive/`、Rust）：パソコンのフォルダを eiscloud と同じにするために、何をするかを決める計算。ディスクにも通信にも触らない。まだアプリとしては動かない。決まりは [docs/eisdrive.md](docs/eisdrive.md)
 - **eisdrive のフォルダに書く所**（`drive-disk/`、Rust）：Linux と macOS のディスクの口と、何も上書きせず、途中で落ちても続けられる手順
 - **eisdrive の Mac だけの部分**（`drive-mac/`、Rust）：ゴミ箱と、フォルダの見張り。ほかの OS では空
+- **eisdrive のメニューバー**（`drive-menu/`、Rust）：様子と質問をメニューで見せ、答えを受ける。Mac だけ。まだ同期とはつながっていない
 - **やりとりの型と上限**（`src/shared/`）：端末側が使う。サーバーの `server/src/protocol.rs` は、これと同じにする
 
 ## しくみ
