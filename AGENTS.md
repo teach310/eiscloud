@@ -29,6 +29,7 @@
 - `drive-sync/` を変えたら、`SYNC_SEEDS=2000 cargo test -p eisdrive-sync --test random` も回す。決まりは `docs/eisdrive.md` の「つなぐ部分」
 - `drive-link/` を変える前に、`docs/eisdrive.md` の「本物の通信」を読む。変えたら `node --test test/drive-link.test.ts` と `LINK_SEEDS=150 cargo test -p eisdrive-link --test random` も回す。送れなかった分を捨てるのは、中身がほかにもあると分かるものだけ
 - `drive-app/` を変える前に、`docs/eisdrive.md` の「回すアプリ」を読む。変えたら `node --test test/drive-app.test.ts` も回す
+- `drive-desktop/` を変える前に、`docs/eisdrive.md` の「アプリ（Mac）」を読む。変えたら、Mac で `cargo clippy` と `cargo test -p eisdrive-desktop` を回す（Mac の部分は CI ではビルドされない）
 - IndexedDB のトランザクションの中で、ほかのもの（fetch など）を await しない
 - `deploy/` の見本に、家の情報（アドレス、機器名、起こし方、通知の送り先）を書かない。手順を変えたら、`test/install.sh`（CI だけで動く）も合わせる
 - 出す前に `npm run typecheck`、`npm run check`、`npm test`。同期や共有を変えたら `npm run test:long` も回す。控えから戻したあとの決まり（`docs/design.md` の表）を変えたら、`npm run test:long -- --small 4` と `--small 3 --rebuild` も回す。ビルドとテストの並列は2まで
