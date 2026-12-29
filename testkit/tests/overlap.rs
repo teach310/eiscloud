@@ -289,7 +289,12 @@ impl Play {
                             std::fs::remove_file(&to).expect("消す");
                         }
                         // 前の受け取りが、まだ書いている
-                        Err(e) => assert!(e.0 == Code::Local, "種 {seed}：{e}"),
+                        Err(e) if e.0 == Code::Busy => {}
+                        // 前の受け取りが、名前を付けたあとでやめた
+                        Err(e) => {
+                            assert!(e.0 == Code::Invalid && std::fs::read(&to).expect("読む") == bytes(0), "種 {seed}：{e}");
+                            std::fs::remove_file(&to).expect("消す");
+                        }
                     }
                 });
                 self.tasks.push(Task { cloud, work });

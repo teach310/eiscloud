@@ -141,6 +141,7 @@ type Event =
   | { t: 'get'; cloud: number; call: number; key: string; group: string; id: string; hash: string; from: number }
   | { t: 'next'; cloud: number; call: number; stream: number }
   | { t: 'sleep'; cloud: number; call: number; ms: number }
+  | { t: 'offload'; cloud: number; call: number }
   | { t: 'stop'; call: number }
   | { t: 'close'; stream: number }
   | { t: 'progress'; task: number; done: number; size: number };
@@ -235,6 +236,9 @@ export class RustCloud implements Client {
         const got = await streams.get(e.stream)!.next();
         return { header: { status: got.done ? 204 : 200 }, body: got.done ? '' : Buffer.from(got.value).toString('hex') };
       }
+      case 'offload':
+        await this.#paused?.();
+        return { header: { status: 200 }, body: '' };
       case 'sleep':
         await new Promise<void>((done) => {
           const timer = setTimeout(done, e.ms);
@@ -242,6 +246,12 @@ export class RustCloud implements Client {
         });
         return { header: { status: 200 }, body: '' };
     }
+  }
+  /** 読み書きが1つ終わるたびに、then を待ってから続ける。null で、やめる */
+  #paused: (() => unknown) | null = null;
+  pause(then: (() => unknown) | null): void {
+    this.#paused = then;
+    this.#ask('pause', { on: String(then !== null) }, '');
   }
   #do<T>(what: string, args: object = {}, task = tasks++): Promise<T> {
     this.#tasks.add(task);
@@ -281,7 +291,7 @@ export class RustCloud implements Client {
   items: Client['items'] = (service, group) => this.#do('items', { service, ...(group !== undefined && { group }) });
   item: Client['item'] = (group, id) => this.#do('item', { group, id });
   /** Rust 版だけにある（each_state）。件の ID と、版か、消した印なら null */
-  states = (group: string): Promise<[id: string, ver: string | null][]> => this.#do('states', { group });
+  states = (group: string): Promise<{ whole: boolean; states: [id: string, ver: string | null][] }> => this.#do('states', { group });
   pendingCount: Client['pendingCount'] = () => this.#do('pendingCount');
   onChange(fn: () => void): () => void {
     this.#listeners.add(fn);
@@ -360,8 +370,14 @@ export class RustCloud implements Client {
   };
   // Rust 版だけにあるもの（client/src/folder.rs）
   staging = (): Promise<string> => this.#do('staging');
-  addPlaced = (group: string, path: string): Promise<Added> => this.#do('addPlaced', { group, path });
-  giveFile = (group: string, id: string, path: string): Promise<boolean> => this.#do('giveFile', { group, id, path });
+  addPlaced = (group: string, path: string): Promise<Added> => this.#placed('addPlaced', { group, path });
+  giveFile = (group: string, id: string, path: string): Promise<boolean> => this.#placed('giveFile', { group, id, path });
+  /** 渡したファイルが戻らなかったときは、例外の left に、いまある場所が入る */
+  async #placed<T>(what: string, args: object): Promise<T> {
+    const got = await this.#do<T | { error: CloudErrorCode; left: string }>(what, args);
+    if (typeof got === 'object' && got !== null && 'left' in got) throw Object.assign(new CloudError(got.error), { left: got.left });
+    return got as T;
+  }
   saveFile = (group: string, id: string, to: string, ref?: FileRef, onProgress?: (done: number, size: number) => void): Promise<Added> => {
     const task = tasks++;
     if (onProgress) watching.set(task, onProgress);

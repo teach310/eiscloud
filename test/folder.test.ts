@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
-import { Device, World } from './harness.ts';
+import { DAY, Device, World } from './harness.ts';
 import { type RustCloud, RustStore } from './rust-client.ts';
 import { PART, TESTKIT } from './testkit.ts';
 
@@ -15,6 +16,14 @@ const TEXT = 'the quick brown fox jumps over the lazy dog'; // 部分6つ
 const sha = (b: string) => createHash('sha256').update(b).digest('hex');
 const hashOf = (t: string) => sha((t.match(new RegExp(`.{1,${PART}}`, 'gs')) ?? []).map(sha).join(''));
 
+const temps = (dir: string) => readdirSync(dir).filter((n) => n.startsWith('.eiscloud-'));
+/** 書きかけの記録 */
+function saving(s: { dir: string }): unknown[] {
+  const db = new DatabaseSync(join(s.dir, 'cloud.db'), { readOnly: true });
+  const rows = db.prepare('SELECT temp FROM saving').all();
+  db.close();
+  return rows;
+}
 interface Side { d: Device; store: RustStore; dir: string; cloud: () => RustCloud; bodies: () => string[] }
 async function side(w: World, person: string, keepFiles = false): Promise<Side> {
   const dir = w.file();
@@ -128,10 +137,15 @@ test('ふつうのファイルでないものは、渡すのも、受け取る�
   await assert.rejects(a.cloud().addPlaced(g, join(out, 'none')), code('local'));
   assert.equal(readFileSync(real, 'utf8'), 'mine');
   assert.deepEqual([a.bodies(), a.store.rows('files')], [[], []]);
+  // 置き場の中のものも渡せない
+  mkdirSync(join(a.dir, 'bodies'), { recursive: true });
+  writeFileSync(join(a.dir, 'bodies', 'mine'), 'mine');
+  await assert.rejects(a.cloud().addPlaced(g, join(a.dir, 'bodies', 'mine')), code('invalid'));
+  assert.equal(readFileSync(join(a.dir, 'bodies', 'mine'), 'utf8'), 'mine');
   end(w, a, b);
 });
 
-test('受け取りの途中で切れても、強制終了しても、同じ場所に続きから受け取る。途中のものが変わっていたら、渡さずに消す', async () => {
+test('受け取りの途中で切れても、強制終了しても、続きから受け取る。終わるまで to は作らない。途中のものが変わっていたら、渡さずに消す', async () => {
   const { w, a, b, g, out } = await two();
   const added = await a.cloud().addPlaced(g, await place(a, TEXT));
   await use(a, g, 'x', added.id);
@@ -143,13 +157,18 @@ test('受け取りの途中で切れても、強制終了しても、同じ場�
   const watch = () => {
     b.d.files.receive = (key, file, at, signal) => (from.push(at), receive(key, file, at, signal));
   };
+  /** 途中まで受け取って、切れる */
+  const half = async () => {
+    cut(b.d);
+    await assert.rejects(b.cloud().saveFile(g, added.id, to), code('offline'));
+    assert.ok(!existsSync(to));
+    return join(out, temps(out)[0]!);
+  };
   for (const how of ['切れる', '落ちる']) {
     from.length = 0;
     watch();
-    if (how === '切れる') {
-      cut(b.d);
-      await assert.rejects(b.cloud().saveFile(g, added.id, to), code('offline'));
-    } else {
+    if (how === '切れる') await half();
+    else {
       const { promise, resolve } = Promise.withResolvers<void>();
       cut(b.d, () => (resolve(), new Promise(() => {})));
       void b.cloud().saveFile(g, added.id, to);
@@ -157,29 +176,26 @@ test('受け取りの途中で切れても、強制終了しても、同じ場�
       await b.d.reopen();
       watch();
     }
-    const there = statSync(to).size;
+    assert.ok(!existsSync(to));
+    const there = statSync(join(out, temps(out)[0]!)).size;
     assert.ok(there >= PART && there < TEXT.length, String(there));
     assert.deepEqual(await b.cloud().saveFile(g, added.id, to), added, how);
     assert.deepEqual(from, [0, there - (there % PART)], how);
-    assert.equal(readFileSync(to, 'utf8'), TEXT);
-    // 全部あれば、もう受け取らない
-    from.length = 0;
-    await b.cloud().saveFile(g, added.id, to);
-    assert.deepEqual(from, []);
+    assert.deepEqual([readFileSync(to, 'utf8'), temps(out), statSync(to).nlink, saving(b)], [TEXT, [], 1, []]);
     rmSync(to);
   }
   for (const [name, text] of [['短い', 'THE QUICK'], ['同じ大きさ', TEXT.toUpperCase()]] as const) {
-    writeFileSync(to, text);
+    writeFileSync(await half(), text);
     await assert.rejects(b.cloud().saveFile(g, added.id, to), code('server'), name);
-    assert.ok(!existsSync(to), name);
+    assert.deepEqual([existsSync(to), temps(out)], [false, []], name);
     assert.equal((await b.cloud().saveFile(g, added.id, to)).hash, added.hash);
     rmSync(to);
   }
   // 大きすぎるものは、はじめから
-  writeFileSync(to, TEXT + TEXT);
+  writeFileSync(await half(), TEXT + TEXT);
   assert.equal((await b.cloud().saveFile(g, added.id, to)).hash, added.hash);
   assert.equal(readFileSync(to, 'utf8'), TEXT);
-  assert.deepEqual(b.bodies(), []);
+  assert.deepEqual([b.bodies(), temps(out)], [[], []]);
   end(w, a, b);
 });
 
@@ -384,9 +400,309 @@ test('件と消した印を、版と一緒に全部渡す', async () => {
   await b.d.remove(g, 'y');
   const z = await b.d.put(g, 'z', 3);
   const want = [['x', x], ['y', null], ['z', z]];
-  assert.deepEqual((await b.cloud().states(g)).sort(), want);
+  const states = async (s: Side) => {
+    const got = await s.cloud().states(g);
+    return [got.whole, got.states.sort()];
+  };
+  assert.deepEqual(await states(b), [true, want]);
   await b.d.sync();
   await a.d.sync();
-  assert.deepEqual((await a.cloud().states(g)).sort(), want);
+  assert.deepEqual(await states(a), [true, want]);
   end(w, a, b);
+});
+
+/** 同じ記録を使う、別の Cloud */
+async function beside(w: World, s: Side): Promise<Side> {
+  const store = new RustStore({ dir: s.dir });
+  store.keepFiles = s.store.keepFiles;
+  const d = new Device(w, s.d.person, { store });
+  await d.reopen();
+  return { ...s, d, store, cloud: () => d.cloud as unknown as RustCloud };
+}
+/** 読み書きが1つ終わるたびに when を見て、はじめて当てはまったところで、then を割り込ませる */
+function between(s: Side, when: () => boolean, then: () => unknown): { done: boolean } {
+  const state = { done: false };
+  s.cloud().pause(async () => {
+    if (state.done || !when()) return;
+    state.done = true;
+    await then();
+  });
+  return state;
+}
+
+test('渡す途中で、別の Cloud が登録し直しても、ファイルは元の場所に戻る。全部消したのなら、どこにも残らない', async () => {
+  const { w, a, b, g } = await two();
+  const other = await beside(w, a);
+  const path = await place(a, TEXT);
+  const moved = between(a, () => !existsSync(path), () => other.d.register());
+  await assert.rejects(a.cloud().addPlaced(g, path), code('unregistered'));
+  assert.deepEqual([moved.done, readFileSync(path, 'utf8'), a.bodies(), a.store.rows('files')], [true, TEXT, [], []]);
+  await a.d.reopen();
+  const forgot = between(a, () => !existsSync(path), () => other.d.cloud.forget());
+  await assert.rejects(a.cloud().addPlaced(g, path), code('unregistered'));
+  assert.deepEqual([forgot.done, existsSync(path), a.bodies(), a.store.rows('files')], [true, false, [], []]);
+  assert.ok(!existsSync(join(a.dir, 'left')));
+  end(w, a, b, other);
+});
+
+/** 持ち主の a が家族にしたまとまりを、別の人の c が見ている */
+async function family() {
+  const t = await two();
+  await t.a.d.share(t.g, 'family');
+  await t.a.d.sync();
+  const c = await side(t.w, t.w.person('two'));
+  await c.d.sync();
+  const c2 = await beside(t.w, c);
+  const hide = async () => {
+    await t.a.d.share(t.g, 'private');
+    await t.a.d.sync();
+    await c2.d.sync();
+  };
+  return { ...t, c, c2, hide };
+}
+/** サーバーが控えに戻って、ファイルの中身を失う */
+function lose(w: World, saved: string): void {
+  const files = join(w.dir, 'files/whole');
+  for (const name of readdirSync(files)) rmSync(join(files, name));
+  w.restore(saved);
+}
+
+test('渡す途中で、まとまりが見えなくなったら、足さずに元の場所に戻す', async () => {
+  const { w, a, b, g, c, c2, hide } = await family();
+  const path = await place(c, TEXT);
+  const moved = between(c, () => !existsSync(path), hide);
+  await assert.rejects(c.cloud().addPlaced(g, path), code('not_found'));
+  assert.deepEqual([moved.done, readFileSync(path, 'utf8'), c.bodies(), c.store.rows('files')], [true, TEXT, [], []]);
+  end(w, a, b, c, c2);
+});
+
+test('送り直しで渡す途中で、まとまりが見えなくなっても、ファイルは元の場所に残る', async () => {
+  const { w, a, b, g, c, c2, hide } = await family();
+  const saved = w.backup();
+  const added = await a.cloud().addPlaced(g, await place(a, TEXT));
+  await use(a, g, 'x', added.id);
+  await send(a);
+  lose(w, saved);
+  await a.d.sync();
+  await c.d.sync();
+  const path = await place(c, TEXT);
+  const moved = between(c, () => !existsSync(path), hide);
+  await assert.rejects(c.cloud().giveFile(g, added.id, path), code('not_found'));
+  assert.deepEqual([moved.done, readFileSync(path, 'utf8'), c.bodies(), c.store.rows('files')], [true, TEXT, [], []]);
+  end(w, a, b, c, c2);
+});
+
+test('戻す先に新しいファイルがあるか、フォルダがなければ、上書きせず、消さずに、残っている場所を返す。全部消すまで残る', async () => {
+  const { w, a, b, g } = await two();
+  const other = await beside(w, a);
+  const kept: string[] = [];
+  for (const how of ['新しいファイル', 'フォルダがない']) {
+    const folder = join(await a.cloud().staging(), 'sub');
+    mkdirSync(folder, { recursive: true });
+    const path = join(folder, 'copy');
+    writeFileSync(path, TEXT);
+    between(a, () => !existsSync(path), async () => {
+      await other.d.register();
+      if (how === '新しいファイル') writeFileSync(path, 'new');
+      else rmSync(folder, { recursive: true });
+    });
+    const failed = await a.cloud().addPlaced(g, path).then(() => assert.fail(how), (e: { code: string; left: string }) => e);
+    assert.deepEqual([failed.code, readFileSync(failed.left, 'utf8')], ['unregistered', TEXT], how);
+    if (how === '新しいファイル') assert.equal(readFileSync(path, 'utf8'), 'new');
+    kept.push(failed.left);
+    await a.d.reopen();
+    rmSync(folder, { recursive: true, force: true });
+  }
+  w.now += 8 * DAY;
+  await a.d.reopen();
+  assert.deepEqual(kept.map((p) => readFileSync(p, 'utf8')), [TEXT, TEXT]);
+  await a.d.cloud.forget();
+  assert.deepEqual(kept.map((p) => existsSync(p)), [false, false]);
+  end(w, a, b, other);
+});
+
+test('送り直しが途中で終わったら、もう一度渡せる。まだ動いていれば busy', async () => {
+  const { w, a, b, g } = await two(true);
+  const saved = w.backup();
+  const added = await a.cloud().addPlaced(g, await place(a, TEXT));
+  await use(a, g, 'x', added.id);
+  await send(a);
+  await b.d.sync();
+  lose(w, saved);
+  // a の端末にあるものは捨てて、中身を持たない別の端末から送り直す
+  await a.d.cloud.forget();
+  await b.d.sync();
+  const other = await beside(w, b);
+  const path = await place(b, TEXT);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  between(b, () => !existsSync(path), () => (resolve(), new Promise(() => {})));
+  void b.cloud().giveFile(g, added.id, path);
+  await promise;
+  const again = await place(other, TEXT, 'again');
+  await assert.rejects(other.cloud().giveFile(g, added.id, again), code('busy'));
+  assert.ok(existsSync(again));
+  // 強制終了
+  await b.d.reopen();
+  assert.equal(await other.cloud().giveFile(g, added.id, again), true);
+  await send(other);
+  await b.d.sync();
+  assert.deepEqual([await missing(b), b.bodies().length], [[false], 1]);
+  end(w, a, b, other);
+});
+
+test('送り直しの途中で、ほかの端末が先に送り、それを開いても、渡したファイルは失われない', async () => {
+  const { w, a, b, g } = await two();
+  const saved = w.backup();
+  const added = await a.cloud().addPlaced(g, await place(a, TEXT));
+  await use(a, g, 'x', added.id);
+  await send(a);
+  await b.d.sync();
+  lose(w, saved);
+  await a.d.sync();
+  await b.d.sync();
+  const other = await beside(w, b);
+  const path = await place(b, TEXT);
+  const moved = between(b, () => !existsSync(path), async () => {
+    assert.equal(await a.cloud().giveFile(g, added.id, await place(a, TEXT)), true);
+    await send(a);
+    await other.d.sync();
+    assert.equal(await (await other.d.cloud.openFile(g, added.id)).text(), TEXT);
+  });
+  assert.equal(await b.cloud().giveFile(g, added.id, path), true);
+  assert.ok(moved.done);
+  assert.equal(b.store.rows('files').length, 1);
+  assert.equal(b.bodies().length, 1);
+  end(w, a, b, other);
+});
+
+test('ハッシュを計算している間に、ファイルが別のものに替わったら、足さずに、そのまま戻す', async () => {
+  const { w, a, b, g } = await two();
+  const path = await place(a, TEXT);
+  between(a, () => true, () => {
+    writeFileSync(`${path}.new`, 'other');
+    renameSync(`${path}.new`, path);
+  });
+  await assert.rejects(a.cloud().addPlaced(g, path), code('changed'));
+  assert.deepEqual([readFileSync(path, 'utf8'), a.bodies(), a.store.rows('files')], ['other', [], []]);
+  end(w, a, b);
+});
+
+/** 別の端末が受け取れる、ファイルが1つある */
+async function sent() {
+  const t = await two();
+  const added = await t.a.cloud().addPlaced(t.g, await place(t.a, TEXT));
+  await use(t.a, t.g, 'x', added.id);
+  await send(t.a);
+  await t.b.d.sync();
+  return { ...t, added, to: join(t.out, 'to') };
+}
+
+test('to に何かあれば、つながっていてもいなくても、通信せずに断り、1バイトも変えない', async () => {
+  const { w, a, b, g, added, to } = await sent();
+  b.d.files.receive = () => assert.fail('受け取った');
+  for (const offline of [false, true]) {
+    b.d.offline = offline;
+    for (const text of ['short', TEXT + TEXT, TEXT.toUpperCase(), TEXT, '']) {
+      writeFileSync(to, text);
+      await assert.rejects(b.cloud().saveFile(g, added.id, to), code('invalid'), text);
+      assert.equal(readFileSync(to, 'utf8'), text);
+      rmSync(to);
+    }
+    symlinkSync(join(to, 'nowhere'), to);
+    await assert.rejects(b.cloud().saveFile(g, added.id, to), code('invalid'));
+    assert.ok(lstatSync(to).isSymbolicLink());
+    rmSync(to);
+  }
+  assert.deepEqual([temps(join(to, '..')), saving(b)], [[], []]);
+  end(w, a, b);
+});
+
+test('同じ to に同時に2回頼むと、あとは busy。終わる直前に to にできたファイルは残り、名前を付ける前後で落ちても変わらない', async () => {
+  const { w, a, b, g, out, added, to } = await sent();
+  const other = await beside(w, b);
+  const { receive } = b.d.files;
+  b.d.files.receive = async (...args) => {
+    const got = await receive(...args);
+    return { status: got.status, body: (async function* () {
+      yield* got.body!;
+      await assert.rejects(other.cloud().saveFile(g, added.id, to), code('busy'));
+      writeFileSync(to, 'mine');
+    })() };
+  };
+  await assert.rejects(b.cloud().saveFile(g, added.id, to), code('invalid'));
+  b.d.files.receive = () => assert.fail('また受け取った');
+  const [temp] = temps(out);
+  assert.deepEqual([readFileSync(to, 'utf8'), readFileSync(join(out, temp!), 'utf8')], ['mine', TEXT]);
+  // どけると、受け取り直さずに、名前だけを付ける
+  rmSync(to);
+  assert.deepEqual(await b.cloud().saveFile(g, added.id, to), added);
+  assert.deepEqual([readFileSync(to, 'utf8'), temps(out), statSync(to).nlink], [TEXT, [], 1]);
+
+  // 名前を付けたあと、書きかけの名前を消す前に落ちたのと、同じ姿を作る
+  rmSync(to);
+  b.d.files.receive = receive;
+  between(b, () => temps(out).length > 0 && statSync(join(out, temps(out)[0]!)).size === TEXT.length, () => writeFileSync(to, 'mine'));
+  await assert.rejects(b.cloud().saveFile(g, added.id, to), code('invalid'));
+  rmSync(to);
+  linkSync(join(out, temps(out)[0]!), to);
+  await b.d.reopen();
+  assert.deepEqual([temps(out), statSync(to).nlink, readFileSync(to, 'utf8'), saving(b)], [[], 1, TEXT, []]);
+  assert.equal((await b.cloud().addPlaced(g, to)).hash, added.hash);
+  end(w, a, b, other);
+});
+
+test('続きから使われない書きかけは、7日たって開いたときと、全部消すときに消える。記録にない名前は消さない', async () => {
+  const { w, a, b, g, out, added, to } = await sent();
+  const stranger = join(out, `.eiscloud-${'0'.repeat(32)}`);
+  writeFileSync(stranger, 'not ours');
+  const half = async () => {
+    cut(b.d);
+    await assert.rejects(b.cloud().saveFile(g, added.id, to), code('offline'));
+    assert.equal(temps(out).length, 2);
+  };
+  await half();
+  w.now += 6 * DAY;
+  await b.d.reopen();
+  assert.equal(temps(out).length, 2);
+  w.now += 2 * DAY;
+  await b.d.reopen();
+  assert.deepEqual([temps(out).length, saving(b)], [1, []]);
+  await half();
+  await b.d.cloud.forget();
+  assert.deepEqual([temps(out).length, readFileSync(stranger, 'utf8'), saving(b)], [1, 'not ours', []]);
+  end(w, a, b);
+});
+
+test('置き場の staging がリンクなら、リンク先にさわらない。自分で付けた形でない名前のフォルダは消さない', async () => {
+  const { w, a, b, out } = await two();
+  mkdirSync(join(out, 'photos'));
+  mkdirSync(join(out, 'f'.repeat(32)));
+  symlinkSync(out, join(a.dir, 'staging'));
+  await a.d.reopen();
+  await assert.rejects(a.cloud().staging(), code('local'));
+  assert.deepEqual(readdirSync(out).sort(), ['f'.repeat(32), 'photos']);
+  rmSync(join(a.dir, 'staging'));
+  mkdirSync(join(a.dir, 'staging', 'photos'), { recursive: true });
+  await a.d.reopen();
+  assert.ok(existsSync(join(a.dir, 'staging', 'photos')));
+  end(w, a, b);
+});
+
+test('全部消すと、終わったほかの Cloud が作った写しも消える', async () => {
+  const { w, a, b } = await two();
+  const left = other(a.dir);
+  const gone = await left.path;
+  writeFileSync(join(gone, 'copy'), 'SECRET');
+  await left.kill();
+  await a.d.cloud.forget();
+  assert.ok(!existsSync(gone));
+  end(w, a, b);
+});
+
+test('まとまりが見えないか、受け取っている途中なら、全部そろっているとは言わない', async () => {
+  const { w, a, b, g, c, c2, hide } = await family();
+  assert.equal((await c.cloud().states(g)).whole, true);
+  await hide();
+  assert.deepEqual(await c.cloud().states(g), { whole: false, states: [] });
+  end(w, a, b, c, c2);
 });

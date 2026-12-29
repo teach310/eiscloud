@@ -440,8 +440,15 @@ export class Cloud {
       },
       put,
       remove: (group, id) => void changes.push({ kind: 'delete', group, id }),
-      putIf: (group, id, data, seen, files) => put(group, id, data, files, seen),
-      removeIf: (group, id, seen) => void changes.push({ kind: 'delete', group, id, seen }),
+      // seen を省くと版の確認が外れるので、型を通さない呼び出しは断る
+      putIf: (group, id, data, seen, files) => {
+        if (seen === undefined) throw new CloudError('invalid');
+        return put(group, id, data, files, seen);
+      },
+      removeIf: (group, id, seen) => {
+        if (seen === undefined) throw new CloudError('invalid');
+        changes.push({ kind: 'delete', group, id, seen });
+      },
       share: (group, scope) => void changes.push({ kind: 'share', group, scope }),
     });
     await this.#commit(me, async () => changes);

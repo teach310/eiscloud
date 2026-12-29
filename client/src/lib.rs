@@ -29,7 +29,7 @@ mod wire;
 
 pub use bodies::{Body, FileHash, file_hash};
 pub use cloud::{Cloud, GroupView, Held, ItemFile, ItemView, NewFile, Options, Outcome, Presence, Unknown, Writer};
-pub use error::{Changed, Code, Error, Result, WriteError};
+pub use error::{Changed, Code, Error, PlaceError, Result, WriteError};
 pub use files::{FileState, FileView, Progress};
 pub use folder::Added;
 pub use store::Forgot;

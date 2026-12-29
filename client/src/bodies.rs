@@ -185,10 +185,13 @@ impl Bodies {
         private_file(&to)?;
         self.sync()
     }
-    /// 置いたものを、元の場所に戻す。まだ付け替えていなければ、何もしない
-    pub fn put_back(&self, name: &str, to: &Path) {
-        // 戻せなければ、置き場の片づけで消える
-        let _ = std::fs::rename(self.dir.join(name), to);
+    /// path が、置き場の中のファイルか
+    pub fn holds(&self, path: &Path) -> bool {
+        let real = |dir: &Path| std::fs::canonicalize(dir).ok();
+        path.parent().and_then(real).is_some_and(|dir| Some(dir) == real(&self.dir))
+    }
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
     }
     /// 前に途中で終わったものの、書く役を取る。ないか、まだだれかが書いているか、書く役を決められない置き場なら None
     pub fn resume(&self, name: &str) -> io::Result<Option<Writing>> {

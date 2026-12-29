@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DAY, type Device, MIN, World } from './harness.ts';
+import { DAY, type Device, MIN, World, testing } from './harness.ts';
 import type { ChangedError, CloudError } from '../src/client/index.ts';
 
 async function twoDevices(scope: 'private' | 'family' = 'private') {
@@ -471,5 +471,18 @@ test('何ページも受け取っている途中は、手元にない件を「�
     assert.deepEqual(new Set(seen), new Set(['receiving']));
     assert.equal(await why(d), 'here');
   }
+  w.end();
+});
+
+// 型の検査を通らない呼び出しで、版の確認が黙って外れないように。Rust 版では起きない
+test('putIf と removeIf は、見ていた版を省くと断る', { skip: testing.client !== 'ts' }, async () => {
+  const w = new World();
+  const d = await w.device(w.person('one'));
+  const g = await d.create('notes', 'private');
+  await d.put(g, 'x', 'one');
+  const none = undefined as unknown as string;
+  await assert.rejects(d.cloud.write((t) => t.putIf(g, 'x', 'two', none)), { code: 'invalid' });
+  await assert.rejects(d.cloud.write((t) => t.removeIf(g, 'x', none)), { code: 'invalid' });
+  assert.deepEqual(await d.view(), { [`${g}/x`]: 'one' });
   w.end();
 });

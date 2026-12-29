@@ -15,10 +15,19 @@ use crate::json::{Raw, push_string};
 use crate::wire::Account;
 
 /// 記録の形の番号。形を変えたら上げて、前の形から移す
-pub const VERSION: i64 = 1;
+pub const VERSION: i64 = 2;
 const SCHEMA: &str = include_str!("schema.sql");
+/// 2 で足した表
+const SAVING: &str = include_str!("saving.sql");
 /// 全部消したあと、ディスクにまだ残っているもの。ないときは、行もない
 const ERASING: &str = "erasing";
+/// 全部消すたびに、でたらめな値に替える。渡している途中の呼び出しが、全部消されたのかを見分ける
+pub(crate) const WIPED: &str = "wiped";
+/// save_file の書きかけ
+pub(crate) struct Unsaved {
+    pub temp: String,
+    pub path: Vec<u8>,
+}
 /// 全部消すときのために、先に取っておく大きさ。消すにも、少し書く場所が要る（1GB の記録で 1MB ほど）
 const SPARE: usize = 1 << 20;
 /// ほかの接続を待つ時間
@@ -43,6 +52,10 @@ pub struct Store {
     erasing: Cell<bool>,
     pub(crate) bodies: Bodies,
     pub(crate) staging: Staging,
+    /// 元の場所に戻せなかった、渡されたファイル。全部消すときのほかは、消さない
+    pub(crate) left: PathBuf,
+    /// 同じものを2人で動かさないためのロックのファイル
+    pub(crate) locks: PathBuf,
 }
 
 impl Store {
@@ -50,14 +63,14 @@ impl Store {
     pub fn open(dir: &Path) -> Result<Store> {
         let path = dir.join("cloud.db");
         private_db(dir, &path).map_err(|_| Code::Local)?;
-        Store::with(Connection::open(path)?, Some(dir.join("cloud.spare")), dir.join("bodies"), dir.join("staging"))
+        Store::with(Connection::open(path)?, Some(dir.join("cloud.spare")), dir.join("bodies"), |name| dir.join(name))
     }
     /// 記録を端末に残さない。ファイルの中身だけは、bodies に置く
     pub fn in_memory(bodies: PathBuf) -> Result<Store> {
-        let staging = bodies.with_extension("staging");
-        Store::with(Connection::open_in_memory()?, None, bodies, staging)
+        let beside = bodies.clone();
+        Store::with(Connection::open_in_memory()?, None, bodies, |name| beside.with_extension(name))
     }
-    fn with(raw: Connection, spare: Option<PathBuf>, bodies: PathBuf, staging: PathBuf) -> Result<Store> {
+    fn with(raw: Connection, spare: Option<PathBuf>, bodies: PathBuf, beside: impl Fn(&str) -> PathBuf) -> Result<Store> {
         raw.set_prepared_statement_cache_capacity(96);
         raw.execute_batch("PRAGMA cache_size = -2048; PRAGMA foreign_keys = ON;")?;
         raw.busy_timeout(WAIT)?;
@@ -72,9 +85,18 @@ impl Store {
             "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;
              PRAGMA secure_delete = ON; PRAGMA journal_size_limit = 4194304;",
         )?;
-        let store = Store { raw, spare, erasing: Cell::new(false), bodies: Bodies::new(bodies), staging: Staging::new(staging) };
+        let store = Store {
+            raw,
+            spare,
+            erasing: Cell::new(false),
+            bodies: Bodies::new(bodies),
+            staging: Staging::new(beside("staging")),
+            left: beside("left"),
+            locks: beside("locks"),
+        };
         store.tx(|tx| match version(&tx.0.raw)? {
-            0 => Ok(tx.0.raw.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {VERSION};"))?),
+            0 => Ok(tx.0.raw.execute_batch(&format!("{SCHEMA} {SAVING} PRAGMA user_version = {VERSION};"))?),
+            1 => Ok(tx.0.raw.execute_batch(&format!("{SAVING} PRAGMA user_version = {VERSION};"))?),
             VERSION => Ok(()),
             _ => Err(Code::NewerStore.into()),
         })?;
@@ -85,15 +107,17 @@ impl Store {
     }
 
     /// 全部消す。中身を塗りつぶすと、記録と同じだけの空きが要るので、行を外してから、ファイルを小さく作り直す
-    pub(crate) fn erase(&self) -> Result<Forgot> {
+    /// mark は、全部消したことを、ほかの呼び出しが見分ける印（[`WIPED`]）。返すのは、結果と、消す前にあった書きかけ
+    pub(crate) fn erase(&self, mark: &str) -> Result<(Forgot, Vec<Unsaved>)> {
+        let mut saving = Vec::new();
         let all = self.unhurried(|| {
-            self.with_spare(|| self.wipe())?;
+            saving = self.with_spare(|| self.wipe(mark))?;
             self.erasing.set(true);
             Ok(self.with_spare(|| self.clean()).unwrap_or(false))
         });
         // だめだったときも、次のために取り直す
         self.keep_spare();
-        Ok(if all? { Forgot::All } else { Forgot::Partly })
+        Ok((if all? { Forgot::All } else { Forgot::Partly }, saving))
     }
     /// 追記用のファイルから記録のファイルへの書き戻しを、work の間は、SQLite に任せない。
     /// 途中で書き戻すと、空けた場所を先に使い切り、最後まで消せなくなる
@@ -112,14 +136,17 @@ impl Store {
             let _ = self.raw.busy_timeout(WAIT);
         }
     }
-    fn wipe(&self) -> Result<()> {
+    fn wipe(&self, mark: &str) -> Result<Vec<Unsaved>> {
         // 表を順に空にするので、つながる行を1つずつ消すのも、塗りつぶすのも、要らない
         self.raw.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA secure_delete = OFF")?;
         let done = self.tx(|tx| {
+            let saving = tx.all("SELECT temp, path FROM saving", [], |r| Ok(Unsaved { temp: r.get(0)?, path: r.get(1)? }))?;
             for table in tx.all("SELECT name FROM sqlite_schema WHERE type = 'table'", [], |r| r.get::<_, String>(0))? {
                 tx.run(&format!("DELETE FROM {table}"), [])?;
             }
-            tx.set_text(ERASING, "pages")
+            tx.set_text(ERASING, "pages")?;
+            tx.set_text(WIPED, mark)?;
+            Ok(saving)
         });
         self.raw.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON")?;
         done

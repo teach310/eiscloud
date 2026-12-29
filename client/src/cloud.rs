@@ -11,7 +11,7 @@ use crate::error::{Code, Error, Result, WriteError};
 use crate::files::{self, Files};
 use crate::json::Raw;
 use crate::once::{First, Once, first};
-use crate::outside::{Net, Outside, Reply, away, new_id};
+use crate::outside::{Net, Outside, Reply, away, entropy, hex, new_id};
 use crate::protocol::{OPS_PER_REQUEST, PART_BYTES, SERVERS, Scope, owner_of};
 use crate::receive::Receiver;
 use crate::recover::refs;
@@ -293,14 +293,22 @@ impl Cloud {
 
     /// この端末に残っているものを全部消す。送れていない変更と、送れなかった分も消える。置き場がいっぱいでも消せる
     pub async fn forget(&self) -> Result<Forgot> {
-        let forgot = self.store.erase()?;
+        // 印は外に出ないので、呼び出し元の乱数は使わない。TypeScript 版と、乱数の使い方をそろえる
+        let mut mark = [0; 16];
+        entropy(&mut mark);
+        let (forgot, saving) = self.store.erase(&hex(&mark))?;
         *self.me.borrow_mut() = None;
         // ファイルの中身が消えなければ、次の機会に、また消す。前に消せなかったことは、いまの答えに入れない
         let staged = away(&*self.outside, self.store.staging.clear()).await;
+        // もう終わっているほかの Cloud の写しも消す
+        let swept = away(&*self.outside, self.store.staging.sweep()).await;
+        let cleared = self.forget_folder(saving).await;
         self.dropped().set(true);
         self.clean_up().await;
         self.changed();
-        Ok(if staged?.is_err() || self.dropped().get() { Forgot::Partly } else { forgot })
+        // 全部消したあとの片づけの失敗は、全体の失敗にせず、残ったと答える
+        let left = staged?.is_err() || !matches!(swept, Ok(Ok(()))) || !matches!(cleared, Ok(true)) || self.dropped().get();
+        Ok(if left { Forgot::Partly } else { forgot })
     }
 
     // ---- 読む ----
@@ -386,12 +394,17 @@ impl Cloud {
         })
     }
     /// まとまりの中の、件の版と、消した印（版が None）を、1つずつ渡す。中身は読まない。each の中から、この [`Cloud`] を呼ばないこと。
-    /// ここに出ないものは、[`Cloud::item`] では Unknown になる
-    pub fn each_state(&self, group: &str, mut each: impl FnMut(&str, Option<&str>)) -> Result<()> {
+    /// ここに出ないものは、[`Cloud::item`] では Unknown になる。
+    ///
+    /// true は、まとまりが見えていて、受け取りも終わっている。false なら、何も渡さないか、一部しか渡していないことがあるので、
+    /// ここに出なかったものを、消えたとみなさないこと
+    pub fn each_state(&self, group: &str, mut each: impl FnMut(&str, Option<&str>)) -> Result<bool> {
         let person = self.person().unwrap_or_default();
         self.store.read(|tx| {
+            let token = tx.text("token")?;
+            let whole = token.is_some() && token == tx.text("seen")?;
             if view(tx, &person, group)?.is_none() {
-                return Ok(());
+                return Ok(false);
             }
             // max(k) と一緒に選んだ列は、その行のものになる（SQLite の決まり）
             tx.each(
@@ -405,7 +418,8 @@ impl Cloud {
                     each(&id, ver.as_deref());
                     Ok(true)
                 },
-            )
+            )?;
+            Ok(whole)
         })
     }
 

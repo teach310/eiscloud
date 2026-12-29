@@ -154,7 +154,8 @@ pub(crate) fn unlink_op(tx: &Tx<'_>, group: &str, k: i64, now: i64) -> Result<()
 }
 /// もう見えないファイルを、端末から消す。which は、どの行か
 fn drop_files(tx: &Tx<'_>, which: &str, args: &[&str], dropped: &Cell<bool>) -> Result<()> {
-    let which = format!("gone = 0 AND {which}");
+    // give_file が足している途中のものは、消さない。まとまりが見えなくなったら、give_file が元の場所に戻す
+    let which = format!("gone = 0 AND NOT (added = 0 AND state = 'adding') AND {which}");
     let args = || rusqlite::params_from_iter(args);
     // 控えから戻したあとは、中身を持つのがこの端末だけかもしれない。送り終えてから消す
     tx.run(&format!("UPDATE files SET state = 'unsent', resend = 1, gone = 1, checking = 0 WHERE lost IS NOT NULL AND {which}"), args())?;
@@ -395,6 +396,7 @@ impl Cloud {
     pub(crate) async fn tidy(&self) -> Result<()> {
         // 片づけられなくても、ほかの片づけはする
         let _ = away(&*self.outside, self.store.staging.sweep()).await;
+        let _ = self.sweep_saving().await;
         if !self.options.keep_files {
             self.let_go()?;
         }
@@ -956,6 +958,17 @@ impl Cloud {
         };
         loop {
             let old = self.store.read(row)?;
+            // give_file が足している途中。行を書き換えると、渡されたファイルが片づけで消えるので、端末に残さずに受け取る
+            if old.as_ref().is_some_and(|o| o.state == "adding") {
+                let (bodies, name) = (self.store.bodies.clone(), new_id(&*self.outside));
+                let at = name.clone();
+                if let Some(mut to) = away(&*self.outside, move || bodies.create(&at)).await?? {
+                    to.place = None;
+                    self.files.dropped.set(true);
+                    return Ok(Begun::Left(Sink::new(name, to, size, Vec::new())));
+                }
+                continue;
+            }
             match &old {
                 Some(old) if old.state == "unsent" => return Err(Code::NoFile.into()),
                 // 待つ間に、別の Cloud が受け取り終えた

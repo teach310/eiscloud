@@ -59,15 +59,33 @@ test('もっと新しいアプリが作った記録は、断って、何も変�
     db.exec(`PRAGMA user_version = ${n}`);
     db.close();
   };
-  version(2);
+  version(3);
   const before = bytes(dir);
   assert.throws(() => new RustStore({ dir }), code('newer_store'));
   assert.deepEqual(bytes(dir), before);
-  version(1);
+  version(2);
   const again = await restart(d, dir);
   assert.deepEqual(await again.d.view(), { [`${g}/x`]: 'まだ送っていない' });
   await again.d.sync();
   assert.equal(await again.d.cloud.pendingCount(), 0);
+  w.end();
+});
+
+test('前の形の記録は、足りない表を足して開く', async () => {
+  const w = new World();
+  const { d, dir } = await onDisk(w, w.person('one'));
+  const g = await d.create('notes', 'private');
+  await d.put(g, 'x', 'まだ送っていない');
+  d.cloud.close();
+  d.store.close();
+  const db = new DatabaseSync(join(dir, 'cloud.db'));
+  db.exec('DROP TABLE saving; PRAGMA user_version = 1');
+  db.close();
+  const again = await restart(d, dir);
+  assert.deepEqual(await again.d.view(), { [`${g}/x`]: 'まだ送っていない' });
+  const after = new DatabaseSync(join(dir, 'cloud.db'), { readOnly: true });
+  assert.deepEqual(after.prepare('SELECT temp FROM saving').all(), []);
+  after.close();
   w.end();
 });
 

@@ -21,7 +21,7 @@ use eiscloud_client::protocol::Scope;
 use eiscloud_client::store::Store;
 use eiscloud_client::{
     Added, Body, Changed, Cloud, Error, FileRef, FileState, FileView, Forgot, GroupView, Held, ItemView, NewFile, Options, Outcome,
-    Presence, Progress, Result, Unknown, Version,
+    PlaceError, Presence, Progress, Result, Unknown, Version,
 };
 
 use crate::{Scripted, text, whole};
@@ -36,6 +36,8 @@ struct Script {
     /// 先に決めてある ID。乱数より先に使う
     ids: Rc<RefCell<VecDeque<Vec<u8>>>>,
     wire: Wire,
+    /// 読み書きが1つ終わるたびに、試験の側を待つ
+    paused: Rc<Cell<bool>>,
 }
 impl Outside for Script {
     fn now(&self) -> i64 {
@@ -54,7 +56,12 @@ impl Outside for Script {
     fn offload(&self, work: Box<dyn FnOnce() + Send>) -> Later<'_, ()> {
         // 順番が毎回同じになるように、ここでする
         work();
-        Box::pin(async {})
+        let wait = self.paused.get().then(|| self.wire.ask("offload", r#""work":true"#));
+        Box::pin(async move {
+            if let Some(wait) = wait {
+                drop(wait.await);
+            }
+        })
     }
 }
 
@@ -258,7 +265,7 @@ impl Clients {
             }
             "open" => {
                 let wire = Wire { cloud: id, next: self.next.clone(), calls: self.calls.clone(), events: self.events.clone() };
-                let script = Script { clock: Scripted::default(), ids: Rc::default(), wire: wire.clone() };
+                let script = Script { clock: Scripted::default(), ids: Rc::default(), wire: wire.clone(), paused: Rc::default() };
                 script.clock.with(|s| s.0 = whole(h, "now").unwrap_or_default());
                 let options = Options {
                     merge_ms: whole(h, "mergeMs").unwrap_or_default(),
@@ -276,6 +283,10 @@ impl Clients {
                 let events = self.events.clone();
                 cloud.on_change(move || events.borrow_mut().push(format!(r#"{{"t":"changed","cloud":{id}}}"#)));
                 self.clouds.insert(id, Client { cloud: Rc::new(cloud), store, script });
+                Some(self.state(id))
+            }
+            "pause" => {
+                self.clouds.get(&id)?.script.paused.set(text(h, "on").as_deref() == Some("true"));
                 Some(self.state(id))
             }
             // アプリが落ちたのと同じ。していたことは、その場で終わる
@@ -352,6 +363,16 @@ impl Clients {
     }
 }
 
+/// 渡したファイルが元の場所に戻らなかったときは、いまある場所も伝える
+fn placed(done: std::result::Result<String, PlaceError>) -> Result<String> {
+    match done {
+        Err(PlaceError { code, left: Some(left) }) => {
+            Ok(format!(r#"{{"error":"{}","left":{}}}"#, code.as_str(), string(&left.to_string_lossy())))
+        }
+        done => Ok(done?),
+    }
+}
+
 fn string(s: &str) -> String {
     let mut out = String::new();
     push_string(&mut out, s);
@@ -418,8 +439,8 @@ fn start(cloud: Rc<Cloud>, store: &Rc<Store>, args: Object<'_>, task: i64, event
         }
         "states" => Box::pin(async move {
             let mut out = Vec::new();
-            cloud.each_state(&group, |id, ver| out.push(format!("[{},{}]", string(id), ver.map_or("null".into(), string))))?;
-            Ok(format!("[{}]", out.join(",")))
+            let whole = cloud.each_state(&group, |id, ver| out.push(format!("[{},{}]", string(id), ver.map_or("null".into(), string))))?;
+            Ok(format!(r#"{{"whole":{whole},"states":[{}]}}"#, out.join(",")))
         }),
         "pendingCount" => Box::pin(async move { Ok(cloud.pending_count()?.to_string()) }),
         "write" => {
@@ -480,11 +501,11 @@ fn start(cloud: Rc<Cloud>, store: &Rc<Store>, args: Object<'_>, task: i64, event
         "staging" => Box::pin(async move { Ok(string(&cloud.staging().await?.to_string_lossy())) }),
         "addPlaced" => {
             let path = PathBuf::from(text("path"));
-            Box::pin(async move { Ok(added_json(&cloud.add_placed(&group, &path).await?)) })
+            Box::pin(async move { placed(cloud.add_placed(&group, &path).await.map(|a| added_json(&a))) })
         }
         "giveFile" => {
             let path = PathBuf::from(text("path"));
-            Box::pin(async move { Ok(cloud.give_file(&group, &id, &path).await?.to_string()) })
+            Box::pin(async move { placed(cloud.give_file(&group, &id, &path).await.map(|p| p.to_string())) })
         }
         "fileHashes" => Box::pin(async move {
             let mut out = Vec::new();
@@ -697,6 +718,7 @@ const FILES_OF_ITEM: &str = "(SELECT json_group_array(json_object('id', id, 'siz
 fn dump(store: &Store, table: &str) -> String {
     let flag = |name: &str| format!("json(iif({name}, 'true', 'false'))");
     let (row, order) = match table {
+        // wiped は Rust 版だけの印。TypeScript 版の表と比べるので、出さない
         "meta" => ("'k', k, 'v', json(v)".to_string(), "k"),
         "groups" => (
             format!(
@@ -751,7 +773,8 @@ fn dump(store: &Store, table: &str) -> String {
         ),
         _ => return "[]".into(),
     };
-    let sql = format!("SELECT json_group_array(json_object({row}) ORDER BY {order}) FROM {table} t");
+    let only = if table == "meta" { "WHERE k <> 'wiped'" } else { "" };
+    let sql = format!("SELECT json_group_array(json_object({row}) ORDER BY {order}) FROM {table} t {only}");
     store.raw.prepare_cached(&sql).and_then(|mut s| s.query_row([], |r| r.get(0))).expect("表を読む")
 }
 
