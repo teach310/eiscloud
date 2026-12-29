@@ -364,19 +364,13 @@ fn serve<B: Bin, A: Ask, F: Front>(
         // 見ている間に届いた合図は、次の回で
         let began = mono();
         session.busy.set(false);
-        let mut next = 60_000;
-        if let Some(engine) = session.engine.as_mut().filter(|_| !removed) {
+        let looked = session.engine.as_mut().filter(|_| !removed).map(|engine| {
             let report = engine.look((options.clock)());
-            next = report.next;
-            seen = Seen { folders: report.folders, unsynced: unsynced(&report.notes), done: report.done };
             front.looked(&report.notes);
-        }
+            (Seen { folders: report.folders, unsynced: unsynced(&report.notes), done: report.done }, report.next)
+        });
         let ended = mono();
-        waiting = Waiting { urgent: false, signals: None, last: Some((ended, ended - began)), at: Some(ended + next) };
-        // 続きがあるかもしれない
-        if seen.done > 0 {
-            waiting.signals = Some((ended, ended));
-        }
+        waiting = after_look(&mut seen, looked, ended, ended - began);
         quiet_at = quiet_at.filter(|&at| at > began);
         if seen.done == 0 {
             confirm_at = confirm_at.filter(|&at| at > began);
@@ -408,6 +402,24 @@ fn serve<B: Bin, A: Ask, F: Front>(
     }
 }
 
+/// 見直しの回の結果を取り込んで、次の待ち方を決める。`looked` は、結果と次に見るまでの間。
+/// 見直しを飛ばした回（None）は、何もしていない。前の回の数を残すと、起き続ける
+fn after_look(seen: &mut Seen, looked: Option<(Seen, i64)>, ended: i64, took: i64) -> Waiting {
+    let next = match looked {
+        Some((now, next)) => {
+            *seen = now;
+            next
+        }
+        None => {
+            seen.done = 0;
+            60_000
+        }
+    };
+    // 何かしたなら、続きがあるかもしれない
+    let signals = (seen.done > 0).then_some((ended, ended));
+    Waiting { urgent: false, signals, last: Some((ended, took)), at: Some(ended + next) }
+}
+
 /// 変わったと分かったら、見直す前でも「そろっています」を下げる
 fn show_busy(seen: &Seen, show: &mut impl FnMut(Status)) {
     if seen.unsynced == 0 && !seen.folders.is_empty() && seen.folders.iter().all(|f| f.1 == State::Running) {
@@ -418,4 +430,24 @@ fn show_busy(seen: &Seen, show: &mut impl FnMut(Status)) {
 /// `Nearly` は、上限に近いという知らせで、そろってはいる
 fn unsynced(notes: &[Note]) -> usize {
     notes.iter().filter(|n| n.why != Why::Nearly).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 見直しを飛ばした回は_続けて起きない() {
+        let times = Times::default();
+        let mut seen = Seen::default();
+        let did = Seen { done: 2, ..Seen::default() };
+        let waiting = after_look(&mut seen, Some((did, 1000)), 5000, 0);
+        assert_eq!(pace::wait(&times, 5000, &waiting), Some(times.gather), "続きを見る");
+        // 直後に登録が外れた
+        for ended in [6000, 66_000] {
+            let waiting = after_look(&mut seen, None, ended, 0);
+            assert_eq!(seen.done, 0);
+            assert_eq!(pace::wait(&times, ended, &waiting), Some(60_000));
+        }
+    }
 }
