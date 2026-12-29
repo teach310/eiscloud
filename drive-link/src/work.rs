@@ -19,7 +19,7 @@ use eisdrive::Hash;
 use eisdrive::state::{Blob, Server, There};
 use eisdrive_store::Area;
 use tokio::sync::{Notify, mpsc};
-use tokio::task::LocalSet;
+use tokio::task::{JoinHandle, LocalSet};
 
 use crate::fetch::Fetches;
 use crate::held::Waits;
@@ -80,19 +80,27 @@ pub(crate) fn run(
             Err(e) => return drop(opened.send(Err(e))),
         };
         let _ = opened.send(Ok(()));
-        let background = [
+        let mut background = [
             tokio::task::spawn_local(work.clone().keep_synced(every)),
             tokio::task::spawn_local(work.clone().keep_sending()),
             tokio::task::spawn_local(work.clone().keep_discarding()),
         ];
-        while let Some(job) = queue.recv().await {
-            // 裏の仕事が止まっていたら、古い姿を返し続けないように、全部をやめる
-            if background.iter().any(|task| task.is_finished()) {
-                break;
-            }
+        while let Some(job) = next(&mut queue, &mut background).await {
             job(work.clone()).await;
         }
     });
+}
+
+/// 次の頼まれごと。裏の仕事が1つでも止まったら、待っている途中でもやめる。
+/// 古い姿を返し続けず、合図も切れる
+async fn next(queue: &mut mpsc::UnboundedReceiver<Job>, background: &mut [JoinHandle<()>]) -> Option<Job> {
+    poll_fn(|cx| {
+        if background.iter_mut().any(|task| Pin::new(task).poll(cx).is_ready()) {
+            return Poll::Ready(None);
+        }
+        queue.poll_recv(cx)
+    })
+    .await
 }
 
 async fn open(config: Config, connect: Connect, changed: SyncSender<()>) -> io::Result<Work> {

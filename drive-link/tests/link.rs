@@ -353,3 +353,19 @@ fn 通信用のスレッドが止まったら_どの口も失敗する() {
     assert!(a.link.spool(MINE).is_err());
     assert!(a.link.held().is_err());
 }
+
+#[test]
+fn 通信用のスレッドが止まったら_呼ばなくても合図が切れる() {
+    let site = Site::new();
+    let mut a = site.device();
+    ready(&mut a.link);
+    a.switches.panic.store(true, Ordering::SeqCst);
+    // 次の同期で止まる。こちらからは、どの口も呼ばない
+    let start = std::time::Instant::now();
+    loop {
+        match a.link.changes().recv_timeout(Duration::from_secs(5)) {
+            Ok(()) => assert!(start.elapsed() < Duration::from_secs(5), "合図が切れない"),
+            Err(e) => break assert_eq!(e, std::sync::mpsc::RecvTimeoutError::Disconnected),
+        }
+    }
+}
