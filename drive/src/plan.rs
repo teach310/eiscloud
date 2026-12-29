@@ -276,6 +276,14 @@ impl<'a> Maker<'a, '_> {
         names.reverse();
         names.join("/")
     }
+    /// 「中身が多く変わった」の答えが効く中身。答えたあとに変わったら、効かない
+    fn content_mark(&self, entry: usize) -> Option<String> {
+        self.before(entry).hash.map(|hash| hash.iter().map(|b| format!("{b:02x}")).collect())
+    }
+    /// 開いているか、中に開いているものがある。名前も場所も変えない
+    fn held_open(&self, entry: usize) -> bool {
+        self.i.scan[entry].locked || self.inside.get(&Some(entry)).into_iter().flatten().any(|&e| self.held_open(e))
+    }
     /// 控えに書いてある道
     fn row_path(&self, id: &Id) -> String {
         let mut names = Vec::new();
@@ -594,7 +602,7 @@ impl<'a> Maker<'a, '_> {
             } else if local || exec && !newer_content {
                 let wait = blob.size.max(scanned.stat.size) > self.i.settings.large
                     && (self.i.now - row.sent_at).abs() < self.i.settings.large_wait;
-                if wait || self.gate.restores(Topic::ChangedHere, id, &None) {
+                if wait || local && self.gate.restores(Topic::ChangedHere, id, &self.content_mark(entry)) {
                     if !wait {
                         // 送らないと答えた。フォルダのほうをゴミ箱へ移し、サーバーのものを置く
                         self.trash.insert(id.clone(), entry);
@@ -614,7 +622,7 @@ impl<'a> Maker<'a, '_> {
                 if local {
                     sending = Some(Subject {
                         id: id.clone(),
-                        mark: None,
+                        mark: self.content_mark(entry),
                         agreed: false,
                         must: false,
                         file: true,
@@ -683,6 +691,10 @@ impl<'a> Maker<'a, '_> {
         if row.node.kind == Kind::File && live.node.exec != row.node.exec && live.node.content >= row.node.content {
             row_new.node.exec = live.node.exec;
             if scanned.exec.is_some_and(|x| x != live.node.exec) {
+                // 開いている間は、控えも進めない。閉じたら、次に変える
+                if scanned.locked {
+                    return;
+                }
                 self.acts.push(Act::Mode { id: id.clone(), entry, row: boxed(row_new) });
                 return;
             }
@@ -815,7 +827,10 @@ impl<'a> Maker<'a, '_> {
             .trash
             .iter()
             .filter(|(id, _)| self.live(id).is_some())
-            .map(|(id, &e)| Subject { id: id.clone(), mark: None, agreed: false, must: false, file: true, bytes: 0, path: self.path(e) })
+            .map(|(id, &e)| {
+                let (id, mark) = (id.clone(), self.content_mark(e));
+                Subject { id, mark, agreed: false, must: false, file: true, bytes: 0, path: self.path(e) }
+            })
             .collect();
         let all: Vec<Subject> = subjects.into_iter().chain(changed_back).collect();
         let total = self.files();
@@ -829,6 +844,8 @@ impl<'a> Maker<'a, '_> {
 
     fn moves(&mut self) {
         let mut list = std::mem::take(&mut self.moves);
+        // 開いているものは、動かさないし、どいてもらわない。控えも進めないので、閉じたら、次に動かす
+        list.retain(|(_, _, entry, _)| !self.held_open(*entry));
         let mut stuck: HashMap<usize, (Id, Box<Row>)> = HashMap::new();
         // どいてもらうもの
         let mut shift = BTreeSet::new();

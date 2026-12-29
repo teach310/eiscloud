@@ -66,7 +66,7 @@ pub enum Answer {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Subject {
     pub id: Id,
-    /// どの版の、どの削除か。答えたあとに変わったら、答えは効かない。分からなければ None
+    /// どの版の、どの削除か、どの中身か。答えたあとに変わったら、答えは効かない。分からなければ None
     pub mark: Option<String>,
     /// ほかの端末で、もう「消してよい」と答えてある
     pub agreed: bool,

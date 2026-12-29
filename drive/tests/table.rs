@@ -1304,3 +1304,114 @@ fn a_swapped_folder_is_remembered_while_asking() {
     assert_eq!(deleted, gone);
     assert_eq!(s.gate.questions[&Topic::DeletedHere].ids.keys().collect::<Vec<_>>(), ["in"]);
 }
+
+/// 中身が4つ変わって、聞かれた姿
+fn changed_here() -> (Set, u64) {
+    let mut s = Set::new();
+    s.settings.limits.changed = 2;
+    for (i, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        let e = s.synced(id, Kind::File, None, id, 11 + i as u64);
+        s.edit(e, 21 + i as u64);
+    }
+    assert!(s.plan().acts.is_empty());
+    let no = s.gate.questions[&Topic::ChangedHere].no;
+    (s, no)
+}
+fn sent_or_trashed(plan: &Plan) -> Vec<&str> {
+    let ids = plan.acts.iter().filter_map(|a| match a {
+        Act::Put { id, .. } | Act::Trash { id, .. } => Some(id.as_str()),
+        _ => None,
+    });
+    let mut ids: Vec<_> = ids.collect();
+    ids.sort();
+    ids
+}
+
+/// 中身の質問の答えは、答えたときの中身にだけ効く
+#[test]
+fn an_answer_about_changes_does_not_cover_later_edits() {
+    for answer in [Answer::Restore, Answer::Allow] {
+        let (mut s, no) = changed_here();
+        assert!(s.gate.answer(no, answer));
+        // 中身が同じなら、何回見ても効く
+        for _ in 0..2 {
+            assert_eq!(sent_or_trashed(&s.plan()), ["a", "b", "c", "d"], "{answer:?}");
+        }
+        s.edit(0, 31);
+        s.edit(1, 32);
+        assert_eq!(sent_or_trashed(&s.plan()), ["c", "d"], "{answer:?}");
+        let q = &s.gate.questions[&Topic::ChangedHere];
+        assert_eq!(q.ids.keys().collect::<Vec<_>>(), ["a", "b"], "{answer:?}");
+    }
+}
+
+/// 「戻す」のあと、開いていて移せない間も、中身が同じなら、答えは残る
+#[test]
+fn an_answer_to_restore_waits_for_an_open_file() {
+    let (mut s, no) = changed_here();
+    assert!(s.gate.answer(no, Answer::Restore));
+    s.scan.iter_mut().for_each(|e| e.locked = true);
+    for _ in 0..2 {
+        assert_eq!(s.words(), "");
+        assert!(s.gate.questions.is_empty());
+    }
+    s.scan.iter_mut().for_each(|e| e.locked = false);
+    assert_eq!(sent_or_trashed(&s.plan()), ["a", "b", "c", "d"]);
+}
+
+/// 開いているファイルは、名前も場所も印も変えない。鍵がなくなったら、する
+#[test]
+fn an_open_file_is_not_renamed() {
+    let mut s = Set::new();
+    let e = s.synced("x", Kind::File, None, "a.txt", 11);
+    let l = s.there("x");
+    (l.node.name, l.node.place) = ("b.txt".into(), 2);
+    s.scan[e].locked = true;
+    assert_eq!(s.words(), "");
+    // 行き先をふさいでいる間は、ほかの件は待つ
+    s.synced("y", Kind::File, None, "c.txt", 12);
+    let l = s.there("y");
+    (l.node.name, l.node.place) = ("a.txt".into(), 2);
+    assert_eq!(s.words(), "");
+    s.scan[e].locked = false;
+    assert_eq!(s.words(), "動かす 動かす");
+}
+
+#[test]
+fn the_mark_of_an_open_file_is_not_changed() {
+    let mut s = Set::new();
+    let e = s.synced("x", Kind::File, None, "a.sh", 11);
+    let l = s.there("x");
+    (l.node.exec, l.node.content) = (true, 2);
+    s.scan[e].locked = true;
+    assert_eq!(s.words(), "");
+    s.scan[e].locked = false;
+    assert_eq!(s.words(), "印");
+}
+
+/// 中の中で開いているだけでも、フォルダは動かさない
+#[test]
+fn a_folder_with_an_open_file_is_not_moved() {
+    let mut s = Set::new();
+    let d = s.synced("d", Kind::Dir, None, "写真", 0);
+    let inner = s.synced("i", Kind::Dir, Some(d), "中", 0);
+    let e = s.synced("x", Kind::File, Some(inner), "a.txt", 11);
+    let l = s.there("d");
+    (l.node.name, l.node.place) = ("旅行".into(), 2);
+    s.scan[e].locked = true;
+    assert_eq!(s.words(), "");
+    s.scan[e].locked = false;
+    assert_eq!(s.words(), "動かす");
+}
+
+/// 行き先のフォルダがまだないときも、どいてもらわない
+#[test]
+fn an_open_file_does_not_step_aside() {
+    let mut s = Set::new();
+    let e = s.synced("x", Kind::File, None, "a", 11);
+    s.server.insert("d".into(), There::Live(Box::new(live(node(Kind::Dir, "a", None), None))));
+    let l = s.there("x");
+    (l.node.name, l.node.parent, l.node.place) = ("b".into(), Some("d".into()), 2);
+    s.scan[e].locked = true;
+    assert_eq!(s.words(), "");
+}
