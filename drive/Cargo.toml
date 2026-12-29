@@ -1,0 +1,10 @@
+[package]
+name = "eisdrive"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+# 版は = で固定する。足すときは、理由を PR に書く
+[dependencies]
+unicode-normalization = { version = "=0.1.26", default-features = false }

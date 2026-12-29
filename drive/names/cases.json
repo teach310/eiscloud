@@ -1,0 +1,19 @@
+{
+  "same": [
+    ["a.txt", "A.TXT"], ["が.txt", "か\u3099.txt"], ["ﾊﾟ", "ﾊﾟ"], ["Straße", "STRASSE"], ["é", "E\u0301"], ["Σ", "ς"], ["Ａ", "ａ"],
+    ["a:b", "a：b"], ["CON", "con_"], ["con.txt", "CON_.txt"], ["a.", "a．"], ["a ", "a␣"], ["\ufa19", "神"], ["\u212a", "k"], ["ﬀ", "FF"], ["İ", "i\u0307"]
+  ],
+  "different": [["a", "b"], ["ハ", "ﾊ"], ["は", "ば"], ["あ", "ア"], ["a", "ａ"], ["ı", "i"], ["a", " a"], ["a.txt", "a .txt"], ["1", "１"]],
+  "normal": [["か\u3099", "が"], ["e\u0301", "é"], ["\ufa19か\u3099", "\ufa19が"], ["plain", "plain"]],
+  "disk": [
+    ["windows", "a<b>c:d\"e/f\\g|h?i*j", "a＜b＞c：d＂e／f＼g｜h？i＊j"],
+    ["windows", "end.", "end．"], ["windows", "end ", "end␣"], ["windows", "a..", "a.．"],
+    ["windows", "CON", "CON_"], ["windows", "nul.tar.gz", "nul_.tar.gz"], ["windows", "com1", "com1_"], ["windows", "console", "console"],
+    ["windows", "LPT¹", "LPT¹_"], ["windows", "a\u0001b", "a␁b"], ["windows", "", "_"], ["windows", "..", ".．"], ["windows", ".gitignore", ".gitignore"],
+    ["mac", "a<b>c:d", "a<b>c:d"], ["mac", "a/b", "a／b"], ["mac", "..", "．．"], ["mac", ".", "．"], ["mac", "CON", "CON"], ["mac", "", "_"],
+    ["linux", "a/b", "a／b"], ["linux", "end.", "end."], ["linux", "../../x", "..／..／x"], ["linux", "a\u0000", "a␀"]
+  ],
+  "ignored": [".DS_Store", ".ds_store", "._a.txt", "Icon\r", "Thumbs.db", "thumbs.db", "desktop.ini", "~$報告.docx", ".~lock.a.ods#", ".eisdrive", ".Trash-1000"],
+  "sent": ["a.tmp", "Icon", ".gitignore", "~a", "lock", ".DS_Store.txt", ".env", "a~"],
+  "numbered": [["a.txt", ["a (2).txt"], "a (3).txt"], ["a", [], "a (2)"], [".env", [], ".env (2)"], ["a.tar.gz", [], "a.tar (2).gz"], ["a.txt", ["A (2).TXT"], "a (3).txt"]]
+}
