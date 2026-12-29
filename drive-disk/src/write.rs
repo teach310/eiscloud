@@ -114,9 +114,11 @@ impl Old {
 pub struct Did {
     /// 記録の番号。控えを進めたら [`Writer::finish`]
     pub no: u64,
-    /// 置いた、動かした、作ったものの、いまの姿
+    /// 置いた、動かした、作ったものの、いまの姿。本人が消した、替えたと分かれば None のことがある
+    /// （替えたときの「置いた」は、書いたもののままでなければ None）
     pub stat: Option<Stat>,
-    /// 動いたものか、出てきた古いものが、あるはずのものと違った。本人の直しとして残す
+    /// 置いた、動かしたもの（`stat`）が、書いたもの、あるはずのものと違う。本人の直しとして扱う。
+    /// 替えたときは、`stat` ではなく、出てきた古いもの（`old`）が控えの前のものと違う、という意味だけ
     pub changed: bool,
     pub old: Option<Old>,
     /// ゴミ箱の中の場所
@@ -203,7 +205,8 @@ impl Moves {
         let at = list.iter().map(|s| s.from.clone()).collect();
         Moves { pending: vec![true; list.len()], at, list, stuck: Vec::new() }
     }
-    /// しなかった、できなかったもの（`list` の番号）。見直して決め直す
+    /// しなかった、できなかったもの（`list` の番号）。見直して決め直す。
+    /// 一緒に動くフォルダが動けず、行き先に着いていない子も入る
     pub fn stuck(&self) -> &[usize] {
         &self.stuck
     }
@@ -419,7 +422,8 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
             Ok(stat) => {
                 self.flush(parent(to))?;
                 self.disk.sync(parent(&from))?;
-                Ok(Some(Did::new(no, Some(stat))))
+                // 付け替えのあと、姿を取る前に本人が替えた、直したかもしれない。中身は読み直さない（大きいファイルを2度読まない）
+                Ok(Some(Did { changed: !same_but_ctime(stat, file.stat), ..Did::new(no, Some(stat)) }))
             }
             Err(e) if moved_away(&e) => self.drop_ours(Part::New, file).map(|_| None),
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
@@ -473,7 +477,7 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         })();
         let part = if self.disk.stat(&spare)?.is_some() { Part::Old } else { Part::New };
         match swapped {
-            Ok(true) => self.after_swap(no, file, to, before),
+            Ok(true) => self.after_swap(no, file, to, before, false),
             Ok(false) => self.drop_ours(part, file).map(Err),
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                 // `old/` に何か残ったら、記録を残す。開き直したときに伝える
@@ -486,8 +490,9 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         }
     }
 
-    /// 入れ替えたあと。出てきた古いほうを見る。リンクやフォルダなら、入れ替え直す
-    fn after_swap(&mut self, no: u64, file: &Staged, to: &Path, before: &Before) -> io::Result<Swapped> {
+    /// 入れ替えたあと。出てきた古いほうを見る。リンクやフォルダなら、入れ替え直す。
+    /// `reread` は、開き直したとき。置いたものが直されたかもしれないので、中身も読む
+    fn after_swap(&mut self, no: u64, file: &Staged, to: &Path, before: &Before, reread: bool) -> io::Result<Swapped> {
         let spare = own(Part::Old, &file.name);
         let Some((sort, _)) = self.disk.stat(&spare)? else { return Err(io::ErrorKind::NotFound.into()) };
         let placed = self.disk.stat(to).ok().flatten().map(|(_, s)| s).filter(|s| s.ino == file.stat.ino);
@@ -509,7 +514,12 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         self.flush(parent(to))?;
         self.disk.sync(parent(&spare))?;
         let old = Old { name: file.name.clone(), hash, stat };
-        Ok(Ok(Did { changed, old: Some(old), ..Did::new(no, placed) }))
+        // 返す姿は、行き先のものが、書いたもののままのときだけ
+        let ours = match placed.filter(|s| same_but_ctime(*s, file.stat)) {
+            Some(_) if reread => Some(self.written(to, file)?).filter(|(_, changed)| !changed).and_then(|(s, _)| s),
+            ours => ours,
+        };
+        Ok(Ok(Did { changed, old: Some(old), ..Did::new(no, ours) }))
     }
 
     /// 名前を変える、動かす
@@ -608,7 +618,13 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         if let Some((i, j)) = ring(&waits) {
             return self.swap_pair(moves, i, j).map(Some);
         }
-        (0..moves.list.len()).for_each(|i| moves.give_up(i));
+        // もう手がない。済んだ扱いでも、一緒に動くフォルダが動けず、行き先に着いていないものは入れる
+        for i in 0..moves.list.len() {
+            moves.give_up(i);
+            if moves.at[i] != moves.list[i].to && !moves.stuck.contains(&i) {
+                moves.stuck.push(i);
+            }
+        }
         Ok(None)
     }
 
@@ -774,7 +790,11 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
     pub fn make_dir(&mut self, note: &str, to: &Path) -> io::Result<Outcome> {
         let no = self.record(note, Step::MakeDir { to: to.into() })?;
         match self.disk.make_dir(to) {
-            Ok(stat) => Ok(Outcome::Done(Did::new(no, Some(stat)))),
+            // 作ってから姿を取るまでに、本人が消した、フォルダでないものに替えたかもしれない
+            Ok(_) => match self.look(to)? {
+                Some((Sort::Dir, stat)) => Ok(Outcome::Done(Did::new(no, Some(stat)))),
+                _ => self.differs(no, None),
+            },
             Err(e) if moved_away(&e) => self.differs(no, None),
             Err(e) => Err(e),
         }
@@ -969,9 +989,20 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
             && self.content(path)?.is_some_and(|(hash, _)| hash == file.hash))
     }
 
+    /// 行き先にある、書いたはずのものの、いまの姿と、書いたものと違うか。中身も読む
+    fn written(&self, to: &Path, file: &Staged) -> io::Result<(Option<Stat>, bool)> {
+        self.settled(to, &Before { stat: file.stat, hash: Some(file.hash) })
+    }
+
+    /// 開き直して、置いたものが行き先にあった
+    fn found(&self, no: u64, to: &Path, file: &Staged) -> io::Result<Did> {
+        let (stat, changed) = self.written(to, file)?;
+        Ok(Did { changed, ..Did::new(no, stat) })
+    }
+
     fn recover_place(&mut self, no: u64, file: &Staged, to: &Path) -> io::Result<Next> {
-        if let Some((_, stat)) = self.look(to)?.filter(|(_, s)| s.ino == file.stat.ino) {
-            return Ok(Next::Done(Did::new(no, Some(stat))));
+        if self.look(to)?.is_some_and(|(_, s)| s.ino == file.stat.ino) {
+            return Ok(Next::Done(self.found(no, to, file)?));
         }
         if !self.ready(&own(Part::New, &file.name), file)? {
             return Ok(Next::Redecide(None));
@@ -997,12 +1028,12 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
                 if placed.is_none() && !previous {
                     return Ok(Next::Redecide(self.kept(&file.name)?));
                 }
-                return Ok(self.after_swap(no, file, to, before)?.map_or_else(Next::Restored, Next::Done));
+                return Ok(self.after_swap(no, file, to, before, true)?.map_or_else(Next::Restored, Next::Done));
             }
             None => {
                 if !self.ready(&fresh, file)? {
                     return Ok(match placed {
-                        Some((_, stat)) => Next::Done(Did::new(no, Some(stat))),
+                        Some(_) => Next::Done(self.found(no, to, file)?),
                         None => Next::Redecide(None),
                     });
                 }

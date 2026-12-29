@@ -473,6 +473,43 @@ fn nothing_moves_into_a_folder_that_was_replaced() {
     assert_eq!(world.read("x").unwrap(), "x");
 }
 
+/// 親が動けず、行き先に着いていない子も、できなかったものに入る
+#[test]
+fn a_child_of_a_stuck_folder_is_stuck() {
+    for child in ["e/s", "e/t"] {
+        let world = World::new();
+        world.put("d/s", "s");
+        world.put("e", "stays");
+        let mut moves = world.moves(&[("d", "e"), ("d/s", child)]);
+        with(&world, |w| {
+            run_all(w, &mut moves);
+            // もう一度呼んでも、増えない
+            assert!(w.next_move(&mut moves).unwrap().is_none());
+        });
+        let mut stuck = moves.stuck().to_vec();
+        stuck.sort();
+        assert_eq!(stuck, [0, 1], "{child}");
+        assert_eq!(world.read("e").unwrap(), "stays");
+        assert_eq!(world.read(&child.replace("e/", "d/")).unwrap(), "s");
+    }
+}
+
+/// 親が動けたら、子は、できなかったものに入らない
+#[test]
+fn a_child_of_a_moved_folder_is_not_stuck() {
+    for child in ["e/s", "e/t"] {
+        let world = World::new();
+        world.put("d/s", "s");
+        let mut moves = world.moves(&[("d", "e"), ("d/s", child)]);
+        with(&world, |w| {
+            run_all(w, &mut moves);
+            assert!(w.next_move(&mut moves).unwrap().is_none());
+        });
+        assert!(moves.stuck().is_empty(), "{child}");
+        assert_eq!(world.read(child).unwrap(), "s");
+    }
+}
+
 /// 子が親の名前になり、親がその子の場所に入る形は、仮の名前なしではできない。何もせずに返す
 #[test]
 fn a_parent_and_child_trading_places_is_left_alone() {
@@ -719,4 +756,160 @@ fn a_deep_tree() {
         assert!(!world.folder.join("top").exists());
     };
     std::thread::Builder::new().stack_size(192 << 10).spawn(run).unwrap().join().unwrap();
+}
+
+/// 手の中の割り込み（付け替えと、姿の取り直しの間）を入れて、呼ぶ
+fn with_inside<T>(world: &World, inside: impl FnOnce(&World) + 'static, act: impl FnOnce(&mut Faulted) -> T) -> T {
+    let control = RefCell::new(Control { inside: Some(Box::new(inside)), ..Control::default() });
+    let book = RefCell::new(Book::default());
+    let disk = Faulty { world, disk: world.disk(), control: &control };
+    let mut mem = Mem { world, book: &book, control: &control };
+    let bin = TestBin { world, control: &control };
+    let out = act(&mut Writer { disk: &disk, journal: &mut mem, bin: &bin });
+    assert!(control.borrow().inside.is_none(), "割り込んでいない");
+    out
+}
+
+/// 本人が、別名で書いて置き換える（番号が替わる）
+fn swapped_out(world: &World, at: &str, text: &str) {
+    world.put("temp", text);
+    fs::rename(world.folder.join("temp"), world.folder.join(at)).unwrap();
+}
+
+/// 本人が、大きさも更新時刻も変えずに、その場で直す
+fn edited_quietly(world: &World, at: &str, text: &str) {
+    let path = world.folder.join(at);
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), text.len() as u64);
+    file.write_all(text.as_bytes()).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+#[test]
+fn a_file_replaced_right_after_placing_is_changed() {
+    let other: [fn(&World); 2] = [|w| swapped_out(w, "a", "mine"), |w| w.put("a", "mine, edited")];
+    for meddle in other {
+        let world = World::new();
+        let did = with_inside(&world, meddle, |w| {
+            let file = staged(w, "new");
+            done(w.place("n", file, path("a")).unwrap())
+        });
+        assert!(did.changed);
+        assert_eq!(did.stat.unwrap().ino, world.before("a").stat.ino);
+    }
+}
+
+#[test]
+fn a_folder_replaced_right_after_making() {
+    let make = |meddle: fn(&World)| {
+        let world = World::new();
+        let out = with_inside(&world, meddle, |w| {
+            let out = w.make_dir("n", path("d")).unwrap();
+            // しなかったときは、記録も消える
+            assert_eq!(w.journal.open().unwrap().is_empty(), matches!(out, Outcome::Differs(None)));
+            out
+        });
+        (world, out)
+    };
+    let (world, out) = make(|w| {
+        fs::remove_dir(w.folder.join("d")).unwrap();
+        w.put("d", "mine");
+    });
+    assert_eq!(out, Outcome::Differs(None));
+    assert_eq!(world.read("d").unwrap(), "mine");
+    let (_world, out) = make(|w| fs::remove_dir(w.folder.join("d")).unwrap());
+    assert_eq!(out, Outcome::Differs(None));
+    // 別のフォルダに替わっていたら、開き直したときと同じく、受け入れる
+    let (world, out) = make(|w| {
+        w.mkdir("other");
+        fs::remove_dir(w.folder.join("d")).unwrap();
+        fs::rename(w.folder.join("other"), w.folder.join("d")).unwrap();
+    });
+    assert_eq!(done(out).stat.unwrap().ino, world.before("d").stat.ino);
+}
+
+/// 置いたあと、記録を消す前に落ちて、開き直す前に本人が直した、替えた。「置く」
+#[test]
+fn a_placed_file_touched_before_recovery() {
+    for replaced in [false, true] {
+        let world = World::new();
+        with(&world, |w| {
+            let file = staged(w, "new");
+            done(w.place("n", file, path("a")).unwrap());
+            if replaced {
+                swapped_out(&world, "a", "own");
+            } else {
+                edited_quietly(&world, "a", "own");
+            }
+            let next = w.recover().unwrap().next.remove(0).2;
+            if replaced {
+                // 番号が使い回されると、「済んでいて、違う」になる
+                assert!(matches!(next, Next::Redecide(None) | Next::Done(Did { changed: true, .. })), "{next:?}");
+            } else {
+                assert!(matches!(next, Next::Done(Did { changed: true, stat: Some(_), .. })), "{next:?}");
+            }
+        });
+        assert_eq!(world.read("a").unwrap(), "own");
+    }
+}
+
+/// 同じく「替える」。`old/` のものが残っていても、片づいていても
+#[test]
+fn a_replacing_file_touched_before_recovery() {
+    for (replaced, swept) in [(false, false), (false, true), (true, false), (true, true)] {
+        let world = World::new();
+        world.put("a", "a");
+        let before = world.before("a");
+        with(&world, |w| {
+            let file = staged(w, "new");
+            let did = done(w.replace("n", file, path("a"), before).unwrap());
+            if swept {
+                fs::remove_file(world.folder.join(did.old.unwrap().path())).unwrap();
+            }
+            if replaced {
+                swapped_out(&world, "a", "own");
+            } else {
+                edited_quietly(&world, "a", "own");
+            }
+            let next = w.recover().unwrap().next.remove(0).2;
+            let case = format!("replaced={replaced} swept={swept}: {next:?}");
+            match next {
+                // 片づいていると、替えられたものが書いたものかは分からないので、決め直し
+                Next::Redecide(None) => assert!(replaced && swept, "{case}"),
+                Next::Done(did) if swept => assert!(did.changed && did.stat.is_some(), "{case}"),
+                // `changed` は、出てきた古いほうのこと。置いたほうは、姿を返さない
+                Next::Done(did) => assert!(!did.changed && did.stat.is_none(), "{case}"),
+                _ => panic!("{case}"),
+            }
+        });
+        assert_eq!(world.read("a").unwrap(), "own");
+    }
+}
+
+/// 入れ替えた直後、姿を見る前に本人が替えた。置いたものの姿は返さない
+#[test]
+fn a_file_replaced_right_after_swapping_has_no_stat() {
+    // まず手の並びを調べる
+    let run = |meddle: Vec<(usize, Meddle, String)>| {
+        let world = World::new();
+        world.put("a", "a");
+        let before = world.before("a");
+        let control = RefCell::new(Control { meddle, ..Control::default() });
+        let book = RefCell::new(Book::default());
+        let disk = Faulty { world: &world, disk: world.disk(), control: &control };
+        let mut mem = Mem { world: &world, book: &book, control: &control };
+        let bin = TestBin { world: &world, control: &control };
+        let mut w = Writer { disk: &disk, journal: &mut mem, bin: &bin };
+        let file = staged(&mut w, "new");
+        let did = done(w.replace("n", file, path("a"), before).unwrap());
+        (did, control.into_inner().steps)
+    };
+    let (did, steps) = run(Vec::new());
+    assert!(did.stat.is_some());
+    let after = steps.iter().position(|s| *s == "swap").unwrap() + 1;
+    for kind in [Meddle::AtomicSave, Meddle::Edit] {
+        let (did, _) = run(vec![(after, kind, "a".into())]);
+        assert!(did.stat.is_none() && !did.changed, "{kind:?}: {did:?}");
+    }
 }

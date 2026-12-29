@@ -195,7 +195,11 @@ pub struct Control {
     pub meddle: Vec<(usize, Meddle, String)>,
     /// 割り込んだ直後ごとの、中身と、フォルダの外
     pub meddled: Vec<Meddled>,
+    /// 手の中の割り込み。次の置く、フォルダを作るで、ディスクがしたあと、姿を取り直す前に1回だけする
+    pub inside: Option<Inside>,
 }
+
+pub type Inside = Box<dyn FnOnce(&World)>;
 
 pub struct Meddled {
     pub before: BTreeSet<String>,
@@ -252,6 +256,15 @@ macro_rules! wrap {
     )*};
 }
 
+impl Faulty<'_> {
+    /// [`Control::inside`] があれば、して、道の名前で姿を取り直す（本物のディスクの口と同じ順）
+    fn after(&self, path: &Path, stat: Stat) -> io::Result<Stat> {
+        let Some(inside) = self.control.borrow_mut().inside.take() else { return Ok(stat) };
+        inside(self.world);
+        Ok(self.disk.stat(path)?.ok_or(io::ErrorKind::NotFound)?.1)
+    }
+}
+
 impl Disk for Faulty<'_> {
     wrap! {
         root() -> Root;
@@ -264,14 +277,18 @@ impl Disk for Faulty<'_> {
         put_mark(new: &Path) -> ();
         set_exec(path: &Path, ino: u64, hash: Hash, exec: bool) -> Option<Stat>;
         exchange(a: &Path, b: &Path) -> ();
-        make_dir(path: &Path) -> Stat;
         discard(part: Part, name: &str) -> ();
         sync(dir: &Path) -> ();
         full(path: &Path) -> PathBuf;
-        place(new: &Path, to: &Path) -> Stat;
         swap(new: &Path, to: &Path) -> Stat;
         rename(from: &Path, to: &Path) -> Stat;
         clone_file(from: &Path, to: &Path) -> Option<Stat>;
+    }
+    fn place(&self, new: &Path, to: &Path) -> io::Result<Stat> {
+        step(self.world, self.control, "place", || self.after(to, self.disk.place(new, to)?))
+    }
+    fn make_dir(&self, path: &Path) -> io::Result<Stat> {
+        step(self.world, self.control, "make_dir", || self.after(path, self.disk.make_dir(path)?))
     }
     fn create(&self, new: &Path, from: &mut dyn Read, mtime: i64, exec: bool) -> io::Result<(Hash, Stat)> {
         step(self.world, self.control, "create", || self.disk.create(new, from, mtime, exec))
