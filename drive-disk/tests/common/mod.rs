@@ -63,7 +63,7 @@ impl World {
             fs::create_dir_all(base.join(dir)).unwrap();
         }
         fs::write(base.join("outside/secret"), "secret").unwrap();
-        for name in ["a.txt", "A.txt", "b.txt", "new.txt", "keep.txt"] {
+        for name in ["a.txt", "b.txt", "new.txt", "keep.txt"] {
             fs::write(base.join("outside/decoy").join(name), format!("decoy-{name}")).unwrap();
         }
         let world = World { base, folder, made: Cell::new(0), spare: RefCell::default() };

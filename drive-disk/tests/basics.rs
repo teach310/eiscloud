@@ -95,6 +95,7 @@ fn nothing_outside_the_folder_is_reached() {
     let world = World::new();
     world.put("a.txt", "a");
     symlink(world.base.join("outside/decoy"), world.folder.join("link")).unwrap();
+    let outside = world.files("outside");
     let disk = world.disk();
     for bad in ["../outside/secret", "/etc/hostname", "d/../../outside/secret", "./a.txt", "a.txt/", "d//a.txt", ""] {
         assert_eq!(disk.hash(path(bad)).unwrap_err().kind(), ErrorKind::InvalidInput, "{bad}");
@@ -117,7 +118,7 @@ fn nothing_outside_the_folder_is_reached() {
     for bad in ["..", "../id", "a/b", ""] {
         assert!(disk.discard(Part::New, bad).is_err(), "{bad}");
     }
-    assert_eq!(world.files("outside").len(), 7);
+    assert_eq!(world.files("outside"), outside);
     assert_eq!(world.read("a.txt").unwrap(), "a");
 }
 
@@ -302,4 +303,98 @@ fn a_swap_that_did_not_happen_is_not_done() {
     });
     assert_eq!(world.read("a.txt").unwrap(), "a");
     assert_eq!(world.files("folder/.eisdrive/old").into_values().collect::<Vec<_>>(), ["someone"]);
+}
+
+/// 大文字小文字を区別しないディスクのまね：ない名前は、同じ字の名前に届く。付け替えたあとに ctime が進むのは、本物のまま
+struct Loose(LocalDisk, std::path::PathBuf);
+
+impl Loose {
+    fn real(&self, p: &Path) -> std::path::PathBuf {
+        let same = |name: &std::ffi::OsStr| name.eq_ignore_ascii_case(p.file_name().unwrap());
+        let up = p.parent().unwrap();
+        if self.1.join(p).symlink_metadata().is_ok() {
+            return p.into();
+        }
+        let found = fs::read_dir(self.1.join(up)).into_iter().flatten().flatten().find(|e| same(&e.file_name()));
+        found.map_or_else(|| p.into(), |e| up.join(e.file_name()))
+    }
+}
+
+impl Disk for Loose {
+    fn root(&self) -> std::io::Result<eisdrive::gate::Root> {
+        self.0.root()
+    }
+    fn scan(&self) -> std::io::Result<eisdrive::state::Scan> {
+        self.0.scan()
+    }
+    fn stat(&self, p: &Path) -> std::io::Result<Option<(Sort, eisdrive::state::Stat)>> {
+        self.0.stat(&self.real(p))
+    }
+    fn list(&self, p: &Path) -> std::io::Result<Option<Vec<std::ffi::OsString>>> {
+        self.0.list(p)
+    }
+    fn hash(&self, p: &Path) -> std::io::Result<Option<(eisdrive::Hash, eisdrive::state::Stat)>> {
+        self.0.hash(&self.real(p))
+    }
+    fn create(
+        &self,
+        p: &Path,
+        from: &mut dyn std::io::Read,
+        mtime: i64,
+        exec: bool,
+    ) -> std::io::Result<(eisdrive::Hash, eisdrive::state::Stat)> {
+        self.0.create(p, from, mtime, exec)
+    }
+    fn keep_mode(&self, new: &Path, like: &Path, exec: bool) -> std::io::Result<()> {
+        self.0.keep_mode(new, like, exec)
+    }
+    fn make_dir(&self, p: &Path) -> std::io::Result<eisdrive::state::Stat> {
+        self.0.make_dir(p)
+    }
+    fn discard(&self, part: Part, name: &str) -> std::io::Result<()> {
+        self.0.discard(part, name)
+    }
+    fn sync(&self, p: &Path) -> std::io::Result<()> {
+        self.0.sync(p)
+    }
+    fn full(&self, p: &Path) -> std::io::Result<std::path::PathBuf> {
+        self.0.full(p)
+    }
+    fn place(&self, new: &Path, to: &Path) -> std::io::Result<eisdrive::state::Stat> {
+        self.0.place(new, to)
+    }
+    fn swap(&self, new: &Path, to: &Path) -> std::io::Result<eisdrive::state::Stat> {
+        self.0.swap(new, to)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<eisdrive::state::Stat> {
+        self.0.rename(from, to)
+    }
+    fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<Option<eisdrive::state::Stat>> {
+        self.0.clone_file(from, to)
+    }
+}
+
+/// 名前を変えた直後に落ちた。元の名前でも同じファイルに届くディスクでも、済んだと分かる
+#[test]
+fn a_case_only_rename_is_done_on_a_loose_disk() {
+    for renamed in [true, false] {
+        let world = World::new();
+        world.put("a.txt", "a");
+        let before = world.before("a.txt");
+        let control = RefCell::default();
+        let book = RefCell::new(Book::default());
+        let disk = Loose(world.disk(), world.folder.clone());
+        let mut mem = Mem { world: &world, book: &book, control: &control };
+        let bin = TestBin { world: &world, control: &control };
+        let mut w = Writer { disk: &disk, journal: &mut mem, bin: &bin };
+        let step = Step::Move { from: "a.txt".into(), to: "A.txt".into(), before };
+        w.journal.put(&Record { note: "n".into(), step }).unwrap();
+        if renamed {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            w.disk.rename(path("a.txt"), path("A.txt")).unwrap();
+        }
+        let next = w.recover().unwrap().remove(0).2;
+        assert!(matches!(next, Next::Done(Did { changed: false, .. })), "renamed={renamed}: {next:?}");
+        assert!(world.files("folder").contains_key("A.txt"), "renamed={renamed}");
+    }
 }

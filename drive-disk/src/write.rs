@@ -542,6 +542,16 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         }
     }
 
+    /// フォルダの一覧に、この字のままの名前がある。一覧を取れなければ、あることにする
+    fn listed(&self, path: &Path) -> io::Result<bool> {
+        let Some(name) = path.file_name() else { return Ok(true) };
+        match self.disk.list(parent(path)) {
+            Ok(names) => Ok(names.is_none_or(|names| names.iter().any(|n| n == name))),
+            Err(e) if moved_away(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// 書き終えたままの、自分のファイルがそこにあるか
     fn ready(&self, path: &Path, file: &Staged) -> io::Result<bool> {
         Ok(self.disk.stat(path)?.is_some_and(|(sort, s)| sort == Sort::File && s.ino == file.stat.ino)
@@ -593,7 +603,10 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
     fn recover_move(&mut self, no: u64, from: &Path, to: &Path, before: &Before) -> io::Result<Next> {
         let at_from = self.look(from)?;
         let at_to = self.look(to)?;
-        if at_to.is_some_and(|(_, s)| s.ino == before.stat.ino) && at_from.is_none_or(|(_, s)| s.ino != before.stat.ino) {
+        // 大文字小文字を区別しないディスクでは、大文字小文字だけ変えたあと、元の名前でも同じものに届く。
+        // 一覧に出る名前がなければ、元の場所にはない
+        let left = at_from.is_some_and(|(_, s)| s.ino == before.stat.ino) && self.listed(from)?;
+        if at_to.is_some_and(|(_, s)| s.ino == before.stat.ino) && !left {
             return Ok(Next::Done(self.arrived(no, from, to, before)?));
         }
         Ok(self.shift(no, from, to, before)?.map_or(Next::Redecide(None), Next::Done))

@@ -84,7 +84,8 @@ const CASES: &[Case] = &[
         name: "大文字小文字だけ変える",
         targets: &["d/a.txt", "d/A.txt"],
         run: |w, x, t| shift(w, x, t, "d/a.txt", "d/A.txt"),
-        happened: |w| w.read("d/A.txt").as_deref() == Some("a0"),
+        // 区別しないディスクでは、変える前でも d/A.txt が読めるので、一覧に出る名前で見る
+        happened: |w| w.files("folder").get("d/A.txt").is_some_and(|text| text == "a0"),
     },
     Case {
         name: "フォルダを動かす",
@@ -116,8 +117,31 @@ struct Faults {
     untouched: bool,
 }
 
+/// 失敗した組み合わせ。1回目で止まらずに数える（手元にないディスクで、何度も回し直さないように）
+#[derive(Default)]
+struct Failures {
+    count: usize,
+    first: Vec<String>,
+}
+
+impl Drop for Failures {
+    fn drop(&mut self) {
+        if self.count > 0 && !std::thread::panicking() {
+            panic!("失敗した組み合わせ: {}件。はじめの{}件:\n{}", self.count, self.first.len(), self.first.join("\n"));
+        }
+    }
+}
+
+macro_rules! check {
+    ($cond:expr, $($why:tt)+) => {
+        if !$cond {
+            return Err(format!($($why)+));
+        }
+    };
+}
+
 /// 手の名前（はじめの回と、開き直し）
-fn run(case: &Case, faults: &Faults) -> (Vec<&'static str>, Vec<&'static str>) {
+fn run(failures: &mut Failures, case: &Case, faults: &Faults) -> (Vec<&'static str>, Vec<&'static str>) {
     let world = setup();
     let initial = world.contents();
     let outside = world.files("outside");
@@ -143,65 +167,75 @@ fn run(case: &Case, faults: &Faults) -> (Vec<&'static str>, Vec<&'static str>) {
     let _ = session(&first, &|w, t| (case.run)(&world, w, t));
     let second = RefCell::new(Control { crash: faults.again_crash, meddle: faults.again_meddle.clone(), ..Control::default() });
     let recovered = session(&second, &recover);
-    if second.borrow().dead {
-        session(&RefCell::default(), &recover).unwrap_or_else(|e| panic!("{}: 3回目の開き直し: {e}", label()));
+    let recovered = if second.borrow().dead {
+        session(&RefCell::default(), &recover).map_err(|e| format!("3回目の開き直し: {e}"))
     } else {
-        recovered.unwrap_or_else(|e| panic!("{}: 開き直し: {e}", label()));
-    }
-    let told = told.into_inner();
+        recovered.map_err(|e| format!("開き直し: {e}"))
+    };
+    let verdict = || -> Result<(), String> {
+        recovered?;
+        let told = told.into_inner();
 
-    // 1. どの中身も残っている。本人が自分で消したものと、サーバーにあるので片づけたものは除く
-    let mut expected = initial;
-    let mut outside = outside;
-    let mut user = Vec::new();
-    let quiet = faults.meddle.is_empty() && faults.again_meddle.is_empty();
-    for control in [&first, &second] {
-        for m in &control.borrow().meddled {
-            user.extend(m.after.difference(&m.before).cloned());
-            expected.extend(m.after.difference(&m.before).cloned());
-            for gone in m.before.difference(&m.after) {
-                expected.remove(gone);
+        // 1. どの中身も残っている。本人が自分で消したものと、サーバーにあるので片づけたものは除く
+        let mut expected = initial;
+        let mut outside = outside;
+        let mut user = Vec::new();
+        let quiet = faults.meddle.is_empty() && faults.again_meddle.is_empty();
+        for control in [&first, &second] {
+            for m in &control.borrow().meddled {
+                user.extend(m.after.difference(&m.before).cloned());
+                expected.extend(m.after.difference(&m.before).cloned());
+                for gone in m.before.difference(&m.after) {
+                    expected.remove(gone);
+                }
+                outside = m.outside.clone();
             }
-            outside = m.outside.clone();
+        }
+        expected.remove("");
+        expected.remove("→");
+        if case.name == "替えて片づける" {
+            expected.remove("a0");
+        }
+        let now = world.contents();
+        for token in &expected {
+            check!(now.contains(token), "なくなった中身 {token}\n{:#?}", world.files(""));
+        }
+        if !told.done.is_empty() && ["置く", "替える", "替えて片づける"].contains(&case.name) && quiet {
+            check!(now.contains(SERVER), "置いたはずの中身がない");
+        }
+
+        // 2. フォルダの外に触らない
+        check!(world.files("outside") == outside, "フォルダの外が変わった");
+
+        // 3. `.eisdrive/old/` に残ったものは、元の内容のままでも、呼ぶ側に伝わっている。本人の直しは、直しとして
+        for (path, text) in world.files("folder/.eisdrive/old") {
+            let name = path.split('/').next().unwrap();
+            check!(told.knows(name), "伝わっていないもの {path} {text}");
+            if user.contains(&text) {
+                check!(told.keeps(name), "直しと伝わっていない {path} {text}");
+            }
+        }
+
+        // 4. したことは、呼ぶ側に伝わっている（控えを進められる）
+        if (case.happened)(&world) && quiet {
+            check!(!told.done.is_empty(), "動かしたのに、伝わっていない");
+        }
+
+        if faults.untouched {
+            check!(world.read("d/a.txt").as_deref() == Some("a0"), "違うものを入れた");
+        }
+
+        // 5. 片づいている
+        check!(book.borrow().records.is_empty(), "記録が残った");
+        check!(world.files("folder/.eisdrive/new").is_empty(), "書きかけが残った");
+        Ok(())
+    };
+    if let Err(why) = verdict() {
+        failures.count += 1;
+        if failures.first.len() < 20 {
+            failures.first.push(format!("{}: {why}", label()));
         }
     }
-    expected.remove("");
-    expected.remove("→");
-    if case.name == "替えて片づける" {
-        expected.remove("a0");
-    }
-    let now = world.contents();
-    for token in &expected {
-        assert!(now.contains(token), "{}: なくなった中身 {token}\n{:#?}", label(), world.files(""));
-    }
-    if !told.done.is_empty() && ["置く", "替える", "替えて片づける"].contains(&case.name) && quiet {
-        assert!(now.contains(SERVER), "{}: 置いたはずの中身がない", label());
-    }
-
-    // 2. フォルダの外に触らない
-    assert_eq!(world.files("outside"), outside, "{}: フォルダの外が変わった", label());
-
-    // 3. `.eisdrive/old/` に残ったものは、元の内容のままでも、呼ぶ側に伝わっている。本人の直しは、直しとして
-    for (path, text) in world.files("folder/.eisdrive/old") {
-        let name = path.split('/').next().unwrap();
-        assert!(told.knows(name), "{}: 伝わっていないもの {path} {text}", label());
-        if user.contains(&text) {
-            assert!(told.keeps(name), "{}: 直しと伝わっていない {path} {text}", label());
-        }
-    }
-
-    // 4. したことは、呼ぶ側に伝わっている（控えを進められる）
-    if (case.happened)(&world) && quiet {
-        assert!(!told.done.is_empty(), "{}: 動かしたのに、伝わっていない", label());
-    }
-
-    if faults.untouched {
-        assert_eq!(world.read("d/a.txt").as_deref(), Some("a0"), "{}: 違うものを入れた", label());
-    }
-
-    // 5. 片づいている
-    assert!(book.borrow().records.is_empty(), "{}: 記録が残った", label());
-    assert!(world.files("folder/.eisdrive/new").is_empty(), "{}: 書きかけが残った", label());
 
     (first.into_inner().steps, second.into_inner().steps)
 }
@@ -227,14 +261,15 @@ fn points(steps: &[&str]) -> impl Iterator<Item = (usize, bool)> {
 /// 割り込みなしで、どの手の前とあとで落ちても。開き直しの途中でも、もう一度落ちる
 #[test]
 fn crash_at_every_step() {
+    let mut failures = Failures::default();
     for case in CASES {
-        let (steps, _) = run(case, &Faults::default());
+        let (steps, _) = run(&mut failures, case, &Faults::default());
         assert!(steps.len() > 2, "{}", case.name);
         for crash in points(&steps) {
             let base = Faults { crash: Some(crash), ..Faults::default() };
-            let (_, again) = run(case, &base);
+            let (_, again) = run(&mut failures, case, &base);
             for again_crash in points(&again) {
-                run(case, &Faults { again_crash: Some(again_crash), ..base.clone() });
+                run(&mut failures, case, &Faults { again_crash: Some(again_crash), ..base.clone() });
             }
         }
     }
@@ -243,14 +278,15 @@ fn crash_at_every_step() {
 /// どの手の直前に本人が割り込んでも。そのあと、どこで落ちても
 #[test]
 fn meddle_then_crash() {
+    let mut failures = Failures::default();
     for case in CASES {
-        let (steps, _) = run(case, &Faults::default());
+        let (steps, _) = run(&mut failures, case, &Faults::default());
         for meddle in meddles(case, &steps) {
             let base = Faults { meddle: vec![meddle], ..Faults::default() };
-            let (steps, _) = run(case, &base);
+            let (steps, _) = run(&mut failures, case, &base);
             let from = base.meddle[0].0;
             for crash in points(&steps).filter(|c| c.0 >= from) {
-                run(case, &Faults { crash: Some(crash), ..base.clone() });
+                run(&mut failures, case, &Faults { crash: Some(crash), ..base.clone() });
             }
         }
     }
@@ -259,13 +295,14 @@ fn meddle_then_crash() {
 /// 落ちて、開き直している途中に本人が割り込んでも
 #[test]
 fn meddle_while_recovering() {
+    let mut failures = Failures::default();
     for case in CASES {
-        let (steps, _) = run(case, &Faults::default());
+        let (steps, _) = run(&mut failures, case, &Faults::default());
         for crash in points(&steps) {
             let base = Faults { crash: Some(crash), ..Faults::default() };
-            let (_, again) = run(case, &base);
+            let (_, again) = run(&mut failures, case, &base);
             for again_meddle in meddles(case, &again) {
-                run(case, &Faults { again_meddle: vec![again_meddle], ..base.clone() });
+                run(&mut failures, case, &Faults { again_meddle: vec![again_meddle], ..base.clone() });
             }
         }
     }
@@ -283,18 +320,21 @@ fn at(steps: &[&str], name: &str) -> Vec<usize> {
 /// 入れ替えでリンクやフォルダが出てきて戻すとき、戻す直前に、本人がもう一度割り込む。そのあと、どこで落ちても
 #[test]
 fn meddle_again_before_swapping_back() {
+    let mut failures = Failures::default();
     let case = case("替える");
-    let swap = at(&run(case, &Faults::default()).0, "swap")[0];
+    let swap = at(&run(&mut failures, case, &Faults::default()).0, "swap")[0];
     for first in [Meddle::Link, Meddle::Dir] {
         let once = vec![(swap, first, "d/a.txt".to_string())];
-        let back = at(&run(case, &Faults { meddle: once.clone(), ..Faults::default() }).0, "swap")[1];
+        // 戻すための入れ替えがなければ、試験の前提が崩れている
+        let steps = run(&mut failures, case, &Faults { meddle: once.clone(), ..Faults::default() }).0;
+        let Some(&back) = at(&steps, "swap").get(1) else { panic!("戻していない: {first:?} {steps:?}") };
         for second in MEDDLES {
             let mut meddle = once.clone();
             meddle.push((back, second, "d/a.txt".to_string()));
             let base = Faults { meddle, ..Faults::default() };
-            let (steps, _) = run(case, &base);
+            let (steps, _) = run(&mut failures, case, &base);
             for crash in points(&steps).filter(|c| c.0 >= back) {
-                run(case, &Faults { crash: Some(crash), ..base.clone() });
+                run(&mut failures, case, &Faults { crash: Some(crash), ..base.clone() });
             }
         }
     }
@@ -303,16 +343,17 @@ fn meddle_again_before_swapping_back() {
 /// 戻している途中で落ちて、開き直す途中に本人が割り込んでも
 #[test]
 fn meddle_on_swap_then_while_recovering() {
+    let mut failures = Failures::default();
     let case = case("替える");
-    let swap = at(&run(case, &Faults::default()).0, "swap")[0];
+    let swap = at(&run(&mut failures, case, &Faults::default()).0, "swap")[0];
     for first in [Meddle::Link, Meddle::Dir] {
         let once = Faults { meddle: vec![(swap, first, "d/a.txt".to_string())], ..Faults::default() };
-        let (steps, _) = run(case, &once);
+        let (steps, _) = run(&mut failures, case, &once);
         for crash in points(&steps).filter(|c| c.0 >= swap) {
             let base = Faults { crash: Some(crash), ..once.clone() };
-            let (_, again) = run(case, &base);
+            let (_, again) = run(&mut failures, case, &base);
             for again_meddle in meddles(case, &again) {
-                run(case, &Faults { again_meddle: vec![again_meddle], ..base.clone() });
+                run(&mut failures, case, &Faults { again_meddle: vec![again_meddle], ..base.clone() });
             }
         }
     }
@@ -322,27 +363,28 @@ fn meddle_on_swap_then_while_recovering() {
 /// 落ちたあと開き直す前に替わっても
 #[test]
 fn meddle_in_old_before_the_swap() {
+    let mut failures = Failures::default();
     let kinds = [Meddle::Edit, Meddle::AtomicSave, Meddle::Delete, Meddle::Link, Meddle::Dir];
     let case = case("替える");
-    let (steps, _) = run(case, &Faults::default());
+    let (steps, _) = run(&mut failures, case, &Faults::default());
     let (moved, swap) = (at(&steps, "rename")[0], at(&steps, "swap")[0]);
     for kind in kinds {
         for n in moved + 1..=swap {
             // 入れ替える前の確認（姿と中身の2手）より前に替われば、行き先は変わらない
             let untouched = n <= swap - 2;
             let base = Faults { meddle: vec![(n, kind, "@old".to_string())], untouched, ..Faults::default() };
-            let (steps, _) = run(case, &base);
+            let (steps, _) = run(&mut failures, case, &base);
             for crash in points(&steps).filter(|c| c.0 >= n) {
-                run(case, &Faults { crash: Some(crash), ..base.clone() });
+                run(&mut failures, case, &Faults { crash: Some(crash), ..base.clone() });
             }
         }
         // 移したあと、入れ替える前に落ちた
         for crash in (moved..swap).map(|n| (n, true)).chain([(swap, false)]) {
             let base = Faults { crash: Some(crash), ..Faults::default() };
-            let (_, again) = run(case, &base);
+            let (_, again) = run(&mut failures, case, &base);
             let Some(&swap_again) = at(&again, "swap").first() else { continue };
             for n in 0..=swap_again {
-                run(case, &Faults { again_meddle: vec![(n, kind, "@old".to_string())], ..base.clone() });
+                run(&mut failures, case, &Faults { again_meddle: vec![(n, kind, "@old".to_string())], ..base.clone() });
             }
         }
     }
