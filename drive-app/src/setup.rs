@@ -158,6 +158,8 @@ pub enum Error {
     Taken,
     /// 別のサーバーで使い始めている
     OtherServer,
+    /// 使い始めた人と違う人で登録されている（設定の「自分だけ」が、自分のものとして見えない）
+    OtherPerson,
     /// 別のフォルダで使い始めている
     AlreadySetUp,
     /// 設定が、もっと新しい版のもの
@@ -178,6 +180,7 @@ impl fmt::Display for Error {
             Error::NotFolder => f.write_str("リンクか、フォルダでないものがある"),
             Error::Taken => f.write_str("ほかの端末が使っているフォルダ"),
             Error::OtherServer => f.write_str("別のサーバーで使い始めている"),
+            Error::OtherPerson => f.write_str("別の人で登録されている"),
             Error::AlreadySetUp => f.write_str("別のフォルダで使い始めている"),
             Error::Newer => f.write_str("設定が、新しい版のもの"),
             Error::Broken => f.write_str("設定が壊れている"),
@@ -274,6 +277,10 @@ pub fn setup(request: &Request<'_>, connect: &Connector) -> Result<Config, Error
     if done.is_some_and(|c| c.folder != folder) {
         return Err(Error::AlreadySetUp);
     }
+    // 使い始めたあとは、ほかのサーバーに何も送らない
+    if done.is_some_and(|c| c.url != request.url) {
+        return Err(Error::OtherServer);
+    }
     let (net, outside) = connect(request.url)?;
     let records = Rc::new(Records::open(&data.join("cloud"))?);
 
@@ -293,6 +300,14 @@ pub fn setup(request: &Request<'_>, connect: &Connector) -> Result<Config, Error
         }
         if cloud.person().is_none() || cloud.sync().await == Outcome::Unregistered {
             cloud.register(request.code, request.name).await?;
+        }
+        // 登録がなければ、番号の人で登録される。使い始めた人かは、まとまりが見えるかで毎回確認する
+        if done.is_some() {
+            synced(&cloud).await?;
+            let groups = cloud.groups(SERVICE)?;
+            if !groups.iter().any(|g| g.mine && config.mine.as_ref() == Some(&g.group)) {
+                return Err(Error::OtherPerson);
+            }
         }
         // 決まったまとまりは替えない。手元の記録は前のまとまりの件なので、替えると、ないものを消されたと読む
         if config.mine.is_none() {

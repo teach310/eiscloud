@@ -117,6 +117,9 @@ async function site(t: TestContext) {
   return {
     db,
     person,
+    get url(): string {
+      return `http://127.0.0.1:${port}`;
+    },
     /** 別の端末が、ID を決めて「自分だけ」のまとまりを作る */
     async makeGroup(group: string): Promise<void> {
       const post = async (path: string, body: object, key?: string): Promise<{ key: string; status: string }> => {
@@ -301,6 +304,46 @@ test('決まったまとまりは、もっと小さい ID のものができて�
   assert.deepEqual(one.files(), before);
   assert.equal(mine(), used);
   assert.deepEqual(s.groups(), ['family', 'private', 'private']);
+});
+
+test('使い始めたあとは、別の人や別のサーバーとしてはつながらない', async (t) => {
+  const s = await site(t);
+  const one = await s.pc('one');
+  await one.begin(s.code());
+  writeFileSync(one.path('a'), 'a');
+  await synced([one]);
+  await one.ok('quit');
+  const before = one.files();
+  const config = (): string => readFileSync(join(one.base, 'data', 'config'), 'utf8');
+  const kept = config();
+  const forget = (): void => rmSync(join(one.base, 'data', 'cloud'), { recursive: true });
+
+  // 違う URL（同じサーバーの別の呼び方）には、番号を使わない
+  forget();
+  const code = s.code();
+  assert.match(await one.program.ask('setup-at', s.url.replace('127.0.0.1', 'localhost'), code), /^error 別のサーバー/);
+  assert.equal(config(), kept);
+  // 登録がないだけなら、同じ人の番号で続けられる。その番号はまだ使える
+  await one.ok('setup', code);
+  assert.equal(config(), kept);
+  assert.deepEqual(s.groups(), ['private']);
+  await one.ok('run');
+  await synced([one]);
+  assert.deepEqual(one.files(), before);
+  await one.ok('quit');
+
+  // 登録を外されたあとの登録し直し
+  for (const line of cli(s.db, 'device', 'list').split('\n')) cli(s.db, 'device', 'remove', line.split('\t')[0]!);
+  await one.ok('setup', s.code());
+
+  forget();
+  const other = cli(s.db, 'person', 'add', 'two');
+  for (let i = 0; i < 2; i++) {
+    assert.match(await one.program.ask('setup', cli(s.db, 'code', other), 'family'), /^error 別の人/);
+    assert.equal(config(), kept);
+    assert.deepEqual(one.files(), before);
+    assert.deepEqual(s.groups(), ['private']);
+  }
 });
 
 test('通信のスレッドが止まっても作り直して続く。登録が外れても、フォルダは変えない', async (t) => {

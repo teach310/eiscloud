@@ -211,6 +211,12 @@ fn main() {
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         let words: Vec<&str> = line.split(' ').collect();
         let answer = match words[..] {
+            // サーバーの URL を替えて呼ぶ
+            ["setup-at", at, code] => {
+                let (folder, data) = (base.join("folders"), base.join("data"));
+                let request = Request { url: at, code, name: "device", folder: &folder, data: &data, create_family: false };
+                setup(&request, &connector(&die)).map(|_| "ok".into()).map_err(|e| e.to_string())
+            }
             ["setup", code, ref rest @ ..] => {
                 let (folder, data) = (base.join("folders"), base.join("data"));
                 let request = Request { url: &url, code, name: "device", folder: &folder, data: &data, create_family: rest == ["family"] };
