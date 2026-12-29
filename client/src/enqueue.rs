@@ -37,6 +37,8 @@ pub(crate) enum Change {
     Delete {
         group: String,
         id: String,
+        /// 呼ぶ側が決めた番号。なければ、ここで決める
+        uid: Option<String>,
         seen: Seen,
     },
     Share {
@@ -113,6 +115,10 @@ impl Queue<'_> {
         for c in changes {
             let uid = match c {
                 Change::Put { ver: Some(ver), .. } => ver.clone(),
+                Change::Delete { uid: Some(uid), .. } => {
+                    self.check_uid(uid)?;
+                    uid.clone()
+                }
                 _ => (self.new_id)(),
             };
             match c {
@@ -152,6 +158,11 @@ impl Queue<'_> {
         Ok(())
     }
 
+    /// 呼ぶ側が決めた番号は、サーバーが受け取る形で、まだ送信待ちにないもの
+    fn check_uid(&self, uid: &str) -> Result<()> {
+        let used = || self.tx.get("SELECT 1 FROM outbox WHERE uid = ?", [uid], |_| Ok(()));
+        if is_item_id(uid) && used()?.is_none() { Ok(()) } else { Err(Code::Invalid.into()) }
+    }
     fn next(&self) -> Result<i64> {
         let n = self.tx.number("n")? + 1;
         self.tx.set_number("n", n)?;

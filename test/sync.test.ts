@@ -486,3 +486,158 @@ test('putIf と removeIf は、見ていた版を省くと断る', { skip: testi
   assert.deepEqual(await d.view(), { [`${g}/x`]: 'one' });
   w.end();
 });
+
+/** 消した印を [件の ID, ver, was] の形で全部読む */
+const removed = async (d: Device, g: string) => {
+  const marks: [string, string, string | null][] = [];
+  const whole = await d.cloud.eachRemoved(g, (...m) => marks.push(m));
+  return { whole, marks: marks.sort(([a], [b]) => (a < b ? -1 : 1)) };
+};
+const verOf = async (d: Device, id: string) => (await d.cloud.items('notes')).find((i) => i.id === id)!.ver;
+const removeAs = (d: Device, g: string, id: string, seen: string, uid: string) => d.cloud.write((w) => w.removeIfAs(g, id, seen, uid));
+
+test('番号を決めて消した印は、届く前も、届いたあとも、別の端末でも、同じ番号になる', async () => {
+  const { w, a, b, g } = await twoDevices();
+  const v0 = await verOf(a, 'x');
+  a.offline = true;
+  await removeAs(a, g, 'x', v0, 'del-1');
+  const want = { whole: true, marks: [['x', 'del-1', v0]] };
+  assert.deepEqual(await removed(a, g), want);
+  await a.remove(g, 'x'); // 続けて消しても、印の番号は、はじめの削除のもの
+  assert.deepEqual(await removed(a, g), want);
+  a.offline = false;
+  await a.sync();
+  assert.deepEqual(await removed(a, g), want);
+  await b.sync();
+  assert.deepEqual(await removed(b, g), want);
+  await a.remove(g, 'x'); // もう印がある件を消しても、印は変わらない
+  assert.deepEqual(await removed(a, g), want);
+  await settle(a, b);
+  assert.deepEqual(await removed(b, g), want);
+  w.end();
+});
+
+test('送れていない書き込みの上に消すと、届くまで was は分からない', async () => {
+  const { w, a, b, g } = await twoDevices();
+  a.offline = true;
+  await a.put(g, 'x', 'v1');
+  const v1 = await verOf(a, 'x');
+  await removeAs(a, g, 'x', v1, 'del-1');
+  assert.deepEqual((await removed(a, g)).marks, [['x', 'del-1', null]]);
+  a.offline = false;
+  await a.sync();
+  await b.sync();
+  for (const d of [a, b]) assert.deepEqual((await removed(d, g)).marks, [['x', 'del-1', v1]]);
+  w.end();
+});
+
+test('消す前の版より新しい版が先に届くと、was は分からず、届いた削除は何も消さない', async () => {
+  const { w, a, b, g } = await twoDevices();
+  const v0 = await verOf(a, 'x');
+  await b.put(g, 'x', 'unseen by a');
+  await b.sync();
+  a.afterReply = async () => {
+    a.afterReply = null; // b の版が返ってきて、まだ記録に入れていない
+    await removeAs(a, g, 'x', v0, 'del-1');
+    a.offline = true;
+  };
+  await a.cloud.sync();
+  assert.deepEqual((await removed(a, g)).marks, [['x', 'del-1', null]]);
+  a.offline = false;
+  await settle(a, b);
+  for (const d of [a, b]) assert.deepEqual((await removed(d, g)).marks, []);
+  await same({ [`${g}/x`]: 'unseen by a' }, a, b);
+  w.end();
+});
+
+test('手元にない件を消すと、届くまで was は分からず、届いても印はできない', async () => {
+  const { w, a, g } = await twoDevices();
+  a.offline = true;
+  await a.cloud.write((x) => x.remove(g, 'none'));
+  assert.deepEqual((await removed(a, g)).marks.map(([id, , was]) => [id, was]), [['none', null]]);
+  a.offline = false;
+  await a.sync();
+  assert.deepEqual((await removed(a, g)).marks, []);
+  w.end();
+});
+
+test('online の動きでは、送っている最中の削除の was は分からない', async () => {
+  const w = new World();
+  let saved: never | null = null;
+  const keys = { load: () => saved, save: (v: unknown) => void (saved = v as never) };
+  const d = await w.device(w.person('one'), { mode: 'online', keys });
+  const g = await d.create('notes', 'private');
+  await d.put(g, 'x', 'v0');
+  const during: (string | null)[] = [];
+  d.onArrive = async () => {
+    d.onArrive = null;
+    await d.cloud.eachRemoved(g, (_, __, was) => during.push(was));
+    return () => {};
+  };
+  await d.remove(g, 'x');
+  assert.deepEqual(during, [null]);
+  w.end();
+});
+
+test('作り直した件は、消した印に出ない', async () => {
+  const { w, a, b, g } = await twoDevices();
+  await a.remove(g, 'x');
+  await a.put(g, 'x', 'again'); // 削除も書き直しも、送れていない
+  assert.deepEqual((await removed(a, g)).marks, []);
+  await settle(a, b);
+  await a.remove(g, 'x');
+  await settle(a, b);
+  await a.put(g, 'x', 'once more'); // 印は届いていて、書き直しは送れていない
+  assert.deepEqual((await removed(a, g)).marks, []);
+  await settle(a, b);
+  for (const d of [a, b]) assert.deepEqual((await removed(d, g)).marks, []);
+  w.end();
+});
+
+test('番号を決めて消すとき、版が違う、番号の形が違う、番号が送信待ちにあれば、何も書かない', async () => {
+  const { w, a, g } = await twoDevices();
+  await a.put(g, 'y', 'v0');
+  await a.sync();
+  const [x, y] = [await verOf(a, 'x'), await verOf(a, 'y')];
+  a.offline = true;
+  const both = (seen: string, uid: string) => a.cloud.write((t) => {
+    t.put(g, 'z', 'new');
+    t.removeIfAs(g, 'x', seen, uid);
+  });
+  await assert.rejects(both('stale', 'del-1'), { code: 'changed' });
+  for (const uid of ['', 'a b', 'a'.repeat(65)]) await assert.rejects(both(x, uid), { code: 'invalid' });
+  await assert.rejects(a.cloud.write((t) => {
+    t.removeIfAs(g, 'x', x, 'del-1');
+    t.removeIfAs(g, 'y', y, 'del-1');
+  }), { code: 'invalid' });
+  assert.equal(await a.cloud.pendingCount(), 0);
+
+  await removeAs(a, g, 'x', x, 'del-1');
+  await assert.rejects(a.cloud.write((t) => {
+    t.put(g, 'z', 'new');
+    t.removeIfAs(g, 'y', y, 'del-1');
+  }), { code: 'invalid' });
+  assert.equal(await a.cloud.pendingCount(), 1);
+  assert.deepEqual(await a.view(), { [`${g}/y`]: 'v0' });
+  w.end();
+});
+
+test('見えないまとまりと、受け取り終えていないまとまりの消した印は、false', async () => {
+  const { w, p, a, g } = await twoDevices();
+  const other = await w.device(w.person('two'));
+  await other.sync();
+  assert.deepEqual(await removed(other, g), { whole: false, marks: [] });
+
+  await a.remove(g, 'x');
+  await a.cloud.write((x) => { for (let i = 0; i < 1200; i++) x.put(g, `s${i}`, i); });
+  await a.sync();
+  const late = await w.device(p);
+  const seen: boolean[] = [];
+  late.afterReply = async () => void seen.push((await removed(late, g)).whole);
+  await late.sync();
+  seen.shift(); // 1ページ目を記録に入れる前
+  assert.ok(seen.length > 0);
+  assert.deepEqual(new Set(seen), new Set([false]));
+  assert.equal((await removed(late, g)).whole, true);
+  w.end();
+});

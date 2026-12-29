@@ -147,7 +147,7 @@ impl Writer<'_> {
         self.push(group, id, data, files, Seen::Any)
     }
     pub fn remove(&mut self, group: &str, id: &str) {
-        self.changes.push(Change::Delete { group: group.into(), id: id.into(), seen: Seen::Any });
+        self.changes.push(Change::Delete { group: group.into(), id: id.into(), uid: None, seen: Seen::Any });
     }
     /// 画面にある版が seen（[`ItemView`] の ver）のままなら書く。None なら、件がないときだけ書く。
     /// 1つでも違えば、[`Cloud::write`] で頼んだものは1つも書かず、`Changed` で断る。
@@ -157,7 +157,14 @@ impl Writer<'_> {
     }
     /// 画面にある版が seen のままなら消す
     pub fn remove_if(&mut self, group: &str, id: &str, seen: &str) {
-        self.changes.push(Change::Delete { group: group.into(), id: id.into(), seen: Seen::Only(Some(seen.into())) });
+        let seen = Seen::Only(Some(seen.into()));
+        self.changes.push(Change::Delete { group: group.into(), id: id.into(), uid: None, seen });
+    }
+    /// [`Writer::remove_if`] と同じで、変更の番号を uid にする。届くと、消した印の ver がこの番号になる。
+    /// 番号は毎回新しく作る。形が違うか、送信待ちにあれば、[`Cloud::write`] が `Invalid` で断る
+    pub fn remove_if_as(&mut self, group: &str, id: &str, seen: &str, uid: &str) {
+        let (uid, seen) = (Some(uid.into()), Seen::Only(Some(seen.into())));
+        self.changes.push(Change::Delete { group: group.into(), id: id.into(), uid, seen });
     }
     fn push(&mut self, group: &str, id: &str, data: &str, files: &[String], seen: Seen) -> String {
         let ver = (self.new_id)();
@@ -416,6 +423,54 @@ impl Cloud {
                 |r| {
                     let (id, ver): (String, Option<String>) = (r.get(0)?, r.get(1)?);
                     each(&id, ver.as_deref());
+                    Ok(true)
+                },
+            )?;
+            Ok(whole)
+        })
+    }
+
+    /// まとまりの中の消した印を、件の ID、印の番号（ver）、消された版の番号（was）で、1つずつ渡す。
+    /// まだ送れていない削除も含む。was は、分からなければ None。中身は読まない。each の中から、この [`Cloud`] を呼ばないこと。
+    ///
+    /// 返り値は [`Cloud::each_state`] と同じ
+    pub fn each_removed(&self, group: &str, mut each: impl FnMut(&str, &str, Option<&str>)) -> Result<bool> {
+        let person = self.person().unwrap_or_default();
+        self.store.read(|tx| {
+            let token = tx.text("token")?;
+            let whole = token.is_some() && token == tx.text("seen")?;
+            if view(tx, &person, group)?.is_none() {
+                return Ok(false);
+            }
+            tx.each(
+                "SELECT id, ver, was FROM items i WHERE group_id = ?1 AND deleted = 1
+                   AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.group_id = ?1 AND o.id = i.id)",
+                [group],
+                |r| {
+                    each(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?.as_deref());
+                    Ok(true)
+                },
+            )?;
+            // 件ごとに、最後の書き込みより後の、はじめの削除。続けて消した分は、サーバーでは何もしない
+            let put = "SELECT max(k) FROM outbox p WHERE p.group_id = ?1 AND p.id = o.id AND p.kind = 'put'";
+            let first = format!("SELECT min(k) FROM outbox d WHERE d.group_id = ?1 AND d.id = o.id AND d.k > coalesce(({put}), 0)");
+            tx.each(
+                &format!(
+                    "SELECT o.id, o.uid, o.base_ver, ({put}) IS NOT NULL, i.deleted, i.ver, i.was FROM outbox o
+                     LEFT JOIN items i ON i.group_id = ?1 AND i.id = o.id WHERE o.group_id = ?1 AND o.id IS NOT NULL AND o.k = ({first})"
+                ),
+                [group],
+                |r| {
+                    let (id, uid, base_ver): (String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                    let (wrote, deleted): (bool, Option<bool>) = (r.get(3)?, r.get(4)?);
+                    let (ver, was): (Option<String>, Option<String>) = (r.get(5)?, r.get(6)?);
+                    match (wrote, deleted, ver) {
+                        // もう印がある件を消しても、サーバーの印は変わらない
+                        (false, Some(true), Some(ver)) => each(&id, &ver, was.as_deref()),
+                        // 消した版が決まるのは、手元の版が、消すときに見ていた版のままのときだけ
+                        (false, Some(false), ver) => each(&id, &uid, ver.filter(|v| base_ver.as_ref() == Some(v)).as_deref()),
+                        _ => each(&id, &uid, None),
+                    }
                     Ok(true)
                 },
             )?;
