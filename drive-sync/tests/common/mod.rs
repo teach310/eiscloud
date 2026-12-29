@@ -188,6 +188,10 @@ pub struct Control {
     pub broken: HashSet<&'static str>,
     /// この名前の呼び出しを、この道に対して1回だけ、手元の記録のエラーにする（この回が途中で止まる）
     pub records_fail: Option<(&'static str, &'static str)>,
+    /// この名前の呼び出しのうち、ビットの立った番目（はじめが0）を、1回だけエラーにする
+    pub fail_some: Option<(&'static str, u32)>,
+    /// `fail_some` の名前が、呼ばれた回数
+    pub named: u32,
 }
 
 pub type Shared = Rc<RefCell<Control>>;
@@ -210,7 +214,18 @@ fn step<T>(control: &Shared, name: &'static str, path: Option<&Path>, disk: bool
         control.borrow_mut().records_fail = None;
         return Err(io::Error::other(eisdrive_store::Error::InUse));
     }
-    if control.borrow().broken.contains(name) {
+    let some = {
+        let mut c = control.borrow_mut();
+        match c.fail_some {
+            Some((n, mask)) if n == name => {
+                let at = c.named;
+                c.named += 1;
+                at < u32::BITS && mask & (1 << at) != 0
+            }
+            _ => false,
+        }
+    };
+    if some || control.borrow().broken.contains(name) {
         return Err(io::Error::other("試験のエラー"));
     }
     if crash == Some((n, false)) {
