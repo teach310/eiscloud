@@ -45,9 +45,10 @@ pub trait Disk {
     fn place(&self, new: &Path, to: &Path) -> io::Result<Stat>;
     /// 2つを入れ替える。`new` に出てきた、前のものの姿を返す
     fn swap(&self, new: &Path, to: &Path) -> io::Result<Stat>;
-    /// 名前を変える。行き先に別のものがあれば、変えずに失敗する。大文字小文字や濁点の表し方だけの変更も、この1回でする
+    /// 名前を変える。行き先に別のものがあれば、変えずに失敗する。大文字小文字や濁点の表し方だけの変更も、この1回でする。
+    /// 本人のものどうしか、`.eisdrive/` の置き場どうしだけ
     fn rename(&self, from: &Path, to: &Path) -> io::Result<Stat>;
-    /// 場所を増やさない写し。できない OS かディスクなら None。先に開いてから写す。
+    /// 場所を増やさない写し。`to` は `.eisdrive/` の置き場。できない OS かディスクなら None。先に開いてから写す。
     /// 道の名前で写すと、置き換えの最中に「ない」と返ることがある。「ない」を、本人が消したとは読まない
     fn clone_file(&self, from: &Path, to: &Path) -> io::Result<Option<Stat>>;
 }

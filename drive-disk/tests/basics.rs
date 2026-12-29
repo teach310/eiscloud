@@ -268,3 +268,17 @@ fn only_the_case_of_a_name_changes() {
     let names: Vec<_> = world.files("folder").into_keys().filter(|n| !n.starts_with(".eisdrive")).collect();
     assert_eq!(names, ["A.txt"]);
 }
+
+/// 写せないディスクなら None。書きかけは残さない
+#[test]
+fn a_clone_is_a_copy_or_nothing() {
+    let world = World::new();
+    world.put("a.txt", "a");
+    let disk = world.disk();
+    let to = own(Part::New, "copy");
+    let cloned = disk.clone_file(path("a.txt"), &to).unwrap();
+    assert_eq!(cloned.is_some(), world.folder.join(&to).exists());
+    if cloned.is_some() {
+        assert_eq!(fs::read_to_string(world.folder.join(&to)).unwrap(), "a");
+    }
+}
