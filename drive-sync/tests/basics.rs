@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use eisdrive::gate::{Answer, Limits, Topic};
 use eisdrive_store::Area;
 use eisdrive_sync::{State, Stop, Why};
 use std::fs;
@@ -418,6 +419,75 @@ fn crash_at_every_call() {
             scenario(Some((n, after)));
         }
     }
+}
+
+/// 「一度に変わりました」に「前の中身に戻す」と答える。戻り値は、答えてからの呼び出しの数と、足りなかったもの
+fn restored(crash: Option<(u64, bool)>) -> (u64, Vec<String>) {
+    let limits = Limits { changed: 3, ..Limits::default() };
+    let mut world = World::with(2, ONE, limits);
+    let files = [("a", "A"), ("b", "B"), ("dir/c", "C"), ("keep", "K")];
+    for (path, text) in files {
+        world.devices[0].write(M, path, text);
+    }
+    world.settle();
+    for (path, _) in &files[..3] {
+        world.devices[1].write(M, path, "changed");
+    }
+    let answer = |world: &World| {
+        let mut screen = world.devices[1].screen.borrow_mut();
+        let answers: Vec<_> = screen.shown.iter().filter(|q| q.topic == Topic::ChangedHere).map(|q| (q.no, Answer::Restore)).collect();
+        let any = !answers.is_empty();
+        screen.answers = answers;
+        any
+    };
+    world.offset += 3000;
+    world.run(1);
+    assert!(answer(&world), "聞かれない");
+    {
+        let mut control = world.devices[1].control.borrow_mut();
+        control.calls = 0;
+        control.crash = crash;
+    }
+    for _ in 0..10 {
+        world.offset += 40_000;
+        world.devices[1].sync();
+        let now = world.now();
+        world.devices[1].look(now);
+        world.devices[1].sync();
+        answer(&world);
+    }
+    let calls = world.devices[1].control.borrow().calls;
+    world.settle();
+    let mut lost = Vec::new();
+    for (d, device) in world.devices.iter().enumerate() {
+        for (path, text) in files {
+            let got = device.read(M, path);
+            if got.as_deref() != Some(text) {
+                lost.push(format!("端末{d} {path}={got:?}"));
+            }
+        }
+    }
+    let gone = world.cloud.borrow()[0].items.values().filter(|v| v.is_none()).count();
+    if gone > 0 {
+        lost.push(format!("サーバーで消えた {gone} 件"));
+    }
+    (calls, lost)
+}
+
+#[test]
+fn crash_while_restoring_changed_files() {
+    let (calls, lost) = restored(None);
+    assert!(calls > 20 && lost.is_empty(), "{calls} {lost:?}");
+    let mut failed = Vec::new();
+    for n in 1..=calls {
+        for after in [false, true] {
+            let (_, lost) = restored(Some((n, after)));
+            if !lost.is_empty() {
+                failed.push((n, after, lost));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} 通りで失った: {failed:#?}", failed.len());
 }
 
 /// 残った記録を片づけられなければ、そのフォルダは止める

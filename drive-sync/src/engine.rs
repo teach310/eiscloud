@@ -330,6 +330,10 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
             let (Some(view), Some((plan, server))) = (&views[i], &plans[i]) else { continue };
             self.notes(i, view, plan, server, report);
             let done = self.carry_out(i, now, view, plan, server, report).and_then(|()| self.tidy_old(i, now, report));
+            // 途中で止めると記録が残る。次の見直しは、続きをしてから
+            if done.is_err() {
+                self.folders[i].recovered = false;
+            }
             match done {
                 Ok(()) => {}
                 Err(Halt::Folder(stop)) => states[i] = State::Stopped(stop),

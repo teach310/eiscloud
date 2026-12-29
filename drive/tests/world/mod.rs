@@ -478,9 +478,22 @@ impl Device {
                         for i in self.fs.under(ino) {
                             self.bin.push(self.fs.files.remove(&i).unwrap().token);
                         }
-                        if !crash {
-                            self.rows.retain(|id, _| !all.contains(id));
+                        // 移したあとに落ちても、開き直したときに行を消す（本体の `recover` と同じく、中の件の行も）
+                        let mut gone = all.clone();
+                        if crash {
+                            let mut at = 0;
+                            while at < gone.len() {
+                                let inside: Vec<Id> = self
+                                    .rows
+                                    .iter()
+                                    .filter(|(id, r)| r.spot.parent.as_ref() == Some(&gone[at]) && !gone.contains(id))
+                                    .map(|(id, _)| id.clone())
+                                    .collect();
+                                gone.extend(inside);
+                                at += 1;
+                            }
                         }
+                        self.rows.retain(|id, _| !gone.contains(id));
                     }
                 }
                 Act::Know { id, row } => drop(self.rows.insert(id.clone(), (**row).clone())),

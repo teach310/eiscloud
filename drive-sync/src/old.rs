@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use eisdrive::Id;
 use eisdrive::name::{conflict, key, normal};
 use eisdrive::ports::{Bin, Disk, Part};
 use eisdrive::state::Sort;
@@ -24,10 +25,12 @@ fn text(path: &Path) -> String {
 }
 
 impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
-    /// 残った記録の続きをする。書くのは `old/` の一覧と記録だけで、控えの行は進めない（次の見直しが、いまの姿から決める）
+    /// 残った記録の続きをする。書くのは `old/` の一覧と記録だけで、控えの行は進めない（次の見直しが、いまの姿から決める）。
+    /// ゴミ箱へ移し終えたものの行だけは消す。残すと、本人が消したと読んで、サーバーの件まで消す
     pub(crate) fn recover(&mut self, i: usize, now: i64) -> Result<(), Halt> {
         let recovered = self.with_writer(i, |w| w.recover()).map_err(halt)?;
         let (mut old, mut done, mut forget) = (Vec::new(), Vec::new(), Vec::new());
+        let mut trashed: Vec<Id> = Vec::new();
         for (no, record, next) in recovered.next {
             done.push(no);
             let id = Some(record.note.clone()).filter(|n| !n.is_empty());
@@ -45,8 +48,21 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                     }
                 }
                 (Step::Replace { to, .. }, Next::Restored(Some(found)) | Next::Redecide(Some(found))) => keep(found, true, to),
+                (Step::Trash { .. }, Next::Done(_)) => trashed.extend(id),
                 _ => {}
             }
+        }
+        // 中にあったものの行も
+        let rows = self.store.space(self.folders[i].area).rows()?;
+        let mut at = 0;
+        while at < trashed.len() {
+            let inside: Vec<Id> = rows
+                .iter()
+                .filter(|(id, row)| row.spot.parent.as_ref() == Some(&trashed[at]) && !trashed.contains(id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            trashed.extend(inside);
+            at += 1;
         }
         // 何も起きていないと分かる記録は、消してよい。次の見直しで決め直す
         let mut stuck = false;
@@ -57,7 +73,13 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 stuck = true;
             }
         }
-        self.store.space(self.folders[i].area).apply(&Change { old: &old, forget_old: &forget, done: &done, ..Change::default() })?;
+        self.store.space(self.folders[i].area).apply(&Change {
+            remove: &trashed,
+            old: &old,
+            forget_old: &forget,
+            done: &done,
+            ..Change::default()
+        })?;
         if stuck {
             return Err(Halt::Folder(Stop::Recovery));
         }
@@ -76,7 +98,11 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
             Step::Move { from, before, .. } => ino(from)? == Some(before.stat.ino),
             Step::Swap { from, to, before, other, .. } => ino(from)? == Some(before.stat.ino) && ino(to)? == Some(other.stat.ino),
             Step::Restore { name, ino: want, .. } => ino(&own(Part::Old, name))? == Some(*want),
-            Step::Mode { .. } | Step::MakeDir { .. } | Step::Trash { .. } => true,
+            Step::Trash { path, all } => {
+                let was = all.iter().find(|(p, _)| p == path).map(|(_, b)| b.stat.ino);
+                was.is_some() && ino(path)? == was
+            }
+            Step::Mode { .. } | Step::MakeDir { .. } => true,
         })
     }
 
