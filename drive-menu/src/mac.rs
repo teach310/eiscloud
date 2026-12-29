@@ -7,7 +7,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::application::ApplicationHandler;
@@ -27,6 +27,8 @@ struct Shared {
     open: AtomicBool,
     /// アイコンが押された。いまのメニューが開く
     clicked: AtomicBool,
+    /// 本人が答えたときに呼ぶ
+    answered: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Shared {
@@ -55,6 +57,11 @@ impl Handle {
     pub fn quit(&self) {
         self.0.quit.store(true, SeqCst);
         self.0.wake();
+    }
+    /// 本人が答えるたびに呼ぶものを決める。1回だけ効く。主スレッドから呼ぶので、すぐ返ること。
+    /// 答えは [`Ask::answers`] で受け取る
+    pub fn on_answer(&self, call: impl Fn() + Send + Sync + 'static) {
+        let _ = self.0.answered.set(Box::new(call));
     }
     /// 試験用。メニューを開く。閉じるまで、画面は替わらない
     pub fn open_menu(&self) {
@@ -93,6 +100,7 @@ impl App {
             quit: AtomicBool::new(false),
             open: AtomicBool::new(false),
             clicked: AtomicBool::new(false),
+            answered: OnceLock::new(),
         });
         Ok(App { events, shared, folder })
     }
@@ -101,7 +109,8 @@ impl App {
         Handle(self.shared.clone())
     }
 
-    /// 終了が押されるか、[`Handle::quit`] まで戻らない
+    /// 終了が押されるか、[`Handle::quit`] まで戻らない。
+    /// 1つのプロセスで1回だけ呼び、戻ったらプロセスを終える（メニューのイベントの受け口は、外せない）
     pub fn run(self) -> Result<(), Failure> {
         let shared = self.shared.clone();
         let folder = self.folder.clone();
@@ -109,6 +118,9 @@ impl App {
             Some(Action::Answer(no, answer)) => {
                 shared.board().press(no, answer);
                 shared.wake();
+                if let Some(answered) = shared.answered.get() {
+                    answered();
+                }
             }
             Some(Action::OpenFolder) => open(&folder),
             Some(Action::Quit) => Handle(shared.clone()).quit(),

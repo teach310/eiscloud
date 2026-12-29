@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["client", "drive", "drive-app", "drive-disk", "drive-link", "drive-mac", "drive-menu", "drive-store", "drive-sync", "server", "testkit"]
-# ふつうにビルドすると、本番のサーバーだけができる。試験用の入口（testkit）と、端末で使うもの（client、drive、drive-app、drive-disk、drive-link、drive-mac、drive-menu、drive-store、drive-sync）は入らない
+members = ["client", "drive", "drive-app", "drive-desktop", "drive-disk", "drive-link", "drive-mac", "drive-menu", "drive-store", "drive-sync", "server", "testkit"]
+# ふつうにビルドすると、本番のサーバーだけができる。試験用の入口（testkit）と、端末で使うもの（client、drive、drive-app、drive-desktop、drive-disk、drive-link、drive-mac、drive-menu、drive-store、drive-sync）は入らない
 default-members = ["server"]
 
 [workspace.package]

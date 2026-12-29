@@ -449,6 +449,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "eisdrive-desktop"
+version = "0.1.0"
+dependencies = [
+ "eisdrive",
+ "eisdrive-app",
+ "eisdrive-mac",
+ "eisdrive-menu",
+ "tokio",
+]
+
+[[package]]
 name = "eisdrive-disk"
 version = "0.1.0"
 dependencies = [
