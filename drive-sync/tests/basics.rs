@@ -26,7 +26,7 @@ fn same(world: &World) {
 
 #[test]
 fn make_replace_move_mode_and_trash_reach_the_other_device() {
-    let mut world = pair(&[("a.txt", "one"), ("dir/b.txt", "two")]);
+    let mut world = pair(&[("a.txt", "one"), ("dir/b.txt", "two"), ("keep", "keep")]);
     same(&world);
     assert_eq!(world.devices[1].read(M, "dir/b.txt").as_deref(), Some("two"));
 
@@ -49,7 +49,7 @@ fn make_replace_move_mode_and_trash_reach_the_other_device() {
 
     fs::remove_dir_all(a.join("moved")).unwrap();
     world.settle();
-    assert!(world.devices[1].shape(M).is_empty());
+    assert_eq!(world.devices[1].shape(M).len(), 1);
     let trashed: Vec<_> = world.devices[1].files("bin").into_values().flatten().collect();
     assert!(trashed.contains(&b"two".to_vec()) && trashed.contains(&b"one, changed".to_vec()));
 }
@@ -80,6 +80,7 @@ fn both_edited_keeps_both() {
 #[test]
 fn many_deletes_are_asked_and_agreed() {
     let mut world = World::with(2, ONE, eisdrive::gate::Limits { files: 4, few: 3, ..Default::default() });
+    world.devices[0].write(M, "keep", "keep");
     for i in 0..6 {
         world.devices[0].write(M, &format!("f{i}"), &format!("text {i}"));
     }
@@ -92,17 +93,17 @@ fn many_deletes_are_asked_and_agreed() {
     world.offset += 40_000;
     world.round(0);
     assert_eq!(world.devices[0].screen.borrow().shown.len(), 1);
-    assert_eq!(world.devices[1].shape(M).len(), 6);
+    assert_eq!(world.devices[1].shape(M).len(), 7);
     world.settle();
-    assert!(world.devices[1].shape(M).is_empty());
+    assert_eq!(world.devices[1].shape(M).len(), 1);
 }
 
 #[test]
 fn unchanged_old_content_is_swept_later() {
     let mut world = pair(&[("a.txt", "one")]);
     world.devices[0].write(M, "a.txt", "two!");
-    world.round(0);
-    world.round(1);
+    world.run(0);
+    world.run(1);
     assert_eq!(world.devices[1].read(M, "a.txt").as_deref(), Some("two!"));
     let old = |w: &World| w.devices[1].files("mine/.eisdrive/old").into_values().flatten().collect::<Vec<_>>();
     assert_eq!(old(&world), vec![b"one".to_vec()]);
@@ -118,13 +119,15 @@ fn unchanged_old_content_is_swept_later() {
 fn old_content_touched_later_comes_back_to_the_folder() {
     let mut world = pair(&[("dir/a.txt", "one")]);
     world.devices[0].write(M, "dir/a.txt", "two!");
-    world.round(0);
-    world.round(1);
+    world.run(0);
+    world.run(1);
     // 開いたままのアプリが、`old/` に移った前のファイルに書いた
     let dir = world.devices[1].folder(M).join(".eisdrive/old");
     let name = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
     fs::write(name, "written late").unwrap();
     world.offset += 700_000;
+    // 1回目で「変わっている」と分かり、次で戻す
+    world.round(1);
     world.round(1);
     let shape = world.devices[1].shape(M);
     let back = shape.iter().find(|(_, t)| *t == "written late").expect("戻っている");
@@ -139,7 +142,7 @@ fn old_content_touched_later_comes_back_to_the_folder() {
 fn edit_right_after_placing_is_sent() {
     let mut world = pair(&[]);
     world.devices[0].write(M, "a.txt", "from zero");
-    world.round(0);
+    world.run(0);
     let target = world.devices[1].folder(M).join("a.txt");
     let done = std::cell::Cell::new(false);
     let path = target.clone();
@@ -161,7 +164,7 @@ fn edit_right_after_placing_is_sent() {
 fn edit_right_before_replacing_is_kept() {
     let mut world = pair(&[("a.txt", "base")]);
     world.devices[0].write(M, "a.txt", "from zero");
-    world.round(0);
+    world.run(0);
     let path = world.devices[1].folder(M).join("a.txt");
     let done = std::cell::Cell::new(false);
     world.devices[1].control.borrow_mut().meddle = Some(Box::new(move |name, _| {
@@ -258,7 +261,7 @@ fn busy_fetch_does_not_block_others() {
     let mut world = pair(&[]);
     world.devices[0].write(M, "a", "first");
     world.devices[0].write(M, "b", "second");
-    world.round(0);
+    world.run(0);
     world.devices[1].nets.borrow_mut()[0].busy = 1;
     world.round(1);
     assert_eq!(world.devices[1].shape(M).len(), 1);
@@ -296,6 +299,8 @@ fn moving_between_folders_waits_for_the_destination() {
     let areas = [Area::Mine, Area::Family];
     let mut world = World::new(2, &areas);
     world.devices[0].write(M, "a", "shared soon");
+    world.devices[0].write(M, "keep", "keep");
+    world.devices[0].write(Area::Family, "keep", "family");
     world.settle();
     let (from, to) = (world.devices[0].folder(M), world.devices[0].folder(Area::Family));
     fs::rename(from.join("a"), to.join("a")).unwrap();
@@ -317,7 +322,18 @@ fn moving_between_folders_waits_for_the_destination() {
     assert!(!world.devices[0].nets.borrow()[0].queue.iter().any(|op| matches!(op, Op::Delete(..))));
     world.settle();
     for d in &world.devices {
-        assert_eq!(d.shape(Area::Family).values().collect::<Vec<_>>(), ["shared soon"]);
-        assert!(d.shape(M).is_empty());
+        assert_eq!(d.shape(Area::Family).values().collect::<Vec<_>>(), ["shared soon", "family"]);
+        assert_eq!(d.shape(M).len(), 1);
     }
+}
+
+#[test]
+fn emptied_folder_stops_instead_of_deleting() {
+    let mut world = pair(&[("a", "a"), ("b", "b")]);
+    for name in ["a", "b"] {
+        fs::remove_file(world.devices[0].folder(M).join(name)).unwrap();
+    }
+    world.settle();
+    assert_eq!(world.round(0).folders, vec![(M, State::Stopped(Stop::Empty))]);
+    assert_eq!(world.devices[1].shape(M).len(), 2);
 }

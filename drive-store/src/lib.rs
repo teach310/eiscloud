@@ -84,17 +84,20 @@ pub struct Change<'a> {
 }
 
 pub struct Store {
+    // 上から順に片付く。DB を閉じてから、ロックを外す
     db: Connection,
-    /// 2つ目を断るためのロック。[`Drop`] で外す
-    lock: File,
+    _lock: Lock,
     /// [`Store::before_write`]
     hook: Option<Box<dyn Fn()>>,
 }
 
-impl Drop for Store {
+/// 2つ目を断るためのロック。[`Drop`] で外す
+struct Lock(File);
+
+impl Drop for Lock {
     fn drop(&mut self) {
         // 閉じるだけだと、同じときに別のスレッドが起こしたプロセスに写った分が、少しの間残る
-        let _ = self.lock.unlock();
+        let _ = self.0.unlock();
     }
 }
 
@@ -108,6 +111,8 @@ impl Store {
             Err(TryLockError::WouldBlock) => return Err(Error::InUse),
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
+        // ここから先で返るときは、あとに作った `db` が先に閉じる
+        let lock = Lock(lock);
         let path = dir.join(DB);
         // SQLite が開く前に閉じる。同じファイルをどこかで閉じると、SQLite のロックが外れる
         let (file, made) = private_file(&path)?;
@@ -130,8 +135,8 @@ impl Store {
         if version < 0 || (version == 0) != (tables == 0) {
             return Err(Error::Corrupt);
         }
-        if version > 0 && db.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? != "ok" {
-            return Err(Error::Corrupt);
+        if version > 0 {
+            check(&db)?;
         }
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         db.execute_batch("PRAGMA journal_mode = WAL")?;
@@ -140,7 +145,7 @@ impl Store {
             "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;
              PRAGMA journal_size_limit = 4194304;",
         )?;
-        let store = Store { db, lock, hook: None };
+        let store = Store { db, _lock: lock, hook: None };
         if version == 0 {
             store.tx(|db| Ok(db.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {VERSION};"))?))?;
         }
@@ -212,10 +217,13 @@ impl<'a> Space<'a> {
     /// そろえるフォルダの番号を残す。端末の番号は、はじめてのときだけ `random` にして、あとは変えない
     pub fn adopt(&self, device: u64, ino: u64, random: u64) -> Result<Folder> {
         self.store.writing();
-        self.store.db.execute(
-            "UPDATE spaces SET device = ?2, ino = ?3, terminal = ifnull(terminal, ?4) WHERE space = ?1",
-            params![self.space, device as i64, ino as i64, random as i64],
-        )?;
+        self.store.tx(|db| {
+            db.execute(
+                "UPDATE spaces SET device = ?2, ino = ?3, terminal = ifnull(terminal, ?4) WHERE space = ?1",
+                params![self.space, device as i64, ino as i64, random as i64],
+            )?;
+            Ok(())
+        })?;
         self.folder()?.ok_or(Error::Corrupt)
     }
 
@@ -310,8 +318,10 @@ impl Records<'_> {
         let Space { store, space } = self.0;
         let step = codec::step(&record.step)?;
         store.writing();
-        store.db.prepare_cached("INSERT INTO records (space, note, step) VALUES (?, ?, ?)")?.execute(params![space, record.note, step])?;
-        Ok(store.db.last_insert_rowid() as u64)
+        store.tx(|db| {
+            db.prepare_cached("INSERT INTO records (space, note, step) VALUES (?, ?, ?)")?.execute(params![space, record.note, step])?;
+            Ok(db.last_insert_rowid() as u64)
+        })
     }
 
     fn all(&self) -> Result<Vec<(u64, Record)>> {
@@ -333,11 +343,39 @@ impl Journal for Records<'_> {
     }
     fn done(&mut self, no: u64) -> io::Result<()> {
         self.0.store.writing();
-        Ok(done(&self.0.store.db, self.0.space, no)?)
+        let Space { store, space } = self.0;
+        Ok(store.tx(|db| done(db, space, no))?)
     }
     fn open(&self) -> io::Result<Vec<(u64, Record)>> {
         Ok(self.all()?)
     }
+}
+
+/// 前に作った記録が、決まりの形のままか。何も書かない
+fn check(db: &Connection) -> Result<()> {
+    if db.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? != "ok" {
+        return Err(Error::Corrupt);
+    }
+    // テーブルの過不足、キーの違い、余分なトリガは、作った文を比べれば分かる
+    let fresh = Connection::open_in_memory()?;
+    fresh.execute_batch(SCHEMA)?;
+    if schema(db)? != schema(&fresh)? {
+        return Err(Error::Corrupt);
+    }
+    let mut stmt = db.prepare("SELECT space FROM spaces ORDER BY space")?;
+    let spaces = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+    if spaces != [0, 1] || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+type Object = (String, String, String, Option<String>);
+
+fn schema(db: &Connection) -> Result<Vec<Object>> {
+    let mut stmt = db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")?;
+    let found = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(found.collect::<rusqlite::Result<_>>()?)
 }
 
 /// 本人だけのフォルダにする。なければ作る
@@ -384,5 +422,31 @@ fn sync_parent(dir: &Path) -> io::Result<()> {
     match sync_dir(parent) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
         done => done,
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eisdrive_disk::write::Step;
+
+    /// 取り消しに失敗して、トランザクションが残った形。その中で書くと、成功に見えて、落ちると消える
+    #[test]
+    fn nothing_succeeds_inside_a_leftover_transaction() {
+        let temp = common::Temp::new();
+        let store = Store::open(temp.path()).unwrap();
+        let space = store.space(Area::Mine);
+        let record = Record { note: "n".into(), step: Step::MakeDir { to: "d".into() } };
+        let no = space.journal().put(&record).unwrap();
+        store.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(space.adopt(1, 2, 3).is_err());
+        assert!(space.journal().put(&record).is_err());
+        assert!(space.journal().done(no).is_err());
+        assert_eq!(space.folder().unwrap(), None);
+        assert_eq!(space.journal().open().unwrap(), [(no, record)]);
     }
 }

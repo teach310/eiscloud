@@ -5,12 +5,14 @@ use std::io;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
-    /// もっと新しい版のアプリが作った記録。何も書いていない
+    /// もっと新しい版のアプリが作った記録。記録は変えていない
     Newer,
     /// ほかのアプリが開いている
     InUse,
     /// 壊れているか、決まりに合わない値がある。何も消していない
     Corrupt,
+    /// 保存しようとした `Gate` が決まりに合わない。何も書いていない（記録は壊れていない）
+    Gate,
     /// この OS では残せない形の道
     Path,
     /// ファイルやフォルダを用意できない
@@ -27,6 +29,7 @@ impl fmt::Display for Error {
             Error::Newer => f.write_str("手元の記録が、もっと新しい版のアプリで作られている"),
             Error::InUse => f.write_str("手元の記録を、ほかのアプリが開いている"),
             Error::Corrupt => f.write_str("手元の記録が壊れている"),
+            Error::Gate => f.write_str("保存しようとした質問の状態が、決まりに合わない"),
             Error::Path => f.write_str("残せない形の道がある"),
             Error::Io(kind) => write!(f, "手元の記録を用意できない（{kind:?}）"),
             Error::Db(code) => write!(f, "手元の記録を読み書きできない（{code:?}）"),

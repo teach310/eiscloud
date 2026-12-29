@@ -1,7 +1,7 @@
 //! 質問の状態。何千もの件が入るので、書くのは、前に残したものと違う行だけ。
 //! `WHERE ... IS NOT excluded...` が当てはまらない行と、残っている行は、ディスクに書き直されない
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eisdrive::Id;
 use eisdrive::gate::{Answer, Gate, Question, Topic};
@@ -42,7 +42,30 @@ fn prune(db: &Connection, table: &str, space: i64, keep: impl Fn(Topic, &Id) -> 
     Ok(())
 }
 
+/// 答えは番号で受けるので、番号が重なると、別の質問の「消してよい」になりうる。使う側が約束を破ったときの歯止め
+fn check(db: &Connection, space: i64, gate: &Gate) -> Result<()> {
+    // u64 のビットをそのまま入れているので、大きいほうは SQL で選ばない
+    let mut used = 0;
+    let mut stmt = db.prepare_cached("SELECT last FROM spaces")?;
+    for last in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+        used = used.max(last? as u64);
+    }
+    let mut stmt = db.prepare_cached("SELECT topic, no FROM questions WHERE space = ?")?;
+    let stored = stmt
+        .query_map([space], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64)))?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    let mut numbers = BTreeSet::new();
+    for (t, q) in &gate.questions {
+        let new = stored.get(&code(*t)) != Some(&q.no);
+        if *t != q.topic || q.no > gate.last || !numbers.insert(q.no) || new && q.no <= used || i64::try_from(q.files).is_err() {
+            return Err(Error::Gate);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn write(db: &Connection, space: i64, gate: &Gate) -> Result<()> {
+    check(db, space, gate)?;
     let Gate { questions, answers, passed, since, last, holding, owed } = gate;
     let stored: i64 = db.query_row("SELECT last FROM spaces WHERE space = ?", [space], |r| r.get(0))?;
     // 番号は戻さない

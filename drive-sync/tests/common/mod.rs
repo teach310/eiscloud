@@ -114,6 +114,9 @@ impl Cloud {
     }
 }
 
+/// 「自分だけ」と「家族」は、別々のサーバーの姿
+pub type Clouds = Rc<RefCell<[Cloud; 2]>>;
+
 /// 端末の、1つのまとまりの通信。落ちても残る
 #[derive(Default)]
 pub struct Net {
@@ -262,12 +265,14 @@ pub struct TestBin {
 
 impl Bin for TestBin {
     fn put(&self, path: &Path) -> io::Result<PathBuf> {
-        step(&self.control, "bin", None, true, || loop {
-            self.made.set(self.made.get() + 1);
-            let at = self.dir.join(self.made.get().to_string());
-            if !at.exists() {
-                fs::rename(path, &at)?;
-                break Ok(at);
+        step(&self.control, "bin", None, true, || {
+            loop {
+                self.made.set(self.made.get() + 1);
+                let at = self.dir.join(self.made.get().to_string());
+                if !at.exists() {
+                    fs::rename(path, &at)?;
+                    break Ok(at);
+                }
             }
         })
     }
@@ -275,7 +280,7 @@ impl Bin for TestBin {
 
 pub struct Port {
     pub nets: Rc<RefCell<[Net; 2]>>,
-    pub cloud: Rc<RefCell<Cloud>>,
+    pub cloud: Clouds,
     temp: PathBuf,
     control: Shared,
 }
@@ -306,13 +311,13 @@ impl Remote for Port {
     fn spool(&mut self, _: Area) -> io::Result<PathBuf> {
         step(&self.control, "spool", None, false, || Ok(self.temp.join(format!("spool-{:x}", unique()))))
     }
-    fn upload(&mut self, _: Area, copy: &Path, want: Hash, size: u64) -> io::Result<String> {
+    fn upload(&mut self, area: Area, copy: &Path, want: Hash, size: u64) -> io::Result<String> {
         step(&self.control, "upload", None, false, || {
             let bytes = fs::read(copy)?;
             assert_eq!((hash(&bytes), bytes.len() as u64), (want, size), "渡された写しが違う");
             fs::remove_file(copy)?;
             let id = format!("file{:016x}", unique());
-            self.cloud.borrow_mut().files.insert(id.clone(), bytes);
+            self.cloud.borrow_mut()[index(area)].files.insert(id.clone(), bytes);
             Ok(id)
         })
     }
@@ -324,7 +329,7 @@ impl Remote for Port {
             if current.as_ref().map(|v| v.uid.to_string()).as_deref() != ver {
                 return Ok(false);
             }
-            let mut cloud = self.cloud.borrow_mut();
+            let cloud = &mut self.cloud.borrow_mut()[index(area)];
             let blob = file.map(|file| {
                 let bytes = &cloud.files[file];
                 Blob { file: file.into(), hash: hash(bytes), size: bytes.len() as u64 }
@@ -354,7 +359,7 @@ impl Remote for Port {
                 net.busy -= 1;
                 return Ok(Fetched::Busy);
             }
-            let Some(bytes) = self.cloud.borrow().files.get(&blob.file).cloned() else { return Ok(Fetched::Failed) };
+            let Some(bytes) = self.cloud.borrow()[index(area)].files.get(&blob.file).cloned() else { return Ok(Fetched::Failed) };
             let path = self.temp.join(format!("fetch-{:x}", unique()));
             fs::write(&path, bytes)?;
             Ok(Fetched::Ready(path))
@@ -390,7 +395,7 @@ pub type Sync = Engine<Faulty, TestBin, Port, Asker>;
 pub struct Device {
     pub base: PathBuf,
     pub nets: Rc<RefCell<[Net; 2]>>,
-    pub cloud: Rc<RefCell<Cloud>>,
+    pub cloud: Clouds,
     pub screen: Rc<RefCell<Screen>>,
     pub control: Shared,
     pub engine: Option<Sync>,
@@ -406,7 +411,7 @@ pub fn folder_name(area: Area) -> &'static str {
 }
 
 impl Device {
-    fn new(base: PathBuf, cloud: Rc<RefCell<Cloud>>, areas: &[Area], limits: Limits) -> Device {
+    fn new(base: PathBuf, cloud: Clouds, areas: &[Area], limits: Limits) -> Device {
         for dir in ["mine", "family", "bin", "temp"] {
             fs::create_dir_all(base.join(dir)).unwrap();
         }
@@ -460,9 +465,9 @@ impl Device {
         self.engine.as_mut().unwrap()
     }
     pub fn sync(&mut self) {
-        let mut cloud = self.cloud.borrow_mut();
-        for net in self.nets.borrow_mut().iter_mut() {
-            net.sync(&mut cloud, None);
+        let mut clouds = self.cloud.borrow_mut();
+        for (net, cloud) in self.nets.borrow_mut().iter_mut().zip(clouds.iter_mut()) {
+            net.sync(cloud, None);
         }
     }
     /// 1回見る。途中で落ちたら、開き直して None
@@ -519,7 +524,7 @@ fn walk(dir: &Path, rel: &str, out: &mut BTreeMap<String, Option<Vec<u8>>>) {
 /// いくつかの端末と、1つのサーバー
 pub struct World {
     pub base: PathBuf,
-    pub cloud: Rc<RefCell<Cloud>>,
+    pub cloud: Clouds,
     pub devices: Vec<Device>,
     /// 本物の時計から、進めた分
     pub offset: i64,
@@ -538,7 +543,7 @@ impl World {
     }
     pub fn with(count: usize, areas: &[Area], limits: Limits) -> World {
         let base = std::env::temp_dir().join(format!("eisdrive-sync-{:x}", unique()));
-        let cloud: Rc<RefCell<Cloud>> = Rc::default();
+        let cloud: Clouds = Rc::default();
         let devices = (0..count).map(|i| Device::new(base.join(i.to_string()), cloud.clone(), areas, limits)).collect();
         World { base, cloud, devices, offset: 0 }
     }
@@ -551,6 +556,18 @@ impl World {
         let now = self.now();
         let report = self.devices[d].look(now).expect("落ちない");
         self.devices[d].sync();
+        report
+    }
+    /// この端末だけを、することがなくなるまで（時間は進めずに）見る。
+    /// 中身を読んでから送るので、1回では終わらない
+    pub fn run(&mut self, d: usize) -> Report {
+        let mut report = self.round(d);
+        for _ in 0..5 {
+            if report.done == 0 {
+                break;
+            }
+            report = self.round(d);
+        }
         report
     }
     /// 全部つないで、することがなくなるまで回す。質問には「消してよい」と答える。落ち着かなければ、様子を返す
@@ -570,8 +587,14 @@ impl World {
                 self.devices[d].sync();
                 let device = &self.devices[d];
                 let mut screen = device.screen.borrow_mut();
+                if std::env::var_os("SYNC_TRACE").is_some() {
+                    eprintln!("{d}: {} {:?} {:?} {:?}", report.done, report.folders, report.notes, device.nets.borrow()[0].queue);
+                }
                 let answers: Vec<_> = screen.shown.iter().map(|q| (q.no, Answer::Allow)).collect();
-                let old = device.areas.iter().any(|&a| fs::read_dir(device.folder(a).join(".eisdrive/old")).is_ok_and(|mut d| d.next().is_some()));
+                let old = device
+                    .areas
+                    .iter()
+                    .any(|&a| fs::read_dir(device.folder(a).join(".eisdrive/old")).is_ok_and(|mut d| d.next().is_some()));
                 if report.done > 0 || !answers.is_empty() || old {
                     any = true;
                     last = format!("{d}: {} 個、old {old}、質問 {}、{:?} {:?}", report.done, answers.len(), report.folders, report.notes);

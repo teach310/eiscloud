@@ -379,7 +379,11 @@ fn the_two_folders_do_not_mix_and_clear_keeps_what_it_should() {
     mine.adopt(1, 2, 3).unwrap();
     family.adopt(4, 5, 6).unwrap();
     mine.apply(&Change { put: &rows, gate: Some(&gate), old: &olds, ..Change::default() }).unwrap();
-    family.apply(&Change { put: &other, gate: Some(&gate), ..Change::default() }).unwrap();
+    // 番号は、2つのフォルダで重ねられない
+    let mut theirs = gate.clone();
+    theirs.last = 2;
+    theirs.questions.get_mut(&Topic::DeletedHere).unwrap().no = 2;
+    family.apply(&Change { put: &other, gate: Some(&theirs), ..Change::default() }).unwrap();
     let no = mine.journal().put(&record).unwrap();
     mine.advance().unwrap();
 
@@ -401,7 +405,7 @@ fn the_two_folders_do_not_mix_and_clear_keeps_what_it_should() {
     assert_eq!(mine.journal().open().unwrap(), [(no, record)]);
     let folder = mine.folder().unwrap().unwrap();
     assert_eq!((folder.terminal, folder.count), (3, 1));
-    assert_eq!(family.gate().unwrap(), gate);
+    assert_eq!(family.gate().unwrap(), theirs);
     assert_eq!(family.rows().unwrap(), other.into_iter().collect());
 }
 
@@ -472,6 +476,77 @@ fn a_broken_store_is_not_replaced() {
     fs::write(temp.join("drive.db"), &whole[..whole.len() / 2]).unwrap();
     assert!(Store::open(temp.path()).is_err());
     assert_eq!(fs::read(temp.join("drive.db")).unwrap(), whole[..whole.len() / 2]);
+}
+
+#[test]
+fn a_store_of_another_shape_is_refused_and_left_alone() {
+    let read = |temp: &Temp, name: &str| fs::read(temp.join(name)).unwrap_or_default();
+    for sql in [
+        "DELETE FROM spaces WHERE space = 0",
+        "DELETE FROM spaces",
+        "INSERT INTO spaces (space, count, last) VALUES (2, 0, 0)",
+        "CREATE TRIGGER extra AFTER INSERT ON records BEGIN DELETE FROM rows; END",
+        "DROP TABLE owed",
+        "DROP TABLE owed; CREATE TABLE owed (space INTEGER NOT NULL, mark TEXT NOT NULL) STRICT",
+        "INSERT INTO owed (space, mark) VALUES (2, 'm')",
+    ] {
+        // 書き戻して閉じたものと、-wal に残ったもの
+        for checkpointed in [true, false] {
+            let temp = Temp::new();
+            drop(open(&temp));
+            let other = raw(&temp);
+            other.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, !checkpointed).unwrap();
+            other.execute_batch(&format!("PRAGMA foreign_keys = OFF; {sql}")).unwrap();
+            drop(other);
+            let before = (read(&temp, "drive.db"), read(&temp, "drive.db-wal"));
+            assert_eq!(before.1.is_empty(), checkpointed, "{sql}");
+            assert_eq!(Store::open(temp.path()).err(), Some(Error::Corrupt), "{sql}");
+            assert_eq!((read(&temp, "drive.db"), read(&temp, "drive.db-wal")), before, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_gate_that_breaks_the_rules_is_not_saved() {
+    let temp = Temp::new();
+    let store = open(&temp);
+    let (mine, family) = (store.space(Area::Mine), store.space(Area::Family));
+    let saved = gate_with_question(5);
+    mine.apply(&Change { gate: Some(&saved), ..Change::default() }).unwrap();
+    // いまの質問に、もう1つ足した形
+    let with = |no: u64, last: u64, topic: Topic| {
+        let mut gate = saved.clone();
+        let mut question = gate.questions[&Topic::DeletedHere].clone();
+        (question.no, question.topic, gate.last) = (no, topic, last);
+        gate.questions.insert(Topic::ChangedHere, question);
+        gate
+    };
+    let mut too_many = with(6, 6, Topic::ChangedHere);
+    too_many.questions.get_mut(&Topic::ChangedHere).unwrap().files = usize::MAX;
+    let mut renumbered = saved.clone();
+    renumbered.questions.get_mut(&Topic::DeletedHere).unwrap().no = 4;
+    let row = [("a".to_string(), Rng(23).row())];
+    for (what, gate) in [
+        ("キーと話題が違う", with(6, 6, Topic::DeletedThere)),
+        ("last より大きい", with(7, 6, Topic::ChangedHere)),
+        ("Gate の中で重なる", with(5, 6, Topic::ChangedHere)),
+        ("新しい質問が、出した番号", with(4, 6, Topic::ChangedHere)),
+        ("入れ替わった質問が、出した番号", renumbered),
+        ("件数が大きすぎる", too_many),
+    ] {
+        let change = Change { put: &row, gate: Some(&gate), ..Change::default() };
+        assert_eq!(mine.apply(&change), Err(Error::Gate), "{what}");
+        assert_eq!(mine.gate().unwrap(), saved, "{what}");
+        assert!(mine.rows().unwrap().is_empty(), "{what}");
+    }
+    // もう片方のフォルダで出した番号
+    for no in [3, 5] {
+        assert_eq!(family.apply(&Change { gate: Some(&gate_with_question(no)), ..Change::default() }), Err(Error::Gate));
+    }
+    assert_eq!(family.gate().unwrap(), Gate { last: 0, ..Gate::default() });
+    // 控えを空にしたあとの、古い Gate
+    mine.clear().unwrap();
+    assert_eq!(mine.apply(&Change { gate: Some(&saved), ..Change::default() }), Err(Error::Gate));
 }
 
 /// 決まりに合わない値は、その行を抜かさずに、全体をエラーにする
