@@ -793,6 +793,31 @@ test('控えから戻して失われた新しい版を見て消すと、残っ�
   }
 });
 
+test('控えから戻して送り直された版は、戻したあとの番号で、見たかを決める。見ていない版は、ほかの版を見て消しても残る', async () => {
+  const w = new World();
+  const one = w.person('one');
+  const [phone, mac, tablet] = [await w.device(one), await w.device(one), await w.device(one)];
+  const other = await w.device(w.person('two'));
+  const g = await phone.create('notes', 'private');
+  await phone.put(g, 'x', 'old');
+  await settle(phone, mac, tablet, other);
+  const saved = w.backup();
+  await tablet.put(g, 'x', 'unseen'); // mac の画面に出たことがない版。born は、mac が見る版より小さい
+  await tablet.sync();
+  w.now += MIN;
+  await phone.put(g, 'x', 'SECRET new');
+  await settle(phone, mac);
+  w.restore(saved);
+  w.now += MIN;
+  await tablet.sync();
+  await tablet.share(g, 'family'); // 「家族」にしておくと、mac の「自分だけ」のころの版は、いまの版にならない
+  await settle(tablet, other);
+  await mac.remove(g, 'x');
+  await settle(mac, tablet, other);
+  for (const d of [mac, tablet, other]) assert.deepEqual(await d.view(), { [`${g}/x`]: 'unseen' });
+  w.end();
+});
+
 test('送り直しの窓口は、家族がほかの人のまとまりを足したり、件を差し込んだりするのに使えない', async () => {
   const { w, one, phone, other, g } = await setup();
   await phone.share(g, 'private');

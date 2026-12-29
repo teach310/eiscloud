@@ -327,6 +327,48 @@ test('サーバーの側のファイルが読めないだけのときは、壊�
   w.end();
 });
 
+test('控えの側が壊れていて取り直せなかったファイルは、次の回からはじめに読み直す。取り直せるまで、控えに載せず、成功にもしない', async () => {
+  const { w, to, ids } = await scene();
+  prepare(to);
+  good(tool.backup(w.places(to), { new: true }));
+  const places = w.places(to);
+  const file = (id: string): { here: string; there: string; name: string } => {
+    const [{ name }] = w.app.db.all<{ name: string }>('SELECT name FROM files WHERE id = ?', id) as [{ name: string }];
+    return { here: join(places.files, 'whole', name), there: join(to, 'files', opener.name(name)), name };
+  };
+  const [small, big] = [file(ids[0]!), file(ids[1]!)];
+  const spoil = (path: string): void => {
+    const bytes = readFileSync(path);
+    bytes[bytes.length - 1]! ^= 1;
+    writeFileSync(path, bytes);
+  };
+  const take = (more: Parameters<typeof tool.backup>[1] = {}): BackupReport => ((w.now += 1000), tool.backup(places, { days: 99, ...more }));
+  const seen = (r: BackupReport): unknown[] => [r.ok, r.saved, r.damaged, r.unread, r.repaired, r.files];
+  const bad = (): number => tool.check({ ...places, now: w.now }).bad;
+
+  // 控えの側が壊れ、サーバーの側は読めない
+  spoil(big.there);
+  chmodSync(big.here, 0);
+  let found = take();
+  for (let i = 0; found.damaged === 0 && i < 6; i++) found = take();
+  assert.deepEqual(seen(found), [false, true, 1, 1, 0, 2]);
+  // 順番が先へ進んでも、毎回はじめに読み直す。壊れたものを載せた控えは、できない
+  for (let i = 0; i < 6; i++) assert.deepEqual([seen(take()), bad()], [[false, true, 1, 1, 0, 2], 0]);
+  // 控えの側もたまたま読めない回は、確認できるまで載せない
+  const blind = take({ lies: [{ end: opener.name(big.name), blind: true }] });
+  assert.deepEqual([blind.ok, blind.saved, blind.files], [false, true, 2]);
+  assert.deepEqual(seen(take()), [false, true, 1, 1, 0, 2]);
+  // 取り直せないものがあっても、ほかのファイルの読み直しは進む
+  spoil(small.there);
+  assert.equal(Array.from({ length: 6 }, () => take()).filter((r) => r.repaired === 1).length, 1);
+  assert.equal(opened(small.there, small.name, 'い'), 'い');
+  // 読めるようになった回に取り直す
+  chmodSync(big.here, 0o600);
+  assert.deepEqual([seen(take()), bad()], [[true, true, 0, 0, 1, 3], 0]);
+  assert.equal(opened(big.there, big.name, LONG), LONG);
+  w.end();
+});
+
 test('サーバーのデータベースが壊れていたら、控えを作らずに失敗にする', async () => {
   const { w, to } = await scene();
   prepare(to);

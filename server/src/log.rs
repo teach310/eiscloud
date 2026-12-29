@@ -2,6 +2,7 @@
 
 use std::io::Write;
 
+use crate::app::Failures;
 use crate::db::{Outside, Real};
 use crate::files::Waiting;
 
@@ -44,6 +45,12 @@ pub fn full(used: i64, limit: i64, waiting: &Waiting) {
         waiting.files,
         waiting.bytes
     ));
+}
+/// 片づけで消せなかったもの。種類と数だけを、まとめて1行にする
+pub fn expire_failed(failed: &Failures) {
+    let count: usize = failed.values().sum();
+    let kinds: Vec<String> = failed.iter().map(|(kind, n)| format!(r#""{kind}":{n}"#)).collect();
+    line(&format!(r#"{{"at":"{}","event":"expire_failed","count":{count},"kinds":{{{}}}}}"#, iso(Real.now()), kinds.join(",")));
 }
 pub fn error(kind: &str) {
     line(&format!(r#"{{"at":"{}","event":"error","kind":"{kind}"}}"#, iso(Real.now())));

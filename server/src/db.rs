@@ -3,8 +3,11 @@
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, Params, Row};
+
+use crate::log;
 
 pub const SCHEMA_VERSION: i64 = 3;
 const SCHEMA: &str = include_str!("schema.sql");
@@ -62,7 +65,20 @@ impl Outside for Real {
         getrandom::fill(out).expect("random");
     }
     fn free(&self, dir: &Path) -> i64 {
-        rustix::fs::statvfs(dir).map_or(0, |s| i64::try_from(s.f_bavail.saturating_mul(s.f_frsize)).unwrap_or(i64::MAX))
+        // 調べられない間は、受け取るたびにここを通る。ログは、調べられなくなったときに1回だけ
+        static FAILING: AtomicBool = AtomicBool::new(false);
+        match rustix::fs::statvfs(dir) {
+            Ok(s) => {
+                FAILING.store(false, Ordering::Relaxed);
+                i64::try_from(s.f_bavail.saturating_mul(s.f_frsize)).unwrap_or(i64::MAX)
+            }
+            Err(e) => {
+                if !FAILING.swap(true, Ordering::Relaxed) {
+                    log::error(&format!("free:{}", Error::from(std::io::Error::from(e)).kind()));
+                }
+                0
+            }
+        }
     }
 }
 

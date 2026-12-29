@@ -103,7 +103,10 @@ impl Server {
             return Ok(());
         }
         let disk = self.disk.clone();
-        let (gone, kept) = blocking(move || tidy(&disk, due, now)).await?;
+        let (gone, kept, failed) = blocking(move || tidy(&disk, due, now)).await?;
+        if !failed.is_empty() {
+            log::expire_failed(&failed);
+        }
         self.worker.run(Lane::Own, move |app| app.removed(&gone, &kept)).await
     }
     /// 変更を入れたあと、返事の前に、ディスクですること。now は、変更を入れた時刻
