@@ -20,6 +20,7 @@
 - `client/` の手元の記録の形（`client/src/schema.sql`）を変えたら、`store.rs` の `VERSION` を上げ、前の形から移す。OS に固有の処理は、記録の権限のほかに入れない
 - `drive/` を変える前に `docs/eisdrive.md` を読む。決まりを変えたら、同じ PR で直す
 - `drive/` の決める所は、ディスク、通信、時計、乱数に触らない。迷うものは「見えない」にし、消したことにしない。OS に固有の処理は `ports.rs` の口の後ろに置く
+- `drive-mac/` を変えたら、Mac で `cargo test -p eisdrive-mac` と `drive-mac/tests/on-image.sh` を回す（CI では回らない）。ゴミ箱の試験は、ディスクイメージの外で動かさない
 - `drive/names/` の表は、TypeScript 版でも使う。名前の決まりを変えたら `cases.json` に例を足す。使い始めたあとに変えると、端末の版によって答えが食い違う
 - `drive/` の決め方を変えたら、`DRIVE_SEEDS=20000 cargo test -p eisdrive --test random` も回す
 - `drive-disk/` は、ふつうの rename（上書き）を使わない。`.eisdrive/new/` には、自分で書いたものしか置かない（記録になければ消すため）。変えたら `docs/eisdrive.md` の「フォルダに書く」も直す
