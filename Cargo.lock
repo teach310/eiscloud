@@ -458,6 +458,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eisdrive-store"
+version = "0.1.0"
+dependencies = [
+ "eisdrive",
+ "eisdrive-disk",
+ "rusqlite",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

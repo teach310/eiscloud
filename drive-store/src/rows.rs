@@ -1,0 +1,148 @@
+//! 控えの行と、`old/` に残したもの
+
+use eisdrive::Hash;
+use eisdrive::node::{Kind, Node};
+use eisdrive::state::{Blob, Row, Rows, Spot, Stat};
+use eisdrive_disk::write::Old;
+use rusqlite::{Connection, params};
+
+use crate::codec::{read_strings, strings};
+use crate::error::{Error, Result};
+use crate::Left;
+
+pub(crate) fn hash(bytes: Vec<u8>) -> Result<Hash> {
+    bytes.try_into().map_err(|_| Error::Corrupt)
+}
+
+fn flag(v: i64) -> Result<bool> {
+    match v {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Corrupt),
+    }
+}
+
+pub(crate) fn put(db: &Connection, space: i64, id: &str, row: &Row) -> Result<()> {
+    let Row { node, blob, spot, mine, again, confirmed, sent_at, fixes } = row;
+    let kind = match node.kind {
+        Kind::Dir => 0,
+        Kind::File => 1,
+    };
+    db.prepare_cached(
+        "INSERT OR REPLACE INTO rows (space, id, kind, name, parent, place, content, past, made, mtime, exec,
+            blob_file, blob_hash, blob_size, spot_parent, spot_name, ino, size, spot_mtime, ctime, seen,
+            mine, again, confirmed, sent_at, fixes, fixes_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+            ?22, ?23, ?24, ?25, ?26, ?27)",
+    )?
+    .execute(params![
+        space,
+        id,
+        kind,
+        node.name,
+        node.parent,
+        node.place,
+        node.content,
+        strings(&node.past),
+        node.made,
+        node.mtime,
+        node.exec,
+        blob.as_ref().map(|b| &b.file),
+        blob.as_ref().map(|b| b.hash),
+        blob.as_ref().map(|b| b.size as i64),
+        spot.parent,
+        spot.name,
+        spot.stat.ino as i64,
+        spot.stat.size as i64,
+        spot.stat.mtime,
+        spot.stat.ctime,
+        spot.seen,
+        mine,
+        again,
+        confirmed,
+        sent_at,
+        fixes.0,
+        fixes.1,
+    ])?;
+    Ok(())
+}
+
+pub(crate) fn remove(db: &Connection, space: i64, id: &str) -> Result<()> {
+    db.prepare_cached("DELETE FROM rows WHERE space = ? AND id = ?")?.execute(params![space, id])?;
+    Ok(())
+}
+
+pub(crate) fn read(db: &Connection, space: i64) -> Result<Rows> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id, kind, name, parent, place, content, past, made, mtime, exec, blob_file, blob_hash, blob_size,
+            spot_parent, spot_name, ino, size, spot_mtime, ctime, seen, mine, again, confirmed, sent_at, fixes, fixes_at
+         FROM rows WHERE space = ?",
+    )?;
+    let mut found = stmt.query([space])?;
+    let mut out = Rows::new();
+    while let Some(r) = found.next()? {
+        let kind = match r.get::<_, i64>(1)? {
+            0 => Kind::Dir,
+            1 => Kind::File,
+            _ => return Err(Error::Corrupt),
+        };
+        let node = Node {
+            kind,
+            name: r.get(2)?,
+            parent: r.get(3)?,
+            place: r.get(4)?,
+            content: r.get(5)?,
+            past: read_strings(&r.get::<_, Vec<u8>>(6)?)?,
+            made: r.get(7)?,
+            mtime: r.get(8)?,
+            exec: flag(r.get(9)?)?,
+        };
+        let blob = match (r.get::<_, Option<String>>(10)?, r.get::<_, Option<Vec<u8>>>(11)?, r.get::<_, Option<i64>>(12)?) {
+            (Some(file), Some(sum), Some(size)) => Some(Blob { file, hash: hash(sum)?, size: size as u64 }),
+            (None, None, None) => None,
+            _ => return Err(Error::Corrupt),
+        };
+        let stat = Stat { ino: r.get::<_, i64>(15)? as u64, size: r.get::<_, i64>(16)? as u64, mtime: r.get(17)?, ctime: r.get(18)? };
+        let row = Row {
+            node,
+            blob,
+            spot: Spot { parent: r.get(13)?, name: r.get(14)?, stat, seen: r.get(19)? },
+            mine: flag(r.get(20)?)?,
+            again: flag(r.get(21)?)?,
+            confirmed: flag(r.get(22)?)?,
+            sent_at: r.get(23)?,
+            fixes: (r.get(24)?, r.get(25)?),
+        };
+        out.insert(r.get(0)?, row);
+    }
+    Ok(out)
+}
+
+pub(crate) fn put_old(db: &Connection, space: i64, left: &Left) -> Result<()> {
+    let Left { old, id, at } = left;
+    db.prepare_cached("INSERT OR REPLACE INTO olds (space, name, hash, ino, size, mtime, ctime, id, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")?
+        .execute(params![
+            space,
+            old.name,
+            old.hash,
+            old.stat.ino as i64,
+            old.stat.size as i64,
+            old.stat.mtime,
+            old.stat.ctime,
+            id,
+            at
+        ])?;
+    Ok(())
+}
+
+pub(crate) fn olds(db: &Connection, space: i64) -> Result<Vec<Left>> {
+    let mut stmt = db.prepare_cached("SELECT name, hash, ino, size, mtime, ctime, id, at FROM olds WHERE space = ? ORDER BY at, name")?;
+    let mut found = stmt.query([space])?;
+    let mut out = Vec::new();
+    while let Some(r) = found.next()? {
+        let stat = Stat { ino: r.get::<_, i64>(2)? as u64, size: r.get::<_, i64>(3)? as u64, mtime: r.get(4)?, ctime: r.get(5)? };
+        let old = Old { name: r.get(0)?, hash: r.get::<_, Option<Vec<u8>>>(1)?.map(hash).transpose()?, stat };
+        out.push(Left { old, id: r.get(6)?, at: r.get(7)? });
+    }
+    Ok(out)
+}
