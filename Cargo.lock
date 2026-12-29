@@ -439,6 +439,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "eisdrive-link"
+version = "0.1.0"
+dependencies = [
+ "eiscloud",
+ "eiscloud-client",
+ "eisdrive",
+ "eisdrive-store",
+ "eisdrive-sync",
+ "tokio",
+]
+
+[[package]]
 name = "eisdrive-mac"
 version = "0.1.0"
 dependencies = [
