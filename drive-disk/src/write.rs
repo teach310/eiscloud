@@ -7,17 +7,19 @@
 //!
 //! 途中で落ちたら、次に開いたときに [`Writer::recover`] が、残った記録を見て続きを決める。
 //!
-//! 何も消さない：`.eisdrive/` の外から出る道は、ゴミ箱だけ。`new/` にあるのは、いつも自分で書いたものだけで、
+//! 何も消さない：本人のものがフォルダから出る道は、ゴミ箱だけ。`new/` にあるのは、いつも自分で書いたものだけで、
 //! 本人のものが出てくるかもしれない入れ替えは `old/` でする。
 
-use crate::local::own;
+use crate::local::{OWN, own};
 use eisdrive::Hash;
+use eisdrive::name::key;
 use eisdrive::plan::Before;
 use eisdrive::ports::{Bin, Disk, Part};
 use eisdrive::state::{Sort, Stat};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `old/` のものを片づけるまで待つ時間（ミリ秒）
 pub const KEEP_OLD: i64 = 600_000;
@@ -47,6 +49,27 @@ pub enum Step {
         from: PathBuf,
         to: PathBuf,
         before: Before,
+    },
+    /// 互いの場所へ動く2つの入れ替え。`from` のものが `to` へ、`to` のもの（`other`）が `from` へ
+    Swap {
+        from: PathBuf,
+        to: PathBuf,
+        before: Before,
+        other: Before,
+        other_note: String,
+    },
+    /// 実行の印だけを変える
+    Mode {
+        to: PathBuf,
+        exec: bool,
+        before: Before,
+    },
+    /// `old/` の `name` を、別の名前でフォルダに戻す
+    Restore {
+        name: String,
+        ino: u64,
+        hash: Option<Hash>,
+        to: PathBuf,
     },
     MakeDir {
         to: PathBuf,
@@ -98,6 +121,21 @@ pub struct Did {
     pub old: Option<Old>,
     /// ゴミ箱の中の場所
     pub trashed: Option<PathBuf>,
+    /// 入れ替えで、一緒に動いたもう1つ（[`Step::Swap`] の `from` に来たもの）
+    pub other: Option<Other>,
+}
+
+impl Did {
+    fn new(no: u64, stat: Option<Stat>) -> Did {
+        Did { no, stat, changed: false, old: None, trashed: None, other: None }
+    }
+}
+
+/// 入れ替えのもう1つ。`stat` と `changed` は [`Did`] と同じ
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Other {
+    pub stat: Option<Stat>,
+    pub changed: bool,
 }
 
 /// しなかったが、`.eisdrive/old/` に本人のものかもしれないものが残った
@@ -126,6 +164,97 @@ pub enum Next {
     Redecide(Option<Old>),
 }
 
+/// 開き直した結果
+#[derive(Debug, Default)]
+pub struct Recovered {
+    /// 残っていた記録ごとの行き先。古い順
+    pub next: Vec<(u64, Record, Next)>,
+    /// エラーになって、行き先を決められなかった記録。残っているので、次の開き直しでもう一度試す
+    pub failed: Vec<(u64, Record, io::Error)>,
+    /// `new/` を片づけるときの、はじめのエラー
+    pub cleanup: Option<io::Error>,
+}
+
+/// まとめてする名前の変更の1つ
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Shift {
+    /// 呼ぶ側の覚え書き（[`Record::note`]）
+    pub note: String,
+    /// いまの道
+    pub from: PathBuf,
+    /// 全部を動かし終わったあとの道。一緒に動くフォルダの中なら、そのフォルダの新しい道から書く
+    pub to: PathBuf,
+    pub before: Before,
+}
+
+/// まとめてする名前の変更。[`Writer::next_move`] で、1手ずつ進める
+#[derive(Debug)]
+pub struct Moves {
+    list: Vec<Shift>,
+    /// いまの道
+    at: Vec<PathBuf>,
+    pending: Vec<bool>,
+    stuck: Vec<usize>,
+}
+
+impl Moves {
+    /// 行き先は、大文字小文字をそろえても、重ならないこと
+    pub fn new(list: Vec<Shift>) -> Moves {
+        let at = list.iter().map(|s| s.from.clone()).collect();
+        Moves { pending: vec![true; list.len()], at, list, stuck: Vec::new() }
+    }
+    /// しなかった、できなかったもの（`list` の番号）。見直して決め直す
+    pub fn stuck(&self) -> &[usize] {
+        &self.stuck
+    }
+    /// いまの道。入れ替えで、行き先でない所へ出たままのものもある
+    pub fn at(&self, item: usize) -> &Path {
+        &self.at[item]
+    }
+    /// 行き先の、いまの道。行き先のフォルダが一緒に動くものなら、そのフォルダがいまある所の中で、その番号も返す
+    fn dest(&self, item: usize) -> (PathBuf, Option<usize>) {
+        let to = &self.list[item].to;
+        let (Some(up), Some(name)) = (to.parent(), to.file_name()) else { return (to.clone(), None) };
+        // いちばん深いものから
+        let moved = self.list.iter().enumerate().filter(|(_, s)| up.starts_with(&s.to)).max_by_key(|(_, s)| s.to.components().count());
+        match moved {
+            Some((i, s)) => (join(&self.at[i], up.strip_prefix(&s.to).expect("いま見た")).join(name), Some(i)),
+            None => (to.clone(), None),
+        }
+    }
+    /// `a` が `b` に移った（`swapped` なら、`b` も `a` に）。中にあるものの道も変わる
+    fn moved(&mut self, a: &Path, b: &Path, swapped: bool) {
+        for at in &mut self.at {
+            if let Ok(rest) = at.strip_prefix(a) {
+                *at = join(b, rest);
+            } else if swapped && let Ok(rest) = at.strip_prefix(b) {
+                *at = join(a, rest);
+            }
+        }
+    }
+    fn give_up(&mut self, item: usize) {
+        if std::mem::take(&mut self.pending[item]) {
+            self.stuck.push(item);
+        }
+    }
+}
+
+/// [`Writer::next_move`] の1手
+#[derive(Debug)]
+pub struct Turn {
+    /// この手に関わったもの（`list` の番号）。入れ替えは2つで、順は [`Step::Swap`] の `from`、`other`
+    pub items: Vec<usize>,
+    pub outcome: Outcome,
+}
+
+/// `.eisdrive/id` を書いた結果
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Marked {
+    Written,
+    /// ほかの端末のフォルダか、分からない形の `.eisdrive/` がある。何も触っていない。番号が読めれば入る
+    Other(Option<u64>),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Swept {
     /// まだ10分たっていない
@@ -145,6 +274,28 @@ pub struct Writer<'a, D: Disk, J: Journal, B: Bin> {
 
 /// 替えた結果。しなかったときは、`old/` に残ったもの
 type Swapped = Result<Did, Option<Old>>;
+
+/// 空の `rest` を足して、終わりに `/` が付かないように
+fn join(path: &Path, rest: &Path) -> PathBuf {
+    if rest.as_os_str().is_empty() { path.into() } else { path.join(rest) }
+}
+
+/// `waits[i]` は、`i` が空くのを待っている相手。輪があれば、その中の隣り合う2つ。
+/// 輪でない待ち（行き先に、動けないものがある）は、入れ替えない
+fn ring(waits: &[Option<usize>]) -> Option<(usize, usize)> {
+    (0..waits.len()).find_map(|start| {
+        let mut seen = vec![false; waits.len()];
+        let mut i = start;
+        loop {
+            seen[i] = true;
+            let j = waits[i]?;
+            if seen[j] {
+                return Some((i, j));
+            }
+            i = j;
+        }
+    })
+}
 
 fn parent(path: &Path) -> &Path {
     path.parent().unwrap_or(Path::new(""))
@@ -172,19 +323,13 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
     pub fn stage(&mut self, from: &mut dyn Read, want: Hash, mtime: i64, exec: bool) -> io::Result<Staged> {
         let name = random()?;
         let path = own(Part::New, &name);
-        let written = self.disk.create(&path, from, mtime, exec);
-        match written {
-            Ok((hash, stat)) if hash == want => Ok(Staged { name, hash, stat, exec }),
-            Ok(_) => {
-                self.disk.discard(Part::New, &name)?;
-                Err(io::Error::new(io::ErrorKind::InvalidData, "受け取った中身が違う"))
-            }
-            Err(e) => {
-                // 名前は使い回さないので、残っていれば自分の書きかけ
-                let _ = self.disk.discard(Part::New, &name);
-                Err(e)
-            }
+        // 作れなかった、書けなかったときの片づけは、`create` が自分で作ったと分かる所でする
+        let (hash, stat) = self.disk.create(&path, from, mtime, exec)?;
+        if hash == want {
+            return Ok(Staged { name, hash, stat, exec });
         }
+        self.disk.discard(Part::New, &name)?;
+        Err(io::Error::new(io::ErrorKind::InvalidData, "受け取った中身が違う"))
     }
 
     /// 本人のフォルダの書き切り。もう本人がなくしたか替えたフォルダは、そのままにする
@@ -274,7 +419,7 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
             Ok(stat) => {
                 self.flush(parent(to))?;
                 self.disk.sync(parent(&from))?;
-                Ok(Some(Did { no, stat: Some(stat), changed: false, old: None, trashed: None }))
+                Ok(Some(Did::new(no, Some(stat))))
             }
             Err(e) if moved_away(&e) => self.drop_ours(Part::New, file).map(|_| None),
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
@@ -364,7 +509,7 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         self.flush(parent(to))?;
         self.disk.sync(parent(&spare))?;
         let old = Old { name: file.name.clone(), hash, stat };
-        Ok(Ok(Did { no, stat: placed, changed, old: Some(old), trashed: None }))
+        Ok(Ok(Did { changed, old: Some(old), ..Did::new(no, placed) }))
     }
 
     /// 名前を変える、動かす
@@ -394,38 +539,257 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
     fn arrived(&mut self, no: u64, from: &Path, to: &Path, before: &Before) -> io::Result<Did> {
         self.flush(parent(to))?;
         self.flush(parent(from))?;
-        // 動かしたあとに本人が消したら、姿はない。動かしたことは伝える（次の見直しで、消したと分かる）
-        let Some((sort, stat)) = self.look(to)? else { return Ok(Did { no, stat: None, changed: false, old: None, trashed: None }) };
+        let (stat, changed) = self.settled(to, before)?;
+        Ok(Did { changed, ..Did::new(no, stat) })
+    }
+
+    /// 動かしたものの、いまの姿と、あるはずのものと違うか。
+    /// 動かしたあとに本人が消したら、姿はない。動かしたことは伝える（次の見直しで、消したと分かる）
+    fn settled(&self, path: &Path, before: &Before) -> io::Result<(Option<Stat>, bool)> {
+        let Some((sort, stat)) = self.look(path)? else { return Ok((None, false)) };
         let changed = match (sort, before.hash) {
             (Sort::Dir, None) => stat.ino != before.stat.ino,
-            (Sort::File, Some(want)) => !same_but_ctime(stat, before.stat) || self.content(to)?.is_none_or(|(got, _)| got != want),
+            (Sort::File, Some(want)) => !same_but_ctime(stat, before.stat) || self.content(path)?.is_none_or(|(got, _)| got != want),
             (_, Some(_)) => true,
             (_, None) => !same_but_ctime(stat, before.stat),
         };
-        Ok(Did { no, stat: Some(stat), changed, old: None, trashed: None })
+        Ok((Some(stat), changed))
     }
 
-    pub fn make_dir(&mut self, note: &str, to: &Path) -> io::Result<Outcome> {
-        let no = self.record(note, Step::MakeDir { to: to.into() })?;
-        match self.disk.make_dir(to) {
-            Ok(stat) => Ok(Outcome::Done(Did { no, stat: Some(stat), changed: false, old: None, trashed: None })),
+    /// まとめてする名前の変更の、次の1手。行き先が空いたものから動かし、互いに待つ輪は、2つを入れ替えてほどく。
+    /// 仮の名前は使わない。返った手は、呼ぶ側が控えを進めて [`Writer::finish`] してから、次を呼ぶ。
+    /// もうできることがなければ None で、残りは [`Moves::stuck`]
+    pub fn next_move(&mut self, moves: &mut Moves) -> io::Result<Option<Turn>> {
+        // 行き先をふさいでいる相手。動かせるものがないときに、輪を探す
+        let mut waits: Vec<Option<usize>> = vec![None; moves.list.len()];
+        for i in 0..moves.list.len() {
+            if !moves.pending[i] {
+                continue;
+            }
+            let (from, (to, under), before) = (moves.at[i].clone(), moves.dest(i), moves.list[i].before);
+            if from == to {
+                moves.pending[i] = false;
+                continue;
+            }
+            // 一緒に動くはずのフォルダが、本人に替えられていたら、その道にある別のものの中へは入れない
+            if let Some(k) = under
+                && !self.look(&moves.at[k])?.is_some_and(|(_, s)| s.ino == moves.list[k].before.stat.ino)
+            {
+                moves.give_up(i);
+                continue;
+            }
+            // 自分の中へは、まだ動かせない
+            if to.starts_with(&from) {
+                continue;
+            }
+            let there = self.look(&to)?;
+            // 大文字小文字だけの変更は、区別しないディスクでは、行き先に自分がいる
+            if let Some((_, found)) = there
+                && (found.ino != before.stat.ino || self.listed(&to)?)
+            {
+                waits[i] = self.partner(moves, i, &to, found.ino);
+                continue;
+            }
+            let note = moves.list[i].note.clone();
+            let outcome = self.rename(&note, &from, &to, before)?;
+            match &outcome {
+                Outcome::Done(did) => {
+                    moves.pending[i] = false;
+                    moves.moved(&from, &to, false);
+                    // ctime が進むので、あとで中のものを比べるときのために、取り直す
+                    if let Some(stat) = did.stat.filter(|_| !did.changed) {
+                        moves.list[i].before.stat = stat;
+                    }
+                }
+                Outcome::Differs(_) => moves.give_up(i),
+            }
+            return Ok(Some(Turn { items: vec![i], outcome }));
+        }
+        if let Some((i, j)) = ring(&waits) {
+            return self.swap_pair(moves, i, j).map(Some);
+        }
+        (0..moves.list.len()).for_each(|i| moves.give_up(i));
+        Ok(None)
+    }
+
+    /// `to` をふさいでいるのが、これから動くもので、入れ替えられれば、その番号
+    fn partner(&self, moves: &Moves, item: usize, to: &Path, ino: u64) -> Option<usize> {
+        let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(key);
+        let from = &moves.at[item];
+        (0..moves.list.len()).find(|&j| {
+            let at = &moves.at[j];
+            j != item
+                && moves.pending[j]
+                && moves.list[j].before.stat.ino == ino
+                // 同じ番号（ハードリンク）どうしの入れ替えは、何も起きない
+                && moves.list[item].before.stat.ino != ino
+                && at.parent() == to.parent()
+                && name(at) == name(to)
+                && !at.starts_with(from)
+                && !from.starts_with(at)
+        })
+    }
+
+    fn swap_pair(&mut self, moves: &mut Moves, i: usize, j: usize) -> io::Result<Turn> {
+        let (from, to) = (moves.at[i].clone(), moves.at[j].clone());
+        let (before, other) = (moves.list[i].before, moves.list[j].before);
+        let step = Step::Swap { from: from.clone(), to: to.clone(), before, other, other_note: moves.list[j].note.clone() };
+        let note = moves.list[i].note.clone();
+        let no = self.record(&note, step)?;
+        let outcome = match self.trade(no, &from, &to, &before, &other)? {
+            None => {
+                moves.give_up(i);
+                moves.give_up(j);
+                self.differs(no, None)?
+            }
+            Some(did) => {
+                moves.moved(&from, &to, true);
+                // `i` が行き先の字のままでなければ、次の手で、名前の大文字小文字を直す
+                if let Some(stat) = did.stat.filter(|_| !did.changed) {
+                    moves.list[i].before.stat = stat;
+                } else {
+                    moves.give_up(i);
+                }
+                match did.other {
+                    Some(Other { stat: Some(stat), changed: false }) => moves.list[j].before.stat = stat,
+                    _ => moves.give_up(j),
+                }
+                for n in [i, j] {
+                    if moves.at[n] == moves.dest(n).0 {
+                        moves.pending[n] = false;
+                    }
+                }
+                Outcome::Done(did)
+            }
+        };
+        Ok(Turn { items: vec![i, j], outcome })
+    }
+
+    /// 両方が控えのとおりなら、入れ替える
+    fn trade(&mut self, no: u64, from: &Path, to: &Path, before: &Before, other: &Before) -> io::Result<Option<Did>> {
+        if !self.matches(from, before)? || !self.matches(to, other)? {
+            return Ok(None);
+        }
+        match self.disk.exchange(from, to) {
+            Ok(()) => self.traded(no, from, to, before, other).map(Some),
+            Err(e) if moved_away(&e) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                self.finish(no)?;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn traded(&mut self, no: u64, from: &Path, to: &Path, before: &Before, other: &Before) -> io::Result<Did> {
+        self.flush(parent(to))?;
+        self.flush(parent(from))?;
+        let (stat, changed) = self.settled(to, before)?;
+        let (other_stat, other_changed) = self.settled(from, other)?;
+        Ok(Did { changed, other: Some(Other { stat: other_stat, changed: other_changed }), ..Did::new(no, stat) })
+    }
+
+    /// 実行の印だけを変える
+    pub fn set_mode(&mut self, note: &str, to: &Path, exec: bool, before: Before) -> io::Result<Outcome> {
+        let no = self.record(note, Step::Mode { to: to.into(), exec, before })?;
+        let Some(hash) = before.hash else { return self.differs(no, None) };
+        match self.disk.set_exec(to, before.stat.ino, hash, exec) {
+            Ok(Some(stat)) => Ok(Outcome::Done(Did::new(no, Some(stat)))),
+            Ok(None) => self.differs(no, None),
             Err(e) if moved_away(&e) => self.differs(no, None),
             Err(e) => Err(e),
         }
     }
 
-    /// いま `path` の中にある全部。読めない所があれば false
-    fn collect(&self, path: &Path, out: &mut BTreeMap<PathBuf, (Sort, Stat)>) -> io::Result<bool> {
-        let Some(found) = self.disk.stat(path)? else { return Ok(false) };
-        out.insert(path.into(), found);
-        if found.0 != Sort::Dir {
-            return Ok(true);
+    /// `old/` に残った本人の直しを、`to` の名前でフォルダに戻す。行き先に何かあれば、戻さずに `old/` に残す
+    pub fn restore(&mut self, note: &str, old: &Old, to: &Path) -> io::Result<Outcome> {
+        let step = Step::Restore { name: old.name.clone(), ino: old.stat.ino, hash: old.hash, to: to.into() };
+        let no = self.record(note, step)?;
+        match self.bring_back(no, &old.name, old.stat.ino, old.hash, to)? {
+            Some(did) => Ok(Outcome::Done(did)),
+            None => self.differs(no, None),
         }
-        let Some(names) = self.disk.list(path)? else { return Ok(false) };
-        for name in names {
-            if !self.collect(&path.join(name), out)? {
-                return Ok(false);
+    }
+
+    fn bring_back(&mut self, no: u64, name: &str, ino: u64, hash: Option<Hash>, to: &Path) -> io::Result<Option<Did>> {
+        let from = own(Part::Old, name);
+        if !self.disk.stat(&from)?.is_some_and(|(_, s)| s.ino == ino) {
+            return Ok(None);
+        }
+        match self.disk.place(&from, to) {
+            Ok(_) => self.brought(no, ino, hash, to).map(Some),
+            Err(e) if moved_away(&e) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                self.finish(no)?;
+                Err(e)
             }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn brought(&mut self, no: u64, ino: u64, hash: Option<Hash>, to: &Path) -> io::Result<Did> {
+        self.flush(parent(to))?;
+        self.disk.sync(&Path::new(OWN).join("old"))?;
+        let found = self.look(to)?;
+        let changed = match found {
+            Some((Sort::File, s)) => s.ino != ino || self.content(to)?.map(|(got, _)| got) != hash,
+            Some((_, s)) => s.ino != ino || hash.is_some(),
+            None => false,
+        };
+        Ok(Did { changed, ..Did::new(no, found.map(|(_, s)| s)) })
+    }
+
+    /// `.eisdrive/id` に「この端末の番号 控えを進めた回数」を書く。はじめのフォルダなら `.eisdrive/` を作る。
+    /// ほかの端末の印か、印が分からないのに中身がある `.eisdrive/` には、触らない
+    pub fn mark(&mut self, device: u64, count: u64) -> io::Result<Marked> {
+        let dir = Path::new(OWN);
+        if let Some((sort, _)) = self.disk.stat(dir)? {
+            if sort != Sort::Dir {
+                return Ok(Marked::Other(None));
+            }
+            if self.disk.stat(&dir.join("id"))?.is_some() {
+                match self.disk.root()?.mark {
+                    Some((found, _)) if found == device => {}
+                    found => return Ok(Marked::Other(found.map(|(d, _)| d))),
+                }
+            } else {
+                // 印がないのは、作っている途中で落ちたときだけのはず。そのときは、`old/` に何もない
+                let old = dir.join("old");
+                if self.disk.stat(&old)?.is_some() && !self.disk.list(&old)?.is_some_and(|names| names.is_empty()) {
+                    return Ok(Marked::Other(None));
+                }
+            }
+        }
+        if self.disk.stat(&dir.join("new"))?.is_none() || self.disk.stat(&dir.join("old"))?.is_none() {
+            self.disk.prepare()?;
+        }
+        let name = random()?;
+        let path = own(Part::New, &name);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        self.disk.create(&path, &mut format!("{device} {count}\n").as_bytes(), now, false)?;
+        self.disk.put_mark(&path)?;
+        Ok(Marked::Written)
+    }
+
+    pub fn make_dir(&mut self, note: &str, to: &Path) -> io::Result<Outcome> {
+        let no = self.record(note, Step::MakeDir { to: to.into() })?;
+        match self.disk.make_dir(to) {
+            Ok(stat) => Ok(Outcome::Done(Did::new(no, Some(stat)))),
+            Err(e) if moved_away(&e) => self.differs(no, None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// いま `path` の中にある全部。読めない所があれば false。深くても落ちないように、再帰しない
+    fn collect(&self, path: &Path, out: &mut BTreeMap<PathBuf, (Sort, Stat)>) -> io::Result<bool> {
+        let mut left = vec![path.to_path_buf()];
+        while let Some(path) = left.pop() {
+            let Some(found) = self.disk.stat(&path)? else { return Ok(false) };
+            if found.0 == Sort::Dir {
+                let Some(names) = self.disk.list(&path)? else { return Ok(false) };
+                left.extend(names.iter().rev().map(|name| path.join(name)));
+            }
+            out.insert(path, found);
         }
         Ok(true)
     }
@@ -469,7 +833,7 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         match self.bin.put(&full) {
             Ok(at) => {
                 self.flush(parent(path))?;
-                Ok(Outcome::Done(Did { no, stat: None, changed: false, old: None, trashed: Some(at) }))
+                Ok(Outcome::Done(Did { trashed: Some(at), ..Did::new(no, None) }))
             }
             Err(e) => {
                 if self.disk.stat(path)?.is_some() {
@@ -499,39 +863,86 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
     }
 
     /// 開き直したときに、いちばん先に呼ぶ。残った記録ごとに、続けるか、戻すか、決め直すかを返す。
-    /// 記録にない `new/` のものは消す。`old/` のものは、記録になくても消さない
-    pub fn recover(&mut self) -> io::Result<Vec<(u64, Record, Next)>> {
-        let mut out = Vec::new();
+    /// 1つでエラーになっても、残りに進む。記録にも、エラーになった記録にも使わない `new/` のものは消す。
+    /// `old/` のものは、記録になくても消さない
+    pub fn recover(&mut self) -> io::Result<Recovered> {
+        let mut out = Recovered::default();
         for (no, record) in self.journal.open()? {
-            let next = match &record.step {
-                Step::Place { file, to } => self.recover_place(no, file, to)?,
-                Step::Replace { file, to, before } => self.recover_replace(no, file, to, before)?,
-                Step::Move { from, to, before } => self.recover_move(no, from, to, before)?,
-                Step::MakeDir { to } => match self.disk.stat(to) {
-                    Ok(Some((Sort::Dir, stat))) => Next::Done(Did { no, stat: Some(stat), changed: false, old: None, trashed: None }),
-                    Ok(_) => Next::Redecide(None),
-                    Err(e) if moved_away(&e) => Next::Redecide(None),
-                    Err(e) => return Err(e),
-                },
-                // 残っていれば、勝手には移さない。見直して、もう一度決める
-                Step::Trash { path, .. } => match self.disk.stat(path) {
-                    Ok(None) => Next::Done(Did { no, stat: None, changed: false, old: None, trashed: None }),
-                    Ok(Some(_)) => Next::Redecide(None),
-                    Err(e) if moved_away(&e) => Next::Redecide(None),
-                    Err(e) => return Err(e),
-                },
-            };
-            out.push((no, record, next));
-        }
-        // ここまで来た記録の書きかけは、置いたか、片づけたか、もう使わない
-        if let Some(names) = self.disk.list(&Path::new(crate::local::OWN).join("new"))? {
-            for name in names.iter().filter_map(|n| n.to_str()) {
-                if self.disk.stat(&own(Part::New, name))?.is_some_and(|(sort, _)| sort == Sort::File) {
-                    self.disk.discard(Part::New, name)?;
-                }
+            match self.resume(no, &record) {
+                Ok(next) => out.next.push((no, record, next)),
+                Err(e) => out.failed.push((no, record, e)),
             }
         }
+        let used: Vec<&str> = out
+            .failed
+            .iter()
+            .filter_map(|(_, record, _)| match &record.step {
+                Step::Place { file, .. } | Step::Replace { file, .. } => Some(file.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        // ここまで来た記録の書きかけは、置いたか、片づけたか、もう使わない
+        out.cleanup = self.clean(&used).err();
         Ok(out)
+    }
+
+    /// `new/` のうち、`used` でないファイルを消す。1つで失敗しても、残りに進む
+    fn clean(&self, used: &[&str]) -> io::Result<()> {
+        let Some(names) = self.disk.list(&Path::new(OWN).join("new"))? else { return Ok(()) };
+        let mut first = Ok(());
+        for name in names.iter().filter_map(|n| n.to_str()).filter(|n| !used.contains(n)) {
+            let done = self.disk.stat(&own(Part::New, name)).and_then(|found| match found {
+                Some((Sort::File, _)) => self.disk.discard(Part::New, name),
+                _ => Ok(()),
+            });
+            first = first.and(done);
+        }
+        first
+    }
+
+    fn resume(&mut self, no: u64, record: &Record) -> io::Result<Next> {
+        Ok(match &record.step {
+            Step::Place { file, to } => self.recover_place(no, file, to)?,
+            Step::Replace { file, to, before } => self.recover_replace(no, file, to, before)?,
+            Step::Move { from, to, before } => self.recover_move(no, from, to, before)?,
+            Step::Swap { from, to, before, other, .. } => self.recover_swap(no, from, to, before, other)?,
+            // 変わっていたかは、次の見直しで分かる。勝手には変え直さない
+            Step::Mode { .. } => Next::Redecide(None),
+            Step::Restore { name, ino, hash, to } => self.recover_restore(no, name, *ino, *hash, to)?,
+            Step::MakeDir { to } => match self.disk.stat(to) {
+                Ok(Some((Sort::Dir, stat))) => Next::Done(Did::new(no, Some(stat))),
+                Ok(_) => Next::Redecide(None),
+                Err(e) if moved_away(&e) => Next::Redecide(None),
+                Err(e) => return Err(e),
+            },
+            // 残っていれば、勝手には移さない。見直して、もう一度決める
+            Step::Trash { path, .. } => match self.disk.stat(path) {
+                Ok(None) => Next::Done(Did::new(no, None)),
+                Ok(Some(_)) => Next::Redecide(None),
+                Err(e) if moved_away(&e) => Next::Redecide(None),
+                Err(e) => return Err(e),
+            },
+        })
+    }
+
+    /// 入れ替えが済んだかは、番号で見る
+    fn recover_swap(&mut self, no: u64, from: &Path, to: &Path, before: &Before, other: &Before) -> io::Result<Next> {
+        let is = |path: &Path, of: &Before| Ok::<_, io::Error>(self.look(path)?.is_some_and(|(_, s)| s.ino == of.stat.ino));
+        // 片方を、そのあと本人が替えていても、もう片方が移っていれば、入れ替えは済んでいる
+        if is(to, before)? || is(from, other)? {
+            return Ok(Next::Done(self.traded(no, from, to, before, other)?));
+        }
+        Ok(self.trade(no, from, to, before, other)?.map_or(Next::Redecide(None), Next::Done))
+    }
+
+    fn recover_restore(&mut self, no: u64, name: &str, ino: u64, hash: Option<Hash>, to: &Path) -> io::Result<Next> {
+        if self.look(to)?.is_some_and(|(_, s)| s.ino == ino) {
+            return Ok(Next::Done(self.brought(no, ino, hash, to)?));
+        }
+        Ok(match self.bring_back(no, name, ino, hash, to)? {
+            Some(did) => Next::Done(did),
+            None => Next::Redecide(self.kept(name)?),
+        })
     }
 
     /// 行き先の道を見る。途中がリンクなどに替わっていれば、ないことにする
@@ -560,7 +971,7 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
 
     fn recover_place(&mut self, no: u64, file: &Staged, to: &Path) -> io::Result<Next> {
         if let Some((_, stat)) = self.look(to)?.filter(|(_, s)| s.ino == file.stat.ino) {
-            return Ok(Next::Done(Did { no, stat: Some(stat), changed: false, old: None, trashed: None }));
+            return Ok(Next::Done(Did::new(no, Some(stat))));
         }
         if !self.ready(&own(Part::New, &file.name), file)? {
             return Ok(Next::Redecide(None));
@@ -591,7 +1002,7 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
             None => {
                 if !self.ready(&fresh, file)? {
                     return Ok(match placed {
-                        Some((_, stat)) => Next::Done(Did { no, stat: Some(stat), changed: false, old: None, trashed: None }),
+                        Some((_, stat)) => Next::Done(Did::new(no, Some(stat))),
                         None => Next::Redecide(None),
                     });
                 }

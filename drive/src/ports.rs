@@ -16,7 +16,7 @@ pub enum Part {
     Old,
 }
 
-/// そろえるフォルダ。`.eisdrive/` の外のものを消す口は、ない。
+/// そろえるフォルダ。`.eisdrive/` の外のものを消す口は、ない。上書きする口は、印の [`Disk::put_mark`] だけ。
 /// 道は、そろえるフォルダからの相対だけ。`..`、絶対の道、途中がリンクや別のディスクの道は、断る
 pub trait Disk {
     fn root(&self) -> io::Result<Root>;
@@ -29,10 +29,21 @@ pub trait Disk {
     fn scan(&self) -> io::Result<Scan>;
     /// 読む前とあとで姿が違えば None
     fn hash(&self, path: &Path) -> io::Result<Option<(Hash, Stat)>>;
-    /// `.eisdrive/` の中に、新しいファイルを作って `from` を書き、更新時刻と実行の印を付けて、書き切る。もうあれば失敗する
+    /// `.eisdrive/` と、その中の置き場を作る。あれば、そのまま使う
+    fn prepare(&self) -> io::Result<()>;
+    /// `.eisdrive/new` に書き終えた `new` を、印（`.eisdrive/id`）に付け替えて書き切る。前の印は上書きする。
+    /// 上書きするのは、この印だけ
+    fn put_mark(&self, new: &Path) -> io::Result<()>;
+    /// `.eisdrive/` の中に、新しいファイルを作って `from` を書き、更新時刻と実行の印を付けて、書き切る。もうあれば失敗する。
+    /// 本人だけが読める権限で作る。途中で失敗したら、作ったファイルは消す
     fn create(&self, new: &Path, from: &mut dyn io::Read, mtime: i64, exec: bool) -> io::Result<(Hash, Stat)>;
     /// `new` の権限を `like` に合わせる（実行の印は `exec`）。替えたときに、本人が狭めた権限を広げない
     fn keep_mode(&self, new: &Path, like: &Path, exec: bool) -> io::Result<()>;
+    /// ふつうのファイルを開き、番号と中身が同じなら、開いたファイルに対して実行の印を変えて、書き切る。
+    /// 違えば、何も変えずに None
+    fn set_exec(&self, path: &Path, ino: u64, hash: Hash, exec: bool) -> io::Result<Option<Stat>>;
+    /// 本人のもの2つを入れ替える。片方がもう片方の中にあれば、できない
+    fn exchange(&self, a: &Path, b: &Path) -> io::Result<()>;
     /// フォルダを1つ作る。もうあれば失敗する
     fn make_dir(&self, path: &Path) -> io::Result<Stat>;
     /// `.eisdrive/` の中の1つを消す。フォルダは消さない

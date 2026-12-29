@@ -4,9 +4,10 @@
 //! 途中がリンクか、別のディスクなら、そこで止まる。開いたままにしないのは、フォルダがほかへ移されたあとに、
 //! 移った先へ書かないため。
 //!
-//! 付け替えは、「あれば失敗する」ものと「2つを入れ替える」ものだけを使う。ふつうの rename（上書き）は使わない。
-//! 使えないディスクでは、代わりのことをせずに [`io::ErrorKind::Unsupported`] を返す。
+//! 付け替えは、「あれば失敗する」ものと「2つを入れ替える」ものだけを使う。ふつうの rename（上書き）は、
+//! 印の `.eisdrive/id` だけに使う。使えないディスクでは、代わりのことをせずに [`io::ErrorKind::Unsupported`] を返す。
 
+use crate::file_hash::FileHash;
 use eisdrive::Hash;
 use eisdrive::gate::Root;
 use eisdrive::name::{ignored, key};
@@ -15,10 +16,9 @@ use eisdrive::state::{Entry, Scan, Sort, Stat};
 use rustix::fd::OwnedFd;
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps, fchmod, fstat, fsync, futimens, mkdirat, openat,
-    renameat_with, statat, unlinkat,
+    renameat, renameat_with, statat, unlinkat,
 };
 use rustix::io::Errno;
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -138,11 +138,11 @@ fn flush(file: &File) -> io::Result<()> {
 
 /// 読みながら、ハッシュを出す
 fn digest(from: &mut dyn Read, mut to: Option<&mut File>) -> io::Result<Hash> {
-    let mut sha = Sha256::new();
+    let mut sha = FileHash::new();
     let mut chunk = vec![0; CHUNK];
     loop {
         match from.read(&mut chunk) {
-            Ok(0) => return Ok(sha.finalize().into()),
+            Ok(0) => return Ok(sha.digest()),
             Ok(n) => {
                 sha.update(&chunk[..n]);
                 if let Some(to) = to.as_mut() {
@@ -153,6 +153,24 @@ fn digest(from: &mut dyn Read, mut to: Option<&mut File>) -> io::Result<Hash> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// 実行の印を変える。付けるときは、読める人だけが実行できる
+fn with_exec(mut mode: Mode, exec: bool) -> Mode {
+    if !exec {
+        mode.remove(Mode::XUSR | Mode::XGRP | Mode::XOTH);
+    } else if !mode.contains(Mode::XUSR) {
+        mode |= Mode::XUSR;
+        mode.set(Mode::XGRP, mode.contains(Mode::RGRP));
+        mode.set(Mode::XOTH, mode.contains(Mode::ROTH));
+    }
+    mode
+}
+
+/// 一覧の途中のフォルダ。`kids` は、まだ中を見ていないフォルダ（後ろから取る）
+struct Frame {
+    at: OwnedFd,
+    kids: Vec<(OsString, usize)>,
 }
 
 fn now() -> i64 {
@@ -173,23 +191,6 @@ impl LocalDisk {
             #[cfg(test)]
             mounted: None,
         })
-    }
-
-    /// `.eisdrive/` と、その中の置き場を作る。はじめにつなぐときに呼ぶ
-    pub fn prepare(&self) -> io::Result<()> {
-        let root = self.top()?;
-        let make = |at: &OwnedFd, name: &str| -> io::Result<OwnedFd> {
-            match mkdirat(at, name, Mode::RWXU) {
-                Ok(()) | Err(Errno::EXIST) => {}
-                Err(e) => return Err(e.into()),
-            }
-            self.step(at, OsStr::new(name))
-        };
-        let dir = make(&root, OWN)?;
-        make(&dir, "new")?;
-        make(&dir, "old")?;
-        fsync(&dir)?;
-        Ok(fsync(&root)?)
     }
 
     fn top(&self) -> io::Result<OwnedFd> {
@@ -296,10 +297,10 @@ impl LocalDisk {
         Some((id.parse().ok()?, count.parse().ok()?))
     }
 
-    /// `up` の中身を一覧に足す。読めなければ false
-    fn scan_dir(&self, dir: OwnedFd, up: Option<usize>, out: &mut Scan) -> bool {
-        let Ok(at) = dir.try_clone() else { return false };
-        let Ok(list) = Self::read_names(dir) else { return false };
+    /// 1つのフォルダの中身を一覧に足して、中を見るフォルダを返す。読めなければ None で、何も足さない
+    fn scan_one(&self, dir: OwnedFd, up: Option<usize>, out: &mut Scan) -> Option<Frame> {
+        let at = dir.try_clone().ok()?;
+        let list = Self::read_names(dir).ok()?;
         let present: HashSet<&OsStr> = list.iter().map(OsString::as_os_str).collect();
         let now = now();
         let mut found = Vec::new();
@@ -312,7 +313,7 @@ impl LocalDisk {
                 // 一覧を取る間に消えた
                 Ok(None) => continue,
                 // 1つでも見えないものがあれば、フォルダごと読めないことにする
-                Err(_) => return false,
+                Err(_) => return None,
             };
             let (sort, stat) = stat_of(&s);
             let text = name.to_str();
@@ -331,13 +332,35 @@ impl LocalDisk {
             };
             found.push((name, entry));
         }
+        let mut kids = Vec::new();
         for (name, entry) in found {
-            let inside = entry.sort == Sort::Dir && !entry.unread;
-            let index = out.len();
+            if entry.sort == Sort::Dir && !entry.unread {
+                kids.push((name.clone(), out.len()));
+            }
             out.push(entry);
-            if inside {
-                let read = self.step(&at, name).is_ok_and(|child| self.scan_dir(child, Some(index), out));
-                out[index].unread = !read;
+        }
+        kids.reverse();
+        Some(Frame { at, kids })
+    }
+
+    /// 全部の一覧。深くても落ちないように、再帰せず、行きがけの順にたどる
+    fn scan_all(&self, out: &mut Scan) -> bool {
+        let Ok(top) = self.top() else { return false };
+        let Some(first) = self.scan_one(top, None, out) else { return false };
+        let mut stack = vec![first];
+        while let Some(frame) = stack.last_mut() {
+            let Some((name, index)) = frame.kids.pop() else {
+                stack.pop();
+                continue;
+            };
+            let child = self.step(&frame.at, &name);
+            // 見るものがもうないフォルダは、先に閉じる。深い一本道で、開いたままのものが増えないように
+            if frame.kids.is_empty() {
+                stack.pop();
+            }
+            match child.ok().and_then(|child| self.scan_one(child, Some(index), out)) {
+                Some(next) => stack.push(next),
+                None => out[index].unread = true,
             }
         }
         true
@@ -388,7 +411,8 @@ impl Disk for LocalDisk {
 
     fn scan(&self) -> io::Result<Scan> {
         let mut out = Scan::new();
-        if !self.scan_dir(self.top()?, None, &mut out) {
+        self.top()?;
+        if !self.scan_all(&mut out) {
             return Err(io::Error::other("そろえるフォルダを読めない"));
         }
         Ok(out)
@@ -403,37 +427,95 @@ impl Disk for LocalDisk {
         Ok((before == after && named == Some(after)).then_some((hash, after)))
     }
 
+    fn prepare(&self) -> io::Result<()> {
+        let root = self.top()?;
+        let make = |at: &OwnedFd, name: &str| -> io::Result<OwnedFd> {
+            match mkdirat(at, name, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            self.step(at, OsStr::new(name))
+        };
+        let dir = make(&root, OWN)?;
+        make(&dir, "new")?;
+        make(&dir, "old")?;
+        fsync(&dir)?;
+        Ok(fsync(&root)?)
+    }
+
+    fn put_mark(&self, new: &Path) -> io::Result<()> {
+        must(new, Side::Own)?;
+        if !new.starts_with(Path::new(OWN).join("new")) {
+            return Err(refused("印にするのは、new/ に書いたものだけ"));
+        }
+        let (from, name) = self.parent(new)?;
+        let own = self.walk(&[OsStr::new(OWN)])?;
+        renameat(&from, name, &own, "id")?;
+        fsync(&own)?;
+        Ok(fsync(&from)?)
+    }
+
     fn create(&self, new: &Path, from: &mut dyn Read, mtime: i64, exec: bool) -> io::Result<(Hash, Stat)> {
         must(new, Side::Own)?;
         let (dir, name) = self.parent(new)?;
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mode = Mode::from_raw_mode(if exec { 0o777 } else { 0o666 });
+        let mode = Mode::from_raw_mode(if exec { 0o700 } else { 0o600 });
         let mut file = File::from(openat(&dir, name, flags, mode)?);
-        let hash = digest(from, Some(&mut file))?;
-        let time = Timespec { tv_sec: mtime.div_euclid(1000) as _, tv_nsec: (mtime.rem_euclid(1000) * 1_000_000) as _ };
-        futimens(&file, &Timestamps { last_access: time, last_modification: time })?;
-        flush(&file)?;
-        fsync(&dir)?;
-        Ok((hash, stat_of(&fstat(&file)?).1))
+        let written = (|| {
+            let hash = digest(from, Some(&mut file))?;
+            let time = Timespec { tv_sec: mtime.div_euclid(1000) as _, tv_nsec: (mtime.rem_euclid(1000) * 1_000_000) as _ };
+            futimens(&file, &Timestamps { last_access: time, last_modification: time })?;
+            flush(&file)?;
+            fsync(&dir)?;
+            Ok((hash, stat_of(&fstat(&file)?).1))
+        })();
+        if written.is_err() {
+            // いま自分で作ったものだけを消す。はじめから同じ名前があれば、上の openat で失敗している
+            let _ = unlinkat(&dir, name, AtFlags::empty());
+        }
+        written
     }
 
     fn keep_mode(&self, new: &Path, like: &Path, exec: bool) -> io::Result<()> {
         must(new, Side::Own)?;
         let (dir, name) = self.parent(like)?;
         let Some(old) = Self::lstat(&dir, name)?.filter(|s| stat_of(s).0 == Sort::File) else { return Ok(()) };
-        let mut mode = Mode::from_raw_mode(old.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO);
-        let run = Mode::XUSR | Mode::XGRP | Mode::XOTH;
-        if !exec {
-            mode.remove(run);
-        } else if !mode.contains(Mode::XUSR) {
-            // 読める人だけが、実行できる
-            mode |= Mode::XUSR;
-            mode.set(Mode::XGRP, mode.contains(Mode::RGRP));
-            mode.set(Mode::XOTH, mode.contains(Mode::ROTH));
-        }
+        let mode = with_exec(Mode::from_raw_mode(old.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO), exec);
         let (file, _) = self.regular(new)?;
         fchmod(&file, mode)?;
         flush(&file)
+    }
+
+    fn set_exec(&self, path: &Path, ino: u64, hash: Hash, exec: bool) -> io::Result<Option<Stat>> {
+        must(path, Side::User)?;
+        let (dir, name) = self.parent(path)?;
+        let mut file = match openat(&dir, name, FILE, Mode::empty()) {
+            Ok(file) => File::from(file),
+            // ないか、リンクに替わった
+            Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let s = fstat(&file)?;
+        let (sort, before) = stat_of(&s);
+        if sort != Sort::File || self.elsewhere(&s) || before.ino != ino {
+            return Ok(None);
+        }
+        // 読む間に書かれたら、変えない
+        if digest(&mut file, None)? != hash || stat_of(&fstat(&file)?).1 != before {
+            return Ok(None);
+        }
+        fchmod(&file, with_exec(Mode::from_raw_mode(s.st_mode & 0o7777), exec))?;
+        flush(&file)?;
+        Ok(Some(stat_of(&fstat(&file)?).1))
+    }
+
+    fn exchange(&self, a: &Path, b: &Path) -> io::Result<()> {
+        must(a, Side::User)?;
+        must(b, Side::User)?;
+        if a.starts_with(b) || b.starts_with(a) {
+            return Err(refused("片方がもう片方の中にあるものは、入れ替えられない"));
+        }
+        self.relink(a, b, RenameFlags::EXCHANGE)
     }
 
     fn make_dir(&self, path: &Path) -> io::Result<Stat> {
@@ -449,7 +531,9 @@ impl Disk for LocalDisk {
         must(&path, Side::Own)?;
         let (dir, name) = self.parent(&path)?;
         match unlinkat(&dir, name, AtFlags::empty()) {
-            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            // 消したことを書き切る
+            Ok(()) => Ok(fsync(&dir)?),
+            Err(Errno::NOENT) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }

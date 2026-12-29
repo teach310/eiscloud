@@ -3,9 +3,10 @@
 mod common;
 
 use common::*;
-use eisdrive_disk::write::{Did, KEEP_OLD, Writer};
+use eisdrive_disk::write::{Did, KEEP_OLD, Outcome, Writer};
 use std::cell::RefCell;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 const SERVER: &str = "server-new";
@@ -17,6 +18,8 @@ struct Case {
     run: fn(&World, &mut Faulted, &mut Told) -> io::Result<()>,
     /// したことが、フォルダに出ている。出ていれば、呼ぶ側に伝わっていなければならない
     happened: fn(&World) -> bool,
+    /// 名前か場所を変えるもの（はじめの道）。移ったら、その番号が呼ぶ側に伝わっていなければならない
+    movers: &'static [&'static str],
 }
 
 fn setup() -> World {
@@ -63,6 +66,40 @@ fn trash(world: &World, w: &mut Faulted, told: &mut Told, path: &str) -> io::Res
     take(w, told, out).map(drop)
 }
 
+fn group(world: &World, w: &mut Faulted, told: &mut Told, list: &[(&str, &str)]) -> io::Result<()> {
+    let mut moves = world.moves(list);
+    run_moves(w, told, &mut moves)
+}
+/// 替えて、`old/` に出てきた前のものを、別の名前で戻す
+fn replace_and_restore(world: &World, w: &mut Faulted, told: &mut Told) -> io::Result<()> {
+    let before = world.before("d/a.txt");
+    let file = staged(w)?;
+    let out = w.replace("n", file, Path::new("d/a.txt"), before)?;
+    if let Some(Did { old: Some(old), .. }) = take(w, told, out)? {
+        let out = w.restore("n", &old, Path::new("d/back.txt"))?;
+        take(w, told, out)?;
+    }
+    Ok(())
+}
+/// 控えに入れるのを後回しにして、続けて3つ。記録が2件以上残る
+fn several(world: &World, w: &mut Faulted, told: &mut Told) -> io::Result<()> {
+    let (a, keep) = (world.before("d/a.txt"), world.before("d/keep.txt"));
+    let mut outs: Vec<Outcome> = Vec::new();
+    let file = staged(w)?;
+    outs.push(w.replace("n", file, Path::new("d/a.txt"), a)?);
+    let file = staged(w)?;
+    outs.push(w.place("n", file, Path::new("d/new.txt"))?);
+    outs.push(w.rename("n", Path::new("d/keep.txt"), Path::new("e/keep.txt"), keep)?);
+    for out in outs {
+        take(w, told, out)?;
+    }
+    Ok(())
+}
+
+fn text(world: &World, path: &str) -> Option<String> {
+    world.files("folder").remove(path)
+}
+
 fn placed(world: &World) -> bool {
     world.files("folder").iter().any(|(path, text)| !path.starts_with(".eisdrive/") && text == SERVER)
 }
@@ -71,14 +108,15 @@ fn binned(world: &World) -> bool {
 }
 
 const CASES: &[Case] = &[
-    Case { name: "置く", targets: &["d/new.txt"], run: place, happened: placed },
-    Case { name: "替える", targets: &["d/a.txt"], run: replace, happened: placed },
-    Case { name: "替えて片づける", targets: &["d/a.txt"], run: sweep, happened: placed },
+    Case { name: "置く", targets: &["d/new.txt"], run: place, happened: placed, movers: &[] },
+    Case { name: "替える", targets: &["d/a.txt"], run: replace, happened: placed, movers: &[] },
+    Case { name: "替えて片づける", targets: &["d/a.txt"], run: sweep, happened: placed, movers: &[] },
     Case {
         name: "ファイルを動かす",
         targets: &["d/a.txt", "e/b.txt"],
         run: |w, x, t| shift(w, x, t, "d/a.txt", "e/b.txt"),
         happened: |w| w.read("e/b.txt").as_deref() == Some("a0"),
+        movers: &["d/a.txt"],
     },
     Case {
         name: "大文字小文字だけ変える",
@@ -86,12 +124,14 @@ const CASES: &[Case] = &[
         run: |w, x, t| shift(w, x, t, "d/a.txt", "d/A.txt"),
         // 区別しないディスクでは、変える前でも d/A.txt が読めるので、一覧に出る名前で見る
         happened: |w| w.files("folder").get("d/A.txt").is_some_and(|text| text == "a0"),
+        movers: &["d/a.txt"],
     },
     Case {
         name: "フォルダを動かす",
         targets: &["d/sub", "e/moved"],
         run: |w, x, t| shift(w, x, t, "d/sub", "e/moved"),
         happened: |w| w.read("e/moved/s.txt").as_deref() == Some("s0"),
+        movers: &["d/sub"],
     },
     Case {
         name: "フォルダを作る",
@@ -101,10 +141,106 @@ const CASES: &[Case] = &[
             take(w, told, out).map(drop)
         },
         happened: |_| false,
+        movers: &[],
     },
-    Case { name: "ファイルをゴミ箱へ", targets: &["d/a.txt"], run: |w, x, t| trash(w, x, t, "d/a.txt"), happened: binned },
-    Case { name: "フォルダをゴミ箱へ", targets: &["d/a.txt", "d/sub", "d"], run: |w, x, t| trash(w, x, t, "d"), happened: binned },
+    Case {
+        name: "ファイルをゴミ箱へ", targets: &["d/a.txt"], run: |w, x, t| trash(w, x, t, "d/a.txt"), happened: binned, movers: &[]
+    },
+    Case {
+        name: "フォルダをゴミ箱へ",
+        targets: &["d/a.txt", "d/sub", "d"],
+        run: |w, x, t| trash(w, x, t, "d"),
+        happened: binned,
+        movers: &[],
+    },
+    Case {
+        name: "2つを入れ替える",
+        targets: &["d/a.txt", "d/keep.txt"],
+        run: |w, x, t| group(w, x, t, &[("d/a.txt", "d/keep.txt"), ("d/keep.txt", "d/a.txt")]),
+        happened: |w| text(w, "d/keep.txt").is_some_and(|t| t == "a0"),
+        movers: &["d/a.txt", "d/keep.txt"],
+    },
+    Case {
+        name: "3つで回る",
+        targets: &["d/keep.txt"],
+        run: |w, x, t| group(w, x, t, &[("d/a.txt", "d/keep.txt"), ("d/keep.txt", "d/sub/s.txt"), ("d/sub/s.txt", "d/a.txt")]),
+        happened: |w| text(w, "d/keep.txt").is_some_and(|t| t == "a0"),
+        movers: &["d/a.txt", "d/keep.txt", "d/sub/s.txt"],
+    },
+    Case {
+        name: "フォルダとファイルの入れ替え",
+        targets: &["d/a.txt", "d/sub"],
+        run: |w, x, t| group(w, x, t, &[("d/a.txt", "d/sub"), ("d/sub", "d/a.txt")]),
+        happened: |w| text(w, "d/sub").is_some_and(|t| t == "a0"),
+        movers: &["d/a.txt", "d/sub"],
+    },
+    Case {
+        name: "子が親の名前になる",
+        targets: &["d/sub"],
+        run: |w, x, t| group(w, x, t, &[("d/sub", "d"), ("d", "f"), ("d/a.txt", "f/b.txt")]),
+        happened: |w| text(w, "d/s.txt").is_some_and(|t| t == "s0"),
+        movers: &["d/sub", "d", "d/a.txt"],
+    },
+    Case {
+        name: "階層をまたいで入れ替える",
+        targets: &["d/a.txt"],
+        run: |w, x, t| group(w, x, t, &[("d/a.txt", "e"), ("e", "d/a.txt")]),
+        happened: |w| text(w, "e").is_some_and(|t| t == "a0"),
+        movers: &["d/a.txt", "e"],
+    },
+    Case {
+        name: "実行の印",
+        targets: &["d/a.txt"],
+        run: |world, w, told| {
+            let before = world.before("d/a.txt");
+            let out = w.set_mode("n", Path::new("d/a.txt"), true, before)?;
+            take(w, told, out).map(drop)
+        },
+        happened: |_| false,
+        movers: &[],
+    },
+    Case {
+        name: "old/ から戻す",
+        targets: &["d/back.txt"],
+        run: replace_and_restore,
+        happened: |w| text(w, "d/back.txt").is_some_and(|t| t == "a0"),
+        movers: &[],
+    },
+    Case {
+        name: "印を書く",
+        targets: &[],
+        run: |_, w, _| {
+            w.mark(7, 3)?;
+            w.mark(7, 4).map(drop)
+        },
+        happened: |_| false,
+        movers: &[],
+    },
+    Case { name: "記録が2件以上", targets: &["d/keep.txt"], run: several, happened: placed, movers: &["d/keep.txt"] },
 ];
+
+/// はじめの道にあったものの、番号と、入っているフォルダの番号と、名前
+fn spot(world: &World, path: &str) -> (u64, u64, String) {
+    let full = world.folder.join(path);
+    let meta = std::fs::symlink_metadata(&full).unwrap();
+    let up = std::fs::symlink_metadata(full.parent().unwrap()).unwrap().ino();
+    (meta.ino(), up, full.file_name().unwrap().to_string_lossy().into_owned())
+}
+
+/// フォルダの中の、この番号のものの、入っているフォルダの番号と名前
+fn find(dir: &Path, ino: u64) -> Option<(u64, String)> {
+    let up = std::fs::symlink_metadata(dir).ok()?.ino();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let meta = entry.path().symlink_metadata().ok()?;
+        if meta.ino() == ino {
+            return Some((up, entry.file_name().to_string_lossy().into_owned()));
+        }
+        if let Some(found) = meta.is_dir().then(|| find(&entry.path(), ino)).flatten() {
+            return Some(found);
+        }
+    }
+    None
+}
 
 #[derive(Clone, Default)]
 struct Faults {
@@ -145,6 +281,7 @@ fn run(failures: &mut Failures, case: &Case, faults: &Faults) -> (Vec<&'static s
     let world = setup();
     let initial = world.contents();
     let outside = world.files("outside");
+    let movers: Vec<(u64, u64, String)> = case.movers.iter().map(|p| spot(&world, p)).collect();
     let book = RefCell::new(Book::default());
     let told = RefCell::new(Told::default());
     let session = |control: &RefCell<Control>, act: &dyn Fn(&mut Faulted, &mut Told) -> io::Result<()>| {
@@ -225,6 +362,24 @@ fn run(failures: &mut Failures, case: &Case, faults: &Faults) -> (Vec<&'static s
             check!(world.read("d/a.txt").as_deref() == Some("a0"), "違うものを入れた");
         }
 
+        // 移ったものは、番号が伝わっている（呼ぶ側が、控えの場所を直せる）
+        if quiet {
+            let stats = told.done.iter().flat_map(|d| [d.stat, d.other.and_then(|o| o.stat)]).flatten();
+            let inos: Vec<u64> = stats.map(|s| s.ino).collect();
+            for (ino, up, name) in &movers {
+                let moved = find(&world.folder, *ino).is_some_and(|found| found != (*up, name.clone()));
+                check!(!moved || inos.contains(ino), "移ったのに伝わっていない {name}");
+            }
+        }
+        // 戻したのなら、そのことも伝わっている（替えた分と合わせて2つ）
+        if case.name == "old/ から戻す" && quiet && world.read("d/back.txt").is_some() {
+            check!(told.done.len() >= 2, "戻したのに、伝わっていない");
+        }
+
+        // 印は、どこで落ちても、前のか後のか、まだないか
+        let id = world.files("folder/.eisdrive").remove("id");
+        check!(id.as_deref().is_none_or(|id| id == "7 3\n" || id == "7 4\n"), "印が壊れた {id:?}");
+
         // 5. 片づいている
         check!(book.borrow().records.is_empty(), "記録が残った");
         check!(world.files("folder/.eisdrive/new").is_empty(), "書きかけが残った");
@@ -244,6 +399,10 @@ fn run(failures: &mut Failures, case: &Case, faults: &Faults) -> (Vec<&'static s
 fn meddles(case: &Case, steps: &[&str]) -> Vec<(usize, Meddle, String)> {
     let mut out = Vec::new();
     for (n, step) in steps.iter().enumerate() {
+        // 記録の読み書きはフォルダを見ないので、その前の割り込みと、あとの割り込みは同じになる
+        if n > 0 && steps[n - 1].starts_with("journal.") {
+            continue;
+        }
         for kind in MEDDLES {
             if *step == "bin.put" && kind == Meddle::ParentLink {
                 continue;
@@ -254,8 +413,11 @@ fn meddles(case: &Case, steps: &[&str]) -> Vec<(usize, Meddle, String)> {
     out
 }
 
+/// 落ちる所。「`n` 番目の手のあと」は「次の手の前」と同じなので、あとで落ちるのは、最後の手だけ
+/// （次の手の直前の割り込みがあるときは違うが、呼ぶ側は、割り込みより前の点を使わない）
 fn points(steps: &[&str]) -> impl Iterator<Item = (usize, bool)> {
-    (0..steps.len()).flat_map(|n| [(n, false), (n, true)])
+    let last = steps.len().checked_sub(1).map(|n| (n, true));
+    (0..steps.len()).map(|n| (n, false)).chain(last)
 }
 
 /// 割り込みなしで、どの手の前とあとで落ちても。開き直しの途中でも、もう一度落ちる
@@ -402,7 +564,9 @@ fn every_case_works() {
         let mut writer = Writer { disk: &disk, journal: &mut mem, bin: &bin };
         let mut told = Told::default();
         (case.run)(&world, &mut writer, &mut told).unwrap();
-        assert_eq!((told.done.len(), told.kept.len()), (1, 0), "{}", case.name);
-        assert!(!told.done[0].changed, "{}", case.name);
+        assert!(told.kept.is_empty(), "{}", case.name);
+        assert!(told.done.iter().all(|d| !d.changed && d.other.is_none_or(|o| !o.changed)), "{}", case.name);
+        assert_eq!(told.done.is_empty(), case.name == "印を書く", "{}", case.name);
+        assert!((case.happened)(&world) || case.movers.is_empty() && !case.name.starts_with("old/"), "{}", case.name);
     }
 }

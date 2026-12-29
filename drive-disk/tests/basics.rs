@@ -7,10 +7,11 @@ use eisdrive::gate::{Health, Known, health};
 use eisdrive::ports::{Disk, Part};
 use eisdrive::state::Sort;
 use eisdrive_disk::local::{LocalDisk, own};
-use eisdrive_disk::write::{Did, Journal, KEEP_OLD, Next, Outcome, Record, Step, Swept, Writer};
+use eisdrive_disk::write::{Did, Journal, KEEP_OLD, Marked, Moves, Next, Old, Outcome, Record, Step, Swept, Writer};
 use std::cell::RefCell;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
@@ -200,7 +201,7 @@ fn a_full_bin_leaves_the_file() {
     fs::remove_dir(world.base.join("bin")).unwrap();
     with(&world, |w| {
         assert!(w.trash("n", path("a.txt"), vec![("a.txt".into(), before)]).is_err());
-        assert!(w.recover().unwrap().is_empty());
+        assert!(w.recover().unwrap().next.is_empty());
     });
     assert_eq!(world.read("a.txt").unwrap(), "a");
 }
@@ -243,7 +244,7 @@ fn old_files_wait_and_are_kept_if_written() {
         open.write_all(b" more").unwrap();
         assert_eq!(w.sweep(&old_b, hash("b"), 0, KEEP_OLD).unwrap(), Swept::Kept);
         // 開き直しても、記録にない old/ のものは消さない
-        assert!(w.recover().unwrap().is_empty());
+        assert!(w.recover().unwrap().next.is_empty());
         assert_eq!(fs::read_to_string(world.folder.join(old_b.path())).unwrap(), "b more");
     });
 }
@@ -297,7 +298,7 @@ fn a_swap_that_did_not_happen_is_not_done() {
         w.disk.rename(&own(Part::New, &name), &own(Part::Old, &name)).unwrap();
         fs::remove_file(world.folder.join(own(Part::Old, &name))).unwrap();
         fs::write(world.folder.join(own(Part::Old, &name)), "someone").unwrap();
-        let next = w.recover().unwrap().remove(0).2;
+        let next = w.recover().unwrap().next.remove(0).2;
         let Next::Redecide(Some(old)) = next else { panic!("{next:?}") };
         assert_eq!((old.name, old.hash), (name, Some(hash("someone"))));
     });
@@ -372,6 +373,18 @@ impl Disk for Loose {
     fn clone_file(&self, from: &Path, to: &Path) -> std::io::Result<Option<eisdrive::state::Stat>> {
         self.0.clone_file(from, to)
     }
+    fn prepare(&self) -> std::io::Result<()> {
+        self.0.prepare()
+    }
+    fn put_mark(&self, new: &Path) -> std::io::Result<()> {
+        self.0.put_mark(new)
+    }
+    fn set_exec(&self, p: &Path, ino: u64, hash: eisdrive::Hash, exec: bool) -> std::io::Result<Option<eisdrive::state::Stat>> {
+        self.0.set_exec(p, ino, hash, exec)
+    }
+    fn exchange(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.0.exchange(a, b)
+    }
 }
 
 /// 名前を変えた直後に落ちた。元の名前でも同じファイルに届くディスクでも、済んだと分かる
@@ -393,8 +406,317 @@ fn a_case_only_rename_is_done_on_a_loose_disk() {
             std::thread::sleep(std::time::Duration::from_millis(20));
             w.disk.rename(path("a.txt"), path("A.txt")).unwrap();
         }
-        let next = w.recover().unwrap().remove(0).2;
+        let next = w.recover().unwrap().next.remove(0).2;
         assert!(matches!(next, Next::Done(Did { changed: false, .. })), "renamed={renamed}: {next:?}");
         assert!(world.files("folder").contains_key("A.txt"), "renamed={renamed}");
     }
+}
+
+/// 本人のものの一覧（`.eisdrive/` の外）
+fn listing(world: &World) -> Vec<(String, String)> {
+    world.files("folder").into_iter().filter(|(n, _)| !n.starts_with(".eisdrive")).collect()
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+fn run_all(w: &mut Faulted, moves: &mut Moves) -> Told {
+    let mut told = Told::default();
+    run_moves(w, &mut told, moves).unwrap();
+    told
+}
+
+/// 見たあとで直されたものは、入れ替えない。関わらないものは、そのまま動かす
+#[test]
+fn a_changed_file_is_not_swapped() {
+    let world = World::new();
+    world.put("a.txt", "a");
+    world.put("b.txt", "b");
+    world.put("c.txt", "c");
+    let mut moves = world.moves(&[("a.txt", "b.txt"), ("b.txt", "a.txt"), ("c.txt", "d.txt")]);
+    world.put("b.txt", "edited");
+    with(&world, |w| {
+        run_all(w, &mut moves);
+        assert!(w.journal.open().unwrap().is_empty());
+    });
+    let mut stuck = moves.stuck().to_vec();
+    stuck.sort();
+    assert_eq!(stuck, [0, 1]);
+    assert_eq!(listing(&world), pairs(&[("a.txt", "a"), ("b.txt", "edited"), ("d.txt", "c")]));
+}
+
+/// 行き先に、動かないものがあれば、待っている全部をそのままにする
+#[test]
+fn a_chain_into_something_that_stays_does_nothing() {
+    let world = World::new();
+    for name in ["a", "b", "c"] {
+        world.put(name, name);
+    }
+    let mut moves = world.moves(&[("a", "b"), ("b", "c")]);
+    with(&world, |w| assert!(run_all(w, &mut moves).done.is_empty()));
+    assert_eq!(moves.stuck(), [0, 1]);
+    assert_eq!(listing(&world), pairs(&[("a", "a"), ("b", "b"), ("c", "c")]));
+}
+
+/// 一緒に動くはずのフォルダを本人が替えていたら、同じ名前の別のフォルダへは入れない
+#[test]
+fn nothing_moves_into_a_folder_that_was_replaced() {
+    let world = World::new();
+    world.put("d/s", "s");
+    world.put("x", "x");
+    let mut moves = world.moves(&[("d", "e"), ("x", "e/x")]);
+    fs::rename(world.folder.join("d"), world.folder.join("away")).unwrap();
+    world.put("d/other", "o");
+    with(&world, |w| assert!(run_all(w, &mut moves).done.is_empty()));
+    assert_eq!(moves.stuck().len(), 2);
+    assert_eq!(world.read("x").unwrap(), "x");
+}
+
+/// 子が親の名前になり、親がその子の場所に入る形は、仮の名前なしではできない。何もせずに返す
+#[test]
+fn a_parent_and_child_trading_places_is_left_alone() {
+    let world = World::new();
+    world.put("a/a/f", "f");
+    let mut moves = world.moves(&[("a/a", "a"), ("a", "a/a")]);
+    with(&world, |w| assert!(run_all(w, &mut moves).done.is_empty()));
+    assert_eq!(moves.stuck(), [0, 1]);
+    assert_eq!(world.read("a/a/f").unwrap(), "f");
+}
+
+/// 大文字小文字を変えながら入れ替える。区別しないディスクでも
+#[test]
+fn a_swap_that_also_changes_the_case() {
+    for loose in [false, true] {
+        let world = World::new();
+        world.put("a.txt", "a");
+        world.put("b.txt", "b");
+        let mut moves = world.moves(&[("a.txt", "B.txt"), ("b.txt", "A.txt")]);
+        if loose {
+            let control = RefCell::default();
+            let book = RefCell::new(Book::default());
+            let disk = Loose(world.disk(), world.folder.clone());
+            let mut mem = Mem { world: &world, book: &book, control: &control };
+            let bin = TestBin { world: &world, control: &control };
+            let mut w = Writer { disk: &disk, journal: &mut mem, bin: &bin };
+            while let Some(turn) = w.next_move(&mut moves).unwrap() {
+                let Outcome::Done(did) = turn.outcome else { panic!("{turn:?}") };
+                w.finish(did.no).unwrap();
+            }
+        } else {
+            with(&world, |w| run_all(w, &mut moves));
+        }
+        assert!(moves.stuck().is_empty(), "loose={loose}");
+        assert_eq!(listing(&world), pairs(&[("A.txt", "b"), ("B.txt", "a")]), "loose={loose}");
+    }
+}
+
+/// 同じファイルを指す2つの名前（ハードリンク）は、入れ替えても何も起きないので、しない
+#[test]
+fn hard_links() {
+    let world = World::new();
+    world.put("a", "same");
+    fs::hard_link(world.folder.join("a"), world.folder.join("b")).unwrap();
+    let mut moves = world.moves(&[("a", "b"), ("b", "a")]);
+    with(&world, |w| assert!(run_all(w, &mut moves).done.is_empty()));
+    assert_eq!(moves.stuck().len(), 2);
+    let before = world.before("a");
+    with(&world, |w| {
+        let file = staged(w, "new");
+        let did = done(w.replace("n", file, path("a"), before).unwrap());
+        // もう1つの名前の中身は、変わらない
+        assert_eq!(fs::read_to_string(world.folder.join(did.old.unwrap().path())).unwrap(), "same");
+        w.finish(did.no).unwrap();
+    });
+    assert_eq!((world.read("a").unwrap(), world.read("b").unwrap()), ("new".into(), "same".into()));
+    let before = world.before("b");
+    with(&world, |w| done(w.trash("n", path("b"), vec![("b".into(), before)]).unwrap()));
+    assert!(world.files("bin").into_values().any(|text| text == "same"));
+}
+
+/// UTF-8 でない名前も、そのまま扱う。Mac のディスクは、こういう名前を作れない
+#[cfg(target_os = "linux")]
+#[test]
+fn names_that_are_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let world = World::new();
+    let (x, y, z) = (OsStr::from_bytes(b"x\xff"), OsStr::from_bytes(b"y\xfe"), OsStr::from_bytes(b"z\xfd"));
+    let (x, y, z) = (Path::new(x), Path::new(y), Path::new(z));
+    fs::write(world.folder.join(x), "x").unwrap();
+    fs::write(world.folder.join(y), "y").unwrap();
+    assert!(world.disk().scan().unwrap().iter().all(|e| e.name.is_none()));
+    let before = |p: &Path| {
+        let disk = world.disk();
+        let (hash, stat) = disk.hash(p).unwrap().unwrap();
+        eisdrive::plan::Before { stat, hash: Some(hash) }
+    };
+    let read = |p: &Path| fs::read_to_string(world.folder.join(p)).unwrap();
+    let shift =
+        |from: &Path, to: &Path| eisdrive_disk::write::Shift { note: "n".into(), from: from.into(), to: to.into(), before: before(from) };
+    let mut moves = Moves::new(vec![shift(x, y), shift(y, x)]);
+    with(&world, |w| run_all(w, &mut moves));
+    assert_eq!((read(x), read(y)), ("y".into(), "x".into()));
+    let mut moves = Moves::new(vec![shift(x, z)]);
+    with(&world, |w| run_all(w, &mut moves));
+    assert_eq!(read(z), "y");
+    let all = vec![(z.to_path_buf(), before(z))];
+    with(&world, |w| done(w.trash("n", z, all).unwrap()));
+    assert!(!world.folder.join(z).exists());
+}
+
+#[test]
+fn only_the_exec_bit_changes() {
+    let world = World::new();
+    world.put("a", "a");
+    fs::set_permissions(world.folder.join("a"), Permissions::from_mode(0o640)).unwrap();
+    let mode = || fs::metadata(world.folder.join("a")).unwrap().permissions().mode() & 0o777;
+    with(&world, |w| {
+        let before = world.before("a");
+        done(w.set_mode("n", path("a"), true, before).unwrap());
+        assert_eq!(mode(), 0o750);
+        done(w.set_mode("n", path("a"), false, world.before("a")).unwrap());
+        assert_eq!(mode(), 0o640);
+        // 中身が違う、番号が違う、リンクに替わった
+        let mut other = world.before("a");
+        other.hash = Some(hash("b"));
+        assert_eq!(w.set_mode("n", path("a"), true, other).unwrap(), Outcome::Differs(None));
+        let mut other = world.before("a");
+        other.stat.ino += 1;
+        assert_eq!(w.set_mode("n", path("a"), true, other).unwrap(), Outcome::Differs(None));
+        let before = world.before("a");
+        fs::rename(world.folder.join("a"), world.folder.join("real")).unwrap();
+        symlink("real", world.folder.join("a")).unwrap();
+        assert_eq!(w.set_mode("n", path("a"), true, before).unwrap(), Outcome::Differs(None));
+    });
+    assert_eq!(fs::metadata(world.folder.join("real")).unwrap().permissions().mode() & 0o777, 0o640);
+}
+
+#[test]
+fn an_old_file_comes_back_without_overwriting() {
+    let world = World::new();
+    world.put("a", "a");
+    world.put("taken", "t");
+    let before = world.before("a");
+    with(&world, |w| {
+        let file = staged(w, "new");
+        let did = done(w.replace("n", file, path("a"), before).unwrap());
+        w.finish(did.no).unwrap();
+        let old: Old = did.old.unwrap();
+        assert_eq!(w.restore("n", &old, path("taken")).unwrap(), Outcome::Differs(None));
+        assert_eq!(w.restore("n", &old, path("no/such")).unwrap(), Outcome::Differs(None));
+        assert_eq!(fs::read_to_string(world.folder.join(old.path())).unwrap(), "a");
+        let back = done(w.restore("n", &old, path("back")).unwrap());
+        assert!(!back.changed);
+        w.finish(back.no).unwrap();
+        assert_eq!(w.restore("n", &old, path("again")).unwrap(), Outcome::Differs(None));
+    });
+    assert_eq!(listing(&world), pairs(&[("a", "new"), ("back", "a"), ("taken", "t")]));
+}
+
+#[test]
+fn the_mark_is_written_only_for_this_device() {
+    let world = World::new();
+    let id = world.folder.join(".eisdrive/id");
+    let read = || fs::read_to_string(&id).ok();
+    // はじめてのフォルダ
+    fs::remove_dir_all(world.folder.join(".eisdrive")).unwrap();
+    with(&world, |w| {
+        assert_eq!(w.mark(7, 1).unwrap(), Marked::Written);
+        assert_eq!(world.disk().root().unwrap().mark, Some((7, 1)));
+        assert_eq!(w.mark(7, 2).unwrap(), Marked::Written);
+        assert_eq!(w.mark(8, 3).unwrap(), Marked::Other(Some(7)));
+        assert_eq!(read().unwrap(), "7 2\n");
+        fs::write(&id, "???").unwrap();
+        assert_eq!(w.mark(7, 3).unwrap(), Marked::Other(None));
+        assert_eq!(read().unwrap(), "???");
+        // 印がなくて、`old/` に何かある
+        fs::remove_file(&id).unwrap();
+        fs::write(world.folder.join(".eisdrive/old/x"), "x").unwrap();
+        assert_eq!(w.mark(7, 3).unwrap(), Marked::Other(None));
+        assert_eq!(read(), None);
+    });
+    // `.eisdrive` がフォルダでない
+    fs::remove_dir_all(world.folder.join(".eisdrive")).unwrap();
+    fs::write(world.folder.join(".eisdrive"), "file").unwrap();
+    with(&world, |w| assert_eq!(w.mark(7, 1).unwrap(), Marked::Other(None)));
+    assert_eq!(world.read(".eisdrive").unwrap(), "file");
+}
+
+#[test]
+fn new_files_are_private() {
+    let world = World::new();
+    with(&world, |w| {
+        for (name, exec) in [("plain", false), ("run", true)] {
+            let file = w.stage(&mut "x".as_bytes(), hash("x"), 0, exec).unwrap();
+            let did = done(w.place("n", file, path(name)).unwrap());
+            w.finish(did.no).unwrap();
+        }
+    });
+    let mode = |n: &str| fs::metadata(world.folder.join(n)).unwrap().mode() & 0o777;
+    assert_eq!((mode("plain"), mode("run")), (0o600, 0o700));
+}
+
+/// 同じ名前がもうあれば、作らずに失敗し、あるものは消さない。途中で読めなくなれば、作ったものを消す
+#[test]
+fn a_failed_create_removes_only_its_own_file() {
+    struct Broken;
+    impl std::io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::ConnectionReset.into())
+        }
+    }
+    let world = World::new();
+    let disk = world.disk();
+    let to = own(Part::New, "one");
+    disk.create(&to, &mut "first".as_bytes(), 0, false).unwrap();
+    assert!(disk.create(&to, &mut "second".as_bytes(), 0, false).is_err());
+    assert!(disk.create(&own(Part::New, "two"), &mut Broken, 0, false).is_err());
+    assert_eq!(world.files("folder/.eisdrive/new").into_iter().collect::<Vec<_>>(), pairs(&[("one", "first")]));
+}
+
+/// 1つの記録がエラーになっても、残りに進む。エラーになった記録の書きかけは、残す
+#[test]
+fn recovery_goes_on_after_a_failing_record() {
+    let world = World::new();
+    with(&world, |w| {
+        let bad = staged(w, "bad");
+        let good = staged(w, "good");
+        let kept = bad.name.clone();
+        w.journal.put(&Record { note: "1".into(), step: Step::Place { file: bad, to: ".eisdrive/x".into() } }).unwrap();
+        w.journal.put(&Record { note: "2".into(), step: Step::Place { file: good, to: "good".into() } }).unwrap();
+        fs::write(world.folder.join(own(Part::New, "stray")), "s").unwrap();
+        let out = w.recover().unwrap();
+        assert_eq!(out.failed.iter().map(|f| f.1.note.as_str()).collect::<Vec<_>>(), ["1"]);
+        assert!(matches!(out.next[..], [(_, _, Next::Done(_))]), "{:?}", out.next);
+        assert!(out.cleanup.is_none());
+        assert_eq!(world.files("folder/.eisdrive/new").into_keys().collect::<Vec<_>>(), [kept]);
+    });
+    assert_eq!(world.read("good").unwrap(), "good");
+}
+
+/// 深いフォルダでも、一覧とゴミ箱の確認で落ちない。小さいスタックで回す
+#[test]
+fn a_deep_tree() {
+    let run = || {
+        let world = World::new();
+        let deep = vec!["d"; 600].join("/");
+        world.put(&format!("top/{deep}/f"), "f");
+        world.put("top/z/g", "g");
+        let scan = world.disk().scan().unwrap();
+        assert_eq!(scan.len(), 604);
+        assert!(scan.iter().all(|e| !e.unread));
+        // `all` を作るのは、試験の側で深さの分だけかかるので、道を1つずつ見る
+        let mut all = vec![("top".to_string(), world.before("top"))];
+        let mut at = "top".to_string();
+        for name in deep.split('/').chain(["f"]) {
+            at = format!("{at}/{name}");
+            all.push((at.clone(), world.before(&at)));
+        }
+        all.extend(["top/z", "top/z/g"].map(|p| (p.to_string(), world.before(p))));
+        let all = all.into_iter().map(|(p, b)| (p.into(), b)).collect();
+        with(&world, |w| done(w.trash("n", path("top"), all).unwrap()));
+        assert!(!world.folder.join("top").exists());
+    };
+    std::thread::Builder::new().stack_size(192 << 10).spawn(run).unwrap().join().unwrap();
 }

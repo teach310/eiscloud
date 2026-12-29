@@ -9,7 +9,7 @@ use eisdrive::plan::Before;
 use eisdrive::ports::{Bin, Disk, Part};
 use eisdrive::state::{Scan, Sort, Stat};
 use eisdrive_disk::local::LocalDisk;
-use eisdrive_disk::write::{Did, Journal, Next, Old, Outcome, Record, Step, Writer};
+use eisdrive_disk::write::{Did, Journal, Moves, Next, Old, Outcome, Record, Shift, Step, Writer};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,8 +19,10 @@ use std::io::{self, Read};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+/// 試験の中身は 4MB より小さいので、区切りは1つだけ。大きいものは `tests/hash.rs` で見る
 pub fn hash(text: &str) -> Hash {
-    Sha256::digest(text.as_bytes()).into()
+    let part: String = if text.is_empty() { String::new() } else { Sha256::digest(text).iter().map(|b| format!("{b:02x}")).collect() };
+    Sha256::digest(part).into()
 }
 
 /// 一時フォルダ。`folder/` がそろえるフォルダ、`bin/` がゴミ箱、`outside/` は触ってはいけない所
@@ -258,6 +260,10 @@ impl Disk for Faulty<'_> {
         list(dir: &Path) -> Option<Vec<OsString>>;
         hash(path: &Path) -> Option<(Hash, Stat)>;
         keep_mode(new: &Path, like: &Path, exec: bool) -> ();
+        prepare() -> ();
+        put_mark(new: &Path) -> ();
+        set_exec(path: &Path, ino: u64, hash: Hash, exec: bool) -> Option<Stat>;
+        exchange(a: &Path, b: &Path) -> ();
         make_dir(path: &Path) -> Stat;
         discard(part: Part, name: &str) -> ();
         sync(dir: &Path) -> ();
@@ -363,8 +369,31 @@ pub fn take(writer: &mut Faulted, told: &mut Told, outcome: Outcome) -> io::Resu
     }
 }
 
+/// まとめた名前の変更を、終わりまで進める。呼ぶ側と同じく、1手ごとに控えに入れる
+pub fn run_moves(writer: &mut Faulted, told: &mut Told, moves: &mut Moves) -> io::Result<()> {
+    while let Some(turn) = writer.next_move(moves)? {
+        take(writer, told, turn.outcome)?;
+    }
+    Ok(())
+}
+
+impl World {
+    /// `from` を `to` へ。姿は、いまのもの
+    pub fn moves(&self, list: &[(&str, &str)]) -> Moves {
+        let one = |(from, to): &(&str, &str)| Shift { note: "n".into(), from: from.into(), to: to.into(), before: self.before(from) };
+        Moves::new(list.iter().map(one).collect())
+    }
+}
+
 pub fn recover(writer: &mut Faulted, told: &mut Told) -> io::Result<()> {
-    for (no, _, next) in writer.recover()? {
+    let recovered = writer.recover()?;
+    if let Some((_, record, error)) = recovered.failed.into_iter().next() {
+        return Err(io::Error::other(format!("{record:?}: {error}")));
+    }
+    if let Some(error) = recovered.cleanup {
+        return Err(error);
+    }
+    for (no, _, next) in recovered.next {
         match next {
             Next::Done(did) => told.done.push(did),
             Next::Restored(old) | Next::Redecide(old) => told.kept.extend(old),
