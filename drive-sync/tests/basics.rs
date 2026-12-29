@@ -337,3 +337,102 @@ fn emptied_folder_stops_instead_of_deleting() {
     assert_eq!(world.round(0).folders, vec![(M, State::Stopped(Stop::Empty))]);
     assert_eq!(world.devices[1].shape(M).len(), 2);
 }
+
+#[test]
+fn stops_when_another_terminal_takes_the_folder() {
+    let mut world = pair(&[("a", "a")]);
+    let id = world.devices[0].folder(M).join(".eisdrive/id");
+    let mark = fs::read_to_string(&id).unwrap();
+    let (_, count) = mark.trim().split_once(' ').unwrap();
+    world.devices[0].write(M, "a", "changed");
+    // 見てから書くまでの間に、ほかの端末が印を書く
+    let done = std::cell::Cell::new(false);
+    let path = id.clone();
+    let taken = format!("77 {count}\n");
+    world.devices[0].control.borrow_mut().meddle = Some(Box::new(move |name, _| {
+        if name == "scan" && !done.replace(true) {
+            fs::write(&path, &taken).unwrap();
+        }
+    }));
+    let report = world.round(0);
+    world.devices[0].control.borrow_mut().meddle = None;
+    assert_eq!(report.folders, vec![(M, State::Stopped(Stop::OtherTerminal))]);
+    assert_eq!(report.done, 0);
+    assert_eq!(world.devices[0].read(M, "a").as_deref(), Some("changed"));
+}
+
+#[test]
+fn disk_error_is_retried_later() {
+    let mut world = pair(&[("a", "a")]);
+    world.devices[0].write(M, "a", "changed");
+    world.devices[0].control.borrow_mut().broken.insert("sync");
+    world.run(0);
+    world.devices[0].control.borrow_mut().broken.clear();
+    world.offset += 3_700_000;
+    world.settle();
+    same(&world);
+    assert_eq!(world.devices[1].read(M, "a").as_deref(), Some("changed"));
+}
+
+/// 本人の操作のあと、2台を回す。`crash` 回目の呼び出しで落ちる。落ちたあとも、同じ所に落ち着く
+fn scenario(crash: Option<(u64, bool)>) -> (u64, Vec<String>) {
+    let mut world = pair(&[("a", "A"), ("b", "B"), ("dir/c", "C"), ("d", "D"), ("e", "E"), ("keep", "K")]);
+    let root = world.devices[0].folder(M);
+    fs::rename(root.join("a"), root.join("t")).unwrap();
+    fs::rename(root.join("b"), root.join("a")).unwrap();
+    fs::rename(root.join("t"), root.join("b")).unwrap();
+    fs::rename(root.join("dir"), root.join("moved")).unwrap();
+    fs::write(root.join("moved/c"), "C changed").unwrap();
+    fs::remove_file(root.join("d")).unwrap();
+    fs::create_dir(root.join("new")).unwrap();
+    fs::write(root.join("new/f"), "F").unwrap();
+    world.devices[1].write(M, "e", "E from one");
+    world.offset += 3000;
+    {
+        let mut control = world.devices[1].control.borrow_mut();
+        control.calls = 0;
+        control.crash = crash;
+    }
+    world.settle();
+    let calls = world.devices[1].control.borrow().calls;
+    same(&world);
+    let shape = world.devices[0].shape(M);
+    for text in ["A", "B", "C changed", "E from one", "F", "K"] {
+        assert!(shape.values().any(|t| t == text), "{crash:?}: {text} がない {shape:?}");
+    }
+    for d in &world.devices {
+        let left = d.files("mine/.eisdrive/new");
+        assert!(left.is_empty(), "{crash:?}: new/ に残った {left:?}");
+    }
+    let mut out: Vec<_> = shape.into_iter().map(|(path, text)| format!("{path}={text}")).collect();
+    out.sort();
+    (calls, out)
+}
+
+#[test]
+fn crash_at_every_call() {
+    let (calls, _) = scenario(None);
+    assert!(calls > 20);
+    for n in 1..=calls {
+        for after in [false, true] {
+            scenario(Some((n, after)));
+        }
+    }
+}
+
+/// 残った記録を片づけられなければ、そのフォルダは止める
+#[test]
+fn unfinished_record_stops_the_folder() {
+    let mut world = pair(&[("a", "a"), ("keep", "K")]);
+    world.devices[0].write(M, "a", "changed");
+    world.run(0);
+    // 置き換えている途中で落ちて、開き直したあとも、ゴミ箱や入れ替えができない
+    world.devices[1].control.borrow_mut().broken.insert("swap");
+    world.run(1);
+    assert_eq!(world.devices[1].read(M, "a").as_deref(), Some("a"));
+    world.devices[1].control.borrow_mut().broken.clear();
+    world.offset += 3_700_000;
+    world.settle();
+    same(&world);
+    assert_eq!(world.devices[1].read(M, "a").as_deref(), Some("changed"));
+}
