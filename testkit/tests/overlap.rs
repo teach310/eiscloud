@@ -12,7 +12,7 @@ use std::task::{Context, Poll, Waker};
 use eiscloud_client::outside::{Incoming, Later, Net, Offline, Outside, PartInfo, Received, Reply, Wanted};
 use eiscloud_client::protocol::Scope;
 use eiscloud_client::store::Store;
-use eiscloud_client::{Body, Cloud, FileRef, NewFile, Options};
+use eiscloud_client::{Body, Cloud, Code, FileRef, NewFile, Options, Writer};
 
 /// 一度に書く量（256KB）より大きくして、部分の途中でも書かせる
 const PART: u64 = 300_000;
@@ -145,6 +145,8 @@ struct Play {
     tasks: Vec<Task>,
     group: String,
     helds: usize,
+    /// 持っている間は、指定した場所に受け取っている
+    saving: [Rc<()>; 3],
 }
 impl Play {
     fn side(&self, cloud: usize) -> Side {
@@ -156,7 +158,7 @@ impl Play {
         let keep_bytes = (cloud == 2).then_some(750_000);
         let store = Rc::new(Store::open(&self.dir).expect("開く"));
         let work = Box::pin(async move {
-            let options = Options { merge_ms: 0, keep_bytes, part_bytes: PART };
+            let options = Options { merge_ms: 0, keep_bytes, part_bytes: PART, keep_files: cloud != 1 };
             let opened = Cloud::open(store, Rc::new(side.clone()), Rc::new(side), options).await.expect("開く");
             *slot.borrow_mut() = Some(Rc::new(opened));
         });
@@ -232,8 +234,8 @@ impl Play {
     fn act(&mut self) {
         let cloud = self.dice.below(3);
         let Some(it) = self.slots[cloud].borrow().clone() else { return };
-        let group = self.group.clone();
-        match self.dice.below(16) {
+        let (seed, group) = (self.seed, self.group.clone());
+        match self.dice.below(20) {
             0..=4 => {
                 let n = [0, 0, 0, 1, 2][self.dice.below(5)];
                 self.receive(cloud, it, n);
@@ -254,6 +256,49 @@ impl Play {
             9..=11 => self.sql(&format!("DELETE FROM files WHERE id = '{}' AND state IN ('here', 'getting')", id(0))),
             // サーバーに、前に送りかけたものと中身が違うと言われたときと同じ
             12 | 13 => self.sql("DELETE FROM hashes WHERE body IN (SELECT body FROM files WHERE state IN ('here', 'unsent'))"),
+            // 置いてあるファイルを、写しを作らずに渡す
+            14 | 15 => {
+                let name = format!("n{}", self.helds);
+                self.helds += 1;
+                let work = Box::pin(async move {
+                    let path = it.staging().await.expect("作る").join(name);
+                    std::fs::write(&path, bytes(1)).expect("書く");
+                    let added = it.add_placed(&group, &path).await.expect("渡す");
+                    assert!((added.size, added.hash.as_str()) == (100_000, FILES[1].0) && !path.exists(), "種 {seed}");
+                    let put = |w: &mut Writer<'_>| w.put(&group, &added.id, "1", std::slice::from_ref(&added.id));
+                    it.write(put).await.expect("書く");
+                });
+                self.tasks.push(Task { cloud, work });
+            }
+            // 指定した場所に受け取る
+            16 | 17 => {
+                let to = self.dir.join(format!("to{cloud}"));
+                // 同時に2回は頼まない。やめたあとなら、前の読み書きがまだ残っていることはある
+                if Rc::strong_count(&self.saving[cloud]) > 1 {
+                    return;
+                }
+                let one = self.saving[cloud].clone();
+                let work = Box::pin(async move {
+                    let _one = one;
+                    match it.save_file(&group, &id(0), Some(&wanted(0)), &to, None).await {
+                        Ok(added) => {
+                            assert!(
+                                added.hash == FILES[0].0 && std::fs::read(&to).expect("読む") == bytes(0),
+                                "種 {seed}：渡した中身が違う"
+                            );
+                            std::fs::remove_file(&to).expect("消す");
+                        }
+                        // 前の受け取りが、まだ書いている
+                        Err(e) if e.0 == Code::Busy => {}
+                        // 前の受け取りが、名前を付けたあとでやめた
+                        Err(e) => {
+                            assert!(e.0 == Code::Invalid && std::fs::read(&to).expect("読む") == bytes(0), "種 {seed}：{e}");
+                            std::fs::remove_file(&to).expect("消す");
+                        }
+                    }
+                });
+                self.tasks.push(Task { cloud, work });
+            }
             // 「送れなかった分」にして、新しいまとまりに入れ直す
             _ => {
                 let key = format!("h{}", self.helds);
@@ -302,6 +347,7 @@ fn begin(root: &Path, seed: u64) -> Play {
         tasks: Vec::new(),
         group: String::new(),
         helds: 0,
+        saving: Default::default(),
     };
     p.open(0);
     p.drain();
@@ -336,10 +382,12 @@ fn play(root: &Path, seed: u64) -> usize {
     p.drain();
     p.check();
     let store = Store::open(&p.dir).expect("開く");
-    let used: i64 = store.raw.query_row("SELECT count(DISTINCT body) FROM files WHERE state <> 'getting'", [], |r| r.get(0)).expect("SQL");
-    let getting: i64 = store.raw.query_row("SELECT count(*) FROM files WHERE state = 'getting'", [], |r| r.get(0)).expect("SQL");
+    let used: i64 =
+        store.raw.query_row("SELECT count(DISTINCT body) FROM files WHERE state IN ('here', 'unsent')", [], |r| r.get(0)).expect("SQL");
+    let getting: i64 =
+        store.raw.query_row("SELECT count(*) FROM files WHERE state IN ('getting', 'adding')", [], |r| r.get(0)).expect("SQL");
     let there = std::fs::read_dir(p.dir.join("bodies")).map_or(0, |d| d.count() as i64);
-    assert!((used..=used + getting).contains(&there), "種 {seed}：中身が {there} 個、記録が {used} 個と受け取り中 {getting} 個");
+    assert!((used..=used + getting).contains(&there), "種 {seed}：中身が {there} 個、記録が {used} 個と途中のもの {getting} 個");
     p.resumed.get()
 }
 

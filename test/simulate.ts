@@ -393,7 +393,11 @@ class Simulation {
   async remove(d: Device, group: string, id: string): Promise<void> {
     this.show(d, ...(await flat(SERVICES.map((x) => d.cloud.items(x, group)))).map((i) => `${i.group}/${i.id}/${String(i.data)}`));
     for (const v of this.shown.get(d.store)!) if (v.startsWith(`${group}/${id}/`)) this.removed.add(v);
-    await d.remove(group, id);
+    const now = await d.cloud.item(group, id);
+    if (now.state === 'here' && this.r.chance(0.5)) {
+      this.w.now += 11;
+      await d.cloud.write((x) => x.removeIf(group, id, now.item.ver));
+    } else await d.remove(group, id);
     this.replaced(d, group, id);
   }
 
@@ -818,7 +822,13 @@ class Simulation {
     if (!this.pressed.get(d.store)?.has(group) && views.some((v) => v.group === group && v.scope === 'family')) this.press(d, group, new Set());
     this.wrote(d, group, id, token);
     this.w.now += 11;
-    await d.cloud.write((x) => x.put(group, id, token, files));
+    const now = await d.cloud.item(group, id);
+    const seen = now.state === 'here' ? now.item.ver : null;
+    if (this.r.chance(0.3)) {
+      // 見ていた版と違えば、何も書かない
+      await assert.rejects(d.cloud.write((x) => { x.put(group, id, token, files); x.removeIf(group, `${id}-`, 'x'); }), { code: 'changed' });
+      await d.cloud.write((x) => x.putIf(group, id, token, seen, files));
+    } else await d.cloud.write((x) => x.put(group, id, token, files));
     this.show(d, `${group}/${id}/${token}`);
     this.replaced(d, group, id, token);
     this.mayVanish.delete(token); // ここまで来たら「書けた」と返している
@@ -859,6 +869,14 @@ class Simulation {
     const views = await flat(SERVICES.map((s) => d.cloud.groups(s)));
     const items = await flat(SERVICES.map((s) => d.cloud.items(s)));
     this.show(d, ...items.map((i) => `${i.group}/${i.id}/${String(i.data)}`));
+    // 「消した印を見た」と言うのは、だれかが消した件だけ。見えなくなっただけのものを、消えたと言わない
+    const old = [...(this.shown.get(d.store) ?? [])];
+    if (old.length > 0) {
+      const [group, id] = r.pick(old).split('/') as [string, string];
+      const got = await d.cloud.item(group, id);
+      if (got.state === 'removed') assert.ok([...this.removed].some((v) => v.startsWith(`${group}/${id}/`)), `${group}/${id} は、だれも消していない`);
+      assert.equal(got.state === 'here', items.some((i) => i.group === group && i.id === id));
+    }
     const g = views.length > 0 ? r.pick(views) : null;
     const roll = r.int(100);
     if (!g || roll < 6) {

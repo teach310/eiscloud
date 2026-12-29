@@ -12,6 +12,7 @@ pub mod cloud;
 mod enqueue;
 pub mod error;
 pub mod files;
+mod folder;
 pub mod http;
 /// サーバーと同じ読み書き。写しを作らず、同じファイルを読む
 #[path = "../../server/src/json.rs"]
@@ -26,9 +27,10 @@ mod recover;
 pub mod store;
 mod wire;
 
-pub use bodies::Body;
-pub use cloud::{Cloud, GroupView, Held, ItemFile, ItemView, NewFile, Options, Outcome, Writer};
-pub use error::{Code, Error, Result};
+pub use bodies::{Body, FileHash, file_hash};
+pub use cloud::{Cloud, GroupView, Held, ItemFile, ItemView, NewFile, Options, Outcome, Presence, Unknown, Writer};
+pub use error::{Changed, Code, Error, PlaceError, Result, WriteError};
 pub use files::{FileState, FileView, Progress};
+pub use folder::Added;
 pub use store::Forgot;
 pub use wire::{Device, FileRef, History, Me, Person, Trash, Trashed, Usage, Version};

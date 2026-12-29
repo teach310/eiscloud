@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -119,6 +119,33 @@ try {
   });
   assert.equal(await hashOf(join(to, id)), big.hash);
   rmSync(join(to, id));
+  // 写しを増やさないやりとり。フォルダの使っている量も見る
+  process.env['EISCLOUD_KEEP'] = 'no';
+  const used = (...names: string[]) => Number(execFileSync('du', ['-sk', ...names.map((n) => join(dir, n))], { encoding: 'utf8' }).split('\n').reduce((sum, l) => sum + Number(l.split('\t')[0]), 0)) / 1024;
+  const placed = await scene(`${values.gb}GB の置いてあるファイルを渡す`, 'three', async (p) => {
+    await ok(p, 'register', cli(db, 'code', person));
+    await ok(p, 'sync');
+    const path = join(await p.ask('staging'), 'copy');
+    renameSync(big.path, path);
+    const before = used('three');
+    const from = performance.now();
+    const [id] = (await p.ask('place', g, 'placed', path)).split(' ');
+    return [id!, `${speed(from)}、使う量は ${before.toFixed(0)} MB から ${used('three').toFixed(0)} MB`];
+  });
+  await scene(`${values.gb}GB の渡したファイルを送る`, 'three', async (p) => {
+    const from = performance.now();
+    await ok(p, 'send');
+    return [null, `${speed(from)}、使う量は ${used('three').toFixed(0)} MB`];
+  });
+  const saved = join(dir, 'saved');
+  await scene(`${values.gb}GB のファイルを、指定した場所に受け取る`, 'three', async (p) => {
+    const from = performance.now();
+    await p.ask('save', g, placed, saved);
+    return [null, `${speed(from)}、使う量は、その場所のほかに ${used('three').toFixed(0)} MB`];
+  });
+  assert.equal(await hashOf(saved), big.hash);
+  rmSync(saved);
+  delete process.env['EISCLOUD_KEEP'];
   const six = await scene('6つのファイルを足して、送る', 'one', async (p) => {
     const ids: string[] = [];
     for (let i = 0; i < 6; i++) ids.push(await p.ask('attach', g, `s${i}`, (await make(`s${i}`, size / 16)).path));
@@ -147,7 +174,7 @@ try {
   await scene(`サーバーが、何も書いていないときの控えに戻ったので、${items} 件を送り直す`, 'one', async (p) => {
     await ok(p, 'sync');
     assert.equal(await p.ask('pending'), '0');
-    assert.equal(await p.ask('items', g), `${items + 7} ${items * 302 + 7 * 6}`);
+    assert.equal(await p.ask('items', g), `${items + 8} ${items * 302 + 8 * 6}`);
     return [null, ''];
   });
   const most = Math.max(...all.map((s) => s.max));

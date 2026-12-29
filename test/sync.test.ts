@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DAY, type Device, MIN, World } from './harness.ts';
-import type { CloudError } from '../src/client/index.ts';
+import { DAY, type Device, MIN, World, testing } from './harness.ts';
+import type { ChangedError, CloudError } from '../src/client/index.ts';
 
 async function twoDevices(scope: 'private' | 'family' = 'private') {
   const w = new World();
@@ -285,6 +285,9 @@ test('オンラインだけの動き：書けたら届いている。つなが�
   await lan.put(g, 'x', 'one');
   await phone.sync();
   assert.deepEqual(await phone.view(), { [`${g}/x`]: 'one' });
+  // 見ていた版と違えば、送る前に断る
+  await assert.rejects(lan.cloud.write((t) => t.putIf(g, 'x', 'no', null)), { code: 'changed' });
+  assert.deepEqual([await lan.cloud.pendingCount(), await lan.cloud.item(g, 'y')], [0, { state: 'unknown', why: 'missing' }]);
 
   lan.offline = true;
   const failed = await lan.put(g, 'x', 'two').then(() => null, (e: unknown) => e as { code: string; maybeSaved: boolean; retry(): Promise<void> });
@@ -337,5 +340,149 @@ test('サーバーが重い切り替えの途中で区切り、そこまでの�
   await settle(mac, other);
   await same(Object.fromEntries(groups.flatMap((g, n) => [[`${g}/x`, `first ${n}`], [`${g}/y`, `after ${n}`]])), phone, mac, other);
   for (const g of groups) assert.deepEqual((await history(phone, g, 'x')).length, 0);
+  w.end();
+});
+
+test('見ていた版のままのときだけ、書く、消す。1つでも変わっていたら、一緒に頼んだものも書かず、どれだったかが分かる', async () => {
+  const { w, a, b, g } = await twoDevices();
+  const ver = async (d: Device, id: string) => {
+    const got = await d.cloud.item(g, id);
+    return got.state === 'here' ? got.item.ver : null;
+  };
+  const v0 = (await ver(a, 'x'))!;
+  assert.equal(await ver(b, 'x'), v0);
+  assert.equal((await a.cloud.items('notes'))[0]!.ver, v0);
+
+  // 書いた版は、サーバーに入っても変わらず、別の端末にも同じ版で届く
+  w.now += MIN;
+  const v1 = await a.cloud.write((t) => t.putIf(g, 'x', 'v1', v0));
+  assert.notEqual(v1, v0);
+  assert.equal(await ver(a, 'x'), v1);
+  await settle(a, b);
+  assert.deepEqual([await ver(a, 'x'), await ver(b, 'x')], [v1, v1]);
+
+  const before = [await b.view(), await b.cloud.pendingCount()];
+  await assert.rejects(b.cloud.write((t) => {
+    t.put(g, 'new', 1);
+    t.putIf(g, 'x', 'old', v0);
+    t.removeIf(g, 'x', v0);
+    t.removeIf(g, 'nothing', v0);
+    t.putIf(g, 'y', 1, null);
+    t.share(g, 'family');
+  }), (e: ChangedError) => {
+    assert.equal(e.code, 'changed');
+    assert.deepEqual(e.items, [{ group: g, id: 'x' }, { group: g, id: 'nothing' }]);
+    return true;
+  });
+  await assert.rejects(b.cloud.write((t) => t.putIf(g, 'x', 'there', null)), { code: 'changed' });
+  assert.deepEqual([await b.view(), await b.cloud.pendingCount()], before);
+
+  // 同じ write の中では、先に頼んだものを見る。続けて書いた分をまとめても、いまの版が分かる
+  w.now += MIN;
+  await b.cloud.write((t) => {
+    const y = t.putIf(g, 'y', 1, null);
+    const next = t.putIf(g, 'y', 2, y);
+    t.removeIf(g, 'x', v1);
+    t.putIf(g, 'x', 'again', null);
+    t.putIf(g, 'y', 3, next);
+  });
+  await settle(b, a);
+  await same({ [`${g}/x`]: 'again', [`${g}/y`]: 3 }, a, b);
+  await b.cloud.write((t) => t.removeIf(g, 'y', 'x'.repeat(32))).then(() => assert.fail(), (e: CloudError) => assert.equal(e.code, 'changed'));
+  w.end();
+});
+
+test('まだ届いていない版があるのを知らずに、見ていた版のまま消しても、届いていなかった版は残る', async () => {
+  const { w, a, b, g } = await twoDevices();
+  const [seen] = await b.cloud.items('notes');
+  w.now += MIN;
+  await a.put(g, 'x', '新しい');
+  await a.sync();
+  w.now += MIN;
+  await b.cloud.write((t) => t.removeIf(g, 'x', seen!.ver));
+  await settle(b, a);
+  await same({ [`${g}/x`]: '新しい' }, a, b);
+  // 書いたときは、あとから書いたほうが残り、負けたほうは履歴にある
+  const now = (await b.cloud.items('notes'))[0]!.ver;
+  w.now += MIN;
+  await a.put(g, 'x', 'a');
+  await a.sync();
+  w.now += MIN;
+  await b.cloud.write((t) => t.putIf(g, 'x', 'b', now));
+  await settle(b, a);
+  await same({ [`${g}/x`]: 'b' }, a, b);
+  assert.deepEqual((await history(a, g, 'x')).filter((v) => v.lost).map((v) => v.data), ['a']);
+  w.end();
+});
+
+test('件がないとき、消した印を見たのか、見えないだけなのかを、分けて答える', async () => {
+  const w = new World();
+  const [one, two] = [w.person('one'), w.person('two')];
+  const [a, b, c] = [await w.device(one), await w.device(one), await w.device(two)];
+  const none = (why: string) => ({ state: 'unknown', why });
+  const g = await a.create('notes', 'family');
+  const [x, y] = ['x', 'y'];
+  await a.put(g, x, 1);
+  await a.put(g, y, 1);
+  assert.deepEqual(await b.cloud.item(g, x), none('receiving')); // まだ1度も受け取っていない
+  await settle(a, b, c);
+  for (const d of [a, b, c]) assert.deepEqual((await d.cloud.item(g, x)), { state: 'here', item: (await d.cloud.items('notes')).find((i) => i.id === x) });
+  assert.deepEqual(await c.cloud.item(g, 'z'), none('missing'));
+  assert.deepEqual(await c.cloud.item(`${one}.${'0'.repeat(32)}`, x), none('hidden'));
+
+  await a.remove(g, x);
+  assert.deepEqual(await a.cloud.item(g, x), { state: 'removed', pending: true });
+  assert.equal((await b.cloud.item(g, x)).state, 'here');
+  await settle(a, b, c);
+  for (const d of [a, b, c]) assert.deepEqual(await d.cloud.item(g, x), { state: 'removed', pending: false });
+
+  // 見えなくなったのは、消えたのではない。その間に消えていても、家族には分からない
+  await a.share(g, 'private');
+  await settle(a, b, c);
+  assert.deepEqual([await c.cloud.item(g, y), await c.cloud.item(g, x)], [none('hidden'), none('hidden')]);
+  await a.remove(g, y);
+  await a.share(g, 'family');
+  await settle(a, b, c);
+  assert.deepEqual([await c.cloud.item(g, y), await c.cloud.item(g, x)], [none('missing'), none('missing')]);
+  assert.deepEqual(await b.cloud.item(g, y), { state: 'removed', pending: false });
+
+  // 登録し直すと、それより前に消した印は届かない。受け取り終えるまでは、そうだと分かる
+  await a.cloud.forget();
+  assert.deepEqual(await a.cloud.item(g, y), none('receiving'));
+  await a.register();
+  await a.sync();
+  assert.deepEqual(await a.cloud.item(g, y), none('missing'));
+  w.end();
+});
+
+test('何ページも受け取っている途中は、手元にない件を「まだ受け取り終えていない」と答える', async () => {
+  const { w, p, a, b, g } = await twoDevices();
+  await a.cloud.write((x) => { for (let i = 0; i < 1200; i++) x.put(g, `s${i}`, i); });
+  await a.sync();
+  const why = async (d: Device) => {
+    const got = await d.cloud.item(g, 's1199');
+    return got.state === 'unknown' ? got.why : got.state;
+  };
+  for (const d of [b, await w.device(p)]) {
+    const seen: string[] = [];
+    d.afterReply = async () => void seen.push(await why(d));
+    await d.sync();
+    seen.shift(); // 1ページ目を記録に入れる前
+    assert.deepEqual(new Set(seen), new Set(['receiving']));
+    assert.equal(await why(d), 'here');
+  }
+  w.end();
+});
+
+// 型の検査を通らない呼び出しで、版の確認が黙って外れないように。Rust 版では起きない
+test('putIf と removeIf は、見ていた版を省くと断る', { skip: testing.client !== 'ts' }, async () => {
+  const w = new World();
+  const d = await w.device(w.person('one'));
+  const g = await d.create('notes', 'private');
+  await d.put(g, 'x', 'one');
+  const none = undefined as unknown as string;
+  await assert.rejects(d.cloud.write((t) => t.putIf(g, 'x', 'two', none)), { code: 'invalid' });
+  await assert.rejects(d.cloud.write((t) => t.removeIf(g, 'x', none)), { code: 'invalid' });
+  assert.deepEqual(await d.view(), { [`${g}/x`]: 'one' });
   w.end();
 });

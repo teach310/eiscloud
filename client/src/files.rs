@@ -10,7 +10,7 @@ use rusqlite::{Row, params};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, Semaphore};
 
-use crate::bodies::{Body, CHUNK, Writing};
+use crate::bodies::{Body, CHUNK, Writing, root};
 use crate::cloud::{Cloud, Outcome};
 use crate::enqueue::view;
 use crate::error::{Code, Result};
@@ -57,7 +57,7 @@ pub struct FileView {
     /// サーバーに届いた量。`Receiving` なら、端末に届いた量
     pub done: i64,
     pub state: FileState,
-    /// `Full` なら、サーバーに置く場所がない。空けば送る
+    /// `Full` なら、サーバーに置く場所がない。空けば送る。`Changed` なら、足したあとで中身が書き換えられていて、もう送らない
     pub error: Option<Code>,
 }
 /// 受け取っている量と、全部の量
@@ -88,7 +88,7 @@ pub(crate) struct Files {
     /// いま送っているファイル
     active: RefCell<Option<Rc<Active>>>,
     /// 受け取り始められる残りの数
-    slots: Semaphore,
+    pub slots: Semaphore,
     receiving: RefCell<HashMap<Key, Rc<Getting>>>,
     /// 消したファイルの中身が、まだ置き場にある
     dropped: Cell<bool>,
@@ -140,10 +140,17 @@ fn status_error(status: u16) -> Code {
         _ => Code::Server,
     }
 }
-fn root(hashes: &[String]) -> String {
-    hex(&Sha256::digest(hashes.concat()))
-}
 // ---- 同期の中で、ファイルの記録を直す ----
+
+/// まとまりが見える。オフラインで作ったまとまりは、送り終えるまで groups にない
+const VISIBLE: &str =
+    "(EXISTS (SELECT 1 FROM groups g WHERE g.k = files.group_id) OR EXISTS (SELECT 1 FROM outbox o WHERE o.group_id = files.group_id))";
+
+/// give_file で渡されて、まだサーバーが預かっていないもの。まとまりが見えなくなった時を覚え、また見えたら忘れる
+fn mark_unseen(tx: &Tx<'_>, now: i64) -> Result<()> {
+    tx.run(&format!("UPDATE files SET unseen = ? WHERE given = 1 AND unseen IS NULL AND NOT {VISIBLE}"), [now])?;
+    tx.run(&format!("UPDATE files SET unseen = NULL WHERE unseen IS NOT NULL AND {VISIBLE}"), []).map(drop)
+}
 
 /// 使う変更がなくなった、まだ送っていないファイル。すぐには消さず、ここから数えて 7 日残す。付け直すことがあるため。
 /// ids は、ファイルの ID を選ぶ SQL
@@ -157,7 +164,9 @@ pub(crate) fn unlink_op(tx: &Tx<'_>, group: &str, k: i64, now: i64) -> Result<()
 }
 /// もう見えないファイルを、端末から消す。which は、どの行か
 fn drop_files(tx: &Tx<'_>, which: &str, args: &[&str], dropped: &Cell<bool>) -> Result<()> {
-    let which = format!("gone = 0 AND {which}");
+    // give_file が足している途中のものは、消さない。まとまりが見えなくなったら、give_file が元の場所に戻す
+    // give_file で渡されたものは、サーバーが預かるまで、この端末にしかない。長く見えないときに tidy が消すだけ
+    let which = format!("gone = 0 AND NOT (added = 0 AND state = 'adding') AND NOT (given = 1 AND state = 'unsent') AND {which}");
     let args = || rusqlite::params_from_iter(args);
     // 控えから戻したあとは、中身を持つのがこの端末だけかもしれない。送り終えてから消す
     tx.run(&format!("UPDATE files SET state = 'unsent', resend = 1, gone = 1, checking = 0 WHERE lost IS NOT NULL AND {which}"), args())?;
@@ -167,7 +176,8 @@ fn drop_files(tx: &Tx<'_>, which: &str, args: &[&str], dropped: &Cell<bool>) -> 
     Ok(())
 }
 /// まとまりが見えなくなった。まだ送っていない、自分が足したものだけは残す
-pub(crate) fn group_gone(tx: &Tx<'_>, group: &str, dropped: &Cell<bool>) -> Result<()> {
+pub(crate) fn group_gone(tx: &Tx<'_>, group: &str, now: i64, dropped: &Cell<bool>) -> Result<()> {
+    mark_unseen(tx, now)?;
     drop_files(tx, &format!("group_id = ? AND NOT {ONLY_HERE} AND NOT (added = 1 AND {IN_USE})"), &[group], dropped)
 }
 /// まとまりを受け取り直す。受け取り終えてから、まだ使われているかを見る
@@ -175,11 +185,11 @@ pub(crate) fn group_again(tx: &Tx<'_>, group: &str) -> Result<()> {
     tx.run("UPDATE files SET checking = 1 WHERE group_id = ? AND gone = 0", [group]).map(drop)
 }
 /// 受け取り終えたあと、見えなくなったまとまりのものと、受け取り直したまとまりでもう使われていないものを、端末から消す
-pub(crate) fn check(tx: &Tx<'_>, dropped: &Cell<bool>) -> Result<()> {
-    // オフラインで作ったまとまりは、送り終えるまで groups にない
-    let keep =
-        "((EXISTS (SELECT 1 FROM groups g WHERE g.k = files.group_id) OR EXISTS (SELECT 1 FROM outbox o WHERE o.group_id = files.group_id))
-      AND (checking = 0 OR EXISTS (SELECT 1 FROM refs r WHERE r.group_id = files.group_id AND r.id = files.id AND r.hash = files.hash)))";
+pub(crate) fn check(tx: &Tx<'_>, now: i64, dropped: &Cell<bool>) -> Result<()> {
+    mark_unseen(tx, now)?;
+    let keep = format!(
+        "({VISIBLE} AND (checking = 0 OR EXISTS (SELECT 1 FROM refs r WHERE r.group_id = files.group_id AND r.id = files.id AND r.hash = files.hash)))"
+    );
     drop_files(tx, &format!("NOT {keep} AND NOT {ONLY_HERE} AND NOT (added = 1 AND {IN_USE})"), &[], dropped)?;
     tx.run("UPDATE files SET checking = 0 WHERE checking = 1 AND gone = 0", [])?;
     tx.run("UPDATE files SET denied = 0 WHERE denied = 1 AND gone = 0 AND EXISTS (SELECT 1 FROM groups g WHERE g.k = files.group_id)", [])
@@ -254,7 +264,7 @@ impl Cloud {
         let body = new_id(&*self.outside);
         self.write_as(&me.key, |tx| {
             tx.run(
-                "INSERT INTO files VALUES (?, ?, 0, NULL, 'adding', ?, 1, ?, 0, 0, 0, 0, NULL, 0, 0, NULL)",
+                "INSERT INTO files VALUES (?, ?, 0, NULL, 'adding', ?, 1, ?, 0, 0, 0, 0, NULL, 0, 0, NULL, 0, NULL)",
                 params![group, id, body, self.outside.now()],
             )
         })?;
@@ -373,17 +383,42 @@ impl Cloud {
     }
     /// 記録から消したファイルの中身を、置き場から消す。大きいので、記録の書き込みとは分ける。できなければ、次の機会に消す
     pub(crate) async fn clean_up(&self) {
+        if !self.options.keep_files {
+            let _ = self.let_go();
+        }
         if self.files.dropped.take() && self.collect().await.is_err() {
             self.files.dropped.set(true);
         }
+    }
+    /// 端末に残さない動きのとき、サーバーから取り直せるようになったものを消す。
+    /// 預けた直後に控えから戻ると、使う件が断られ、中身がもう一度要る。だから、使う件が入るまでは持っておく
+    fn let_go(&self) -> Result<()> {
+        let which = format!("state = 'here' AND lost IS NULL AND NOT {IN_USE}");
+        if self.store.read(|tx| tx.get(&format!("SELECT 1 FROM files WHERE {which} LIMIT 1"), [], |_| Ok(())))?.is_some()
+            && self.store.tx(|tx| tx.run(&format!("DELETE FROM files WHERE {which}"), []))? > 0
+        {
+            self.files.dropped.set(true);
+        }
+        Ok(())
     }
     pub(crate) fn dropped(&self) -> &Cell<bool> {
         &self.files.dropped
     }
     /// 開いたときの片づけ
     pub(crate) async fn tidy(&self) -> Result<()> {
-        let old = self.outside.now() - UNUSED_MS;
+        // 片づけられなくても、ほかの片づけはする
+        let _ = away(&*self.outside, self.store.staging.sweep()).await;
+        let _ = self.sweep_saving().await;
+        if !self.options.keep_files {
+            self.let_go()?;
+        }
+        let now = self.outside.now();
+        let old = now - UNUSED_MS;
         self.store.tx(|tx| {
+            // 先に見直すので、また見えたものは消えない
+            mark_unseen(tx, now)?;
+            // 「送れなかった分」などが使う間は残す。本人が入れ直せるように
+            tx.run(&format!("DELETE FROM files WHERE given = 1 AND state = 'unsent' AND unseen <= ? AND NOT {IN_USE}"), [old])?;
             tx.run(
                 &format!("DELETE FROM files WHERE (state = 'adding' OR (state = 'unsent' AND resend = 0)) AND at <= ? AND NOT {IN_USE}"),
                 [old],
@@ -413,6 +448,7 @@ impl Cloud {
                     let (size, sent, state, ask): (i64, i64, String, bool) = (r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
                     let error = match r.get::<_, Option<String>>(6)?.as_deref() {
                         Some("full") => Some(Code::Full),
+                        Some("changed") => Some(Code::Changed),
                         Some(_) => Some(Code::Server),
                         None => None,
                     };
@@ -515,7 +551,11 @@ impl Cloud {
                     self.changed();
                     continue;
                 }
-                Err(e) => Some(if e.0 == Code::Full { "full" } else { "server" }),
+                Err(e) => Some(match e.0 {
+                    Code::Full => "full",
+                    Code::Changed => "changed",
+                    _ => "server",
+                }),
             };
             if let Some(error) = failure {
                 let wrote =
@@ -537,7 +577,7 @@ impl Cloud {
         // 見えなくなったものは、もう捨てるだけなので、要るかを尋ねない。要る件を、ほかの端末がまだ送り直していないだけかもしれない
         let sql = format!(
             "SELECT group_id, id, size, hash, body, resend, ask AND NOT gone AND NOT {WAITING}, lost FROM files
-             WHERE state = 'unsent' AND denied = 0 AND (resend = 1 OR {WAITING})
+             WHERE state = 'unsent' AND denied = 0 AND error IS NOT 'changed' AND (resend = 1 OR {WAITING})
                AND (group_id, id) > (?, ?) ORDER BY group_id, id"
         );
         let none = Key::default();
@@ -677,6 +717,11 @@ impl Cloud {
                     }
                     // 送りかけが期限で消えた、別の Cloud が同じ部分を送っている、途中で中身が壊れた
                     404 | 409 | 422 => {
+                        // 自分の側の中身が、前に計算したときと違っていないか
+                        let piece = body.slice(from, part.min(f.size - from));
+                        if reply.status == 422 && away(&*self.outside, move || piece.hash()).await?? != hashes[n] {
+                            return Err(Code::Changed.into());
+                        }
                         if reply.status == 409 {
                             self.outside.sleep(500 + (chance(&*self.outside) * 1500.0) as u64).await;
                         }
@@ -691,6 +736,9 @@ impl Cloud {
             }
             self.go_on(key, f, active).await?;
             let hash = root(&hashes);
+            if f.hash.as_ref().is_some_and(|known| *known != hash) {
+                return Err(Code::Changed.into());
+            }
             let finished = self.call("/v1/files/finish", at().text("hash", &hash).end(), Some(key)).await?;
             match finished.status {
                 200 => return self.sent(key, f, Some(&hash)).await,
@@ -727,7 +775,7 @@ impl Cloud {
             tx.run(
                 &format!(
                     "UPDATE files SET state = 'here', hash = coalesce(?5, hash), sent = size, resend = 0, ask = 0, denied = 0, lost = NULL,
-                     error = NULL WHERE {SAME}"
+                     error = NULL, given = 0, unseen = NULL WHERE {SAME}"
                 ),
                 params![f.group, f.id, f.resend, f.lost, hash],
             )?;
@@ -752,7 +800,8 @@ impl Cloud {
         self.write_as(key, |tx| {
             tx.run(
                 &format!(
-                    "UPDATE files SET state = iif(added, 'unsent', 'here'), resend = 0, ask = 0, lost = NULL, sent = 0, at = ?5
+                    "UPDATE files SET state = iif(added, 'unsent', 'here'), resend = 0, ask = 0, lost = NULL, sent = 0, at = ?5,
+                       given = 0, unseen = NULL
                      WHERE {SAME} AND gone = 0"
                 ),
                 params![f.group, f.id, f.resend, f.lost, self.outside.now()],
@@ -832,6 +881,39 @@ impl Cloud {
     /// from には、履歴やゴミ箱で受け取った、前の版のファイルを渡す。省くと、いまの件から探す
     pub async fn open_file(&self, group: &str, id: &str, from: Option<&FileRef>, progress: Option<Progress>) -> Result<Body> {
         let me = self.me_now()?;
+        let (r, had) = self.find(&me, group, id, from).await?;
+        if let Some(body) = had {
+            return Ok(body);
+        }
+        if r.missing {
+            return Err(Code::NoFile.into());
+        }
+
+        // 同じファイルを2回開いたら、1回だけ受け取る。受け取っていた呼び出しがやめたら、待っていた1つが続ける
+        let at: Key = (group.into(), id.into());
+        let getting = self.files.receiving.borrow_mut().entry(at.clone()).or_default().clone();
+        /// 待つ人がいなくなったら、受け取っていないことにする
+        struct Leave<'a>(&'a Files, Key, Rc<Getting>);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                // 表、これ、呼び出しの手元、の3つだけなら、ほかに待つ人はいない
+                if Rc::strong_count(&self.2) <= 3 {
+                    self.0.receiving.borrow_mut().remove(&self.1);
+                }
+            }
+        }
+        let _leave = Leave(&self.files, at, getting.clone());
+        if let Some(progress) = &progress {
+            getting.watchers.borrow_mut().push(Rc::downgrade(progress));
+        }
+        let work = async || {
+            let _slot = self.files.slots.acquire().await.map_err(|_| Code::Local)?;
+            self.receive(&me, group, &r, &getting).await
+        };
+        getting.once.run(|| (), work).await
+    }
+    /// どのファイルか。端末にあれば、中身も
+    pub(crate) async fn find(&self, me: &Account, group: &str, id: &str, from: Option<&FileRef>) -> Result<(FileRef, Option<Body>)> {
         let found = self.store.read(|tx| {
             let read = |r: &Row<'_>| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?));
             let sql = format!("SELECT size, hash, gone = 0 AND state IN ('here', 'unsent'), state = 'unsent' AND {ONLY_HERE} FROM files WHERE group_id = ? AND id = ?");
@@ -864,34 +946,9 @@ impl Cloud {
         if let Some(f) = had
             && let Some(body) = self.body(&f.body, f.size).await?
         {
-            return Ok(body);
+            return Ok((r, Some(body)));
         }
-        if r.missing {
-            return Err(Code::NoFile.into());
-        }
-
-        // 同じファイルを2回開いたら、1回だけ受け取る。受け取っていた呼び出しがやめたら、待っていた1つが続ける
-        let at: Key = (group.into(), id.into());
-        let getting = self.files.receiving.borrow_mut().entry(at.clone()).or_default().clone();
-        /// 待つ人がいなくなったら、受け取っていないことにする
-        struct Leave<'a>(&'a Files, Key, Rc<Getting>);
-        impl Drop for Leave<'_> {
-            fn drop(&mut self) {
-                // 表、これ、呼び出しの手元、の3つだけなら、ほかに待つ人はいない
-                if Rc::strong_count(&self.2) <= 3 {
-                    self.0.receiving.borrow_mut().remove(&self.1);
-                }
-            }
-        }
-        let _leave = Leave(&self.files, at, getting.clone());
-        if let Some(progress) = &progress {
-            getting.watchers.borrow_mut().push(Rc::downgrade(progress));
-        }
-        let work = async || {
-            let _slot = self.files.slots.acquire().await.map_err(|_| Code::Local)?;
-            self.receive(&me, group, &r, &getting).await
-        };
-        getting.once.run(|| (), work).await
+        Ok((r, None))
     }
     fn received(&self, getting: &Getting, done: u64, size: u64) {
         getting.done.set(done);
@@ -919,6 +976,17 @@ impl Cloud {
         };
         loop {
             let old = self.store.read(row)?;
+            // give_file が足している途中。行を書き換えると、渡されたファイルが片づけで消えるので、端末に残さずに受け取る
+            if old.as_ref().is_some_and(|o| o.state == "adding") {
+                let (bodies, name) = (self.store.bodies.clone(), new_id(&*self.outside));
+                let at = name.clone();
+                if let Some(mut to) = away(&*self.outside, move || bodies.create(&at)).await?? {
+                    to.place = None;
+                    self.files.dropped.set(true);
+                    return Ok(Begun::Left(Sink::new(name, to, size, Vec::new())));
+                }
+                continue;
+            }
             match &old {
                 Some(old) if old.state == "unsent" => return Err(Code::NoFile.into()),
                 // 待つ間に、別の Cloud が受け取り終えた
@@ -944,7 +1012,7 @@ impl Cloud {
                     return Ok(false);
                 }
                 tx.run(
-                    "INSERT OR REPLACE INTO files VALUES (?1, ?2, ?3, NULL, 'getting', ?4, 0, ?5, ?3, 0, 0, 0, NULL, 0, 0, NULL)",
+                    "INSERT OR REPLACE INTO files VALUES (?1, ?2, ?3, NULL, 'getting', ?4, 0, ?5, ?3, 0, 0, 0, NULL, 0, 0, NULL, 0, NULL)",
                     params![group, r.id, r.size, name, self.outside.now()],
                 )?;
                 Ok(true)
@@ -959,7 +1027,7 @@ impl Cloud {
             }
             let (bodies, at) = (self.store.bodies.clone(), name.clone());
             if let Some(to) = away(&*self.outside, move || bodies.create(&at)).await?? {
-                return Ok(Begun::Left(Sink { name, to, size, hash: Sha256::new(), hashes: Vec::new(), full: 0 }));
+                return Ok(Begun::Left(Sink::new(name, to, size, Vec::new())));
             }
         }
     }
@@ -989,17 +1057,44 @@ impl Cloud {
         })
         .await??;
         self.store.tx(|tx| tx.run("DELETE FROM hashes WHERE body = ? AND n >= ?", params![name, hashes.len() as i64]))?;
-        Ok(Some(Sink { name: name.into(), to, size, hash: Sha256::new(), full: hashes.len(), hashes }))
+        Ok(Some(Sink::new(name.into(), to, size, hashes)))
     }
     async fn receive(&self, me: &Account, group: &str, r: &FileRef, getting: &Getting) -> Result<Body> {
-        let (part, mut sink) = match self.begin(me, group, r).await? {
+        let mut sink = match self.begin(me, group, r).await? {
             Begun::Here(body) => return Ok(body),
-            Begun::Left(sink) => (self.options.part_bytes, sink),
+            Begun::Left(sink) => sink,
         };
         let (name, size) = (sink.name.clone(), sink.size);
-        let mut done = sink.to.len;
-        self.received(getting, done, size);
+        self.received(getting, sink.to.len, size);
 
+        sink = self.pull(me, group, r, sink, &|done| self.received(getting, done, size)).await?;
+        if sink.to.len != size || sink.root() != r.hash {
+            self.give_up(group, &r.id, &sink.name).await?;
+            return Err(Code::Server.into());
+        }
+        if size == 0 {
+            // ほかの大きさなら、部分ごとに書き切っている
+            sink = away(&*self.outside, move || sink.to.flush(true).map(|()| sink)).await??;
+        }
+        let kept = self.write_as(&me.key, |tx| {
+            if sink.to.place.is_some() {
+                let mine = "UPDATE files SET state = 'here', hash = ? WHERE group_id = ? AND id = ? AND body = ? AND state = 'getting'";
+                if tx.run(mine, [&r.hash, group, &r.id, &name])? > 0 {
+                    return Ok(true);
+                }
+            }
+            // 端末に残せなかった。置き場が足りないだけなら渡す。待つ間に、まとまりが見えなくなったのなら、渡さない
+            if view(tx, &me.person, group)?.is_none() { Err(Code::NotFound.into()) } else { Ok(false) }
+        });
+        if !matches!(kept, Ok(true)) {
+            self.collect().await?;
+            kept?;
+        }
+        Ok(sink.to.body())
+    }
+    /// 残りを受け取って、書く。申告より多く届いたら、そこでやめる（大きさが size と合わなくなる）
+    pub(crate) async fn pull(&self, me: &Account, group: &str, r: &FileRef, mut sink: Sink, tell: &dyn Fn(u64)) -> Result<Sink> {
+        let (part, size, mut done) = (self.options.part_bytes, sink.size, sink.to.len);
         if done < size {
             let mut body = self.ask_file(me, group, r, done).await?;
             let mut buf = Vec::new();
@@ -1023,35 +1118,13 @@ impl Cloud {
                 if ended {
                     break;
                 }
-                self.received(getting, done, size);
+                tell(done);
             }
             if done < size {
                 return Err(Code::Offline.into());
             }
         }
-        if done != size || root(&sink.hashes) != r.hash {
-            self.give_up(group, &r.id, &sink.name).await?;
-            return Err(Code::Server.into());
-        }
-        if size == 0 {
-            // ほかの大きさなら、部分ごとに書き切っている
-            sink = away(&*self.outside, move || sink.to.flush(true).map(|()| sink)).await??;
-        }
-        let kept = self.write_as(&me.key, |tx| {
-            if sink.to.place.is_some() {
-                let mine = "UPDATE files SET state = 'here', hash = ? WHERE group_id = ? AND id = ? AND body = ? AND state = 'getting'";
-                if tx.run(mine, [&r.hash, group, &r.id, &name])? > 0 {
-                    return Ok(true);
-                }
-            }
-            // 端末に残せなかった。置き場が足りないだけなら渡す。待つ間に、まとまりが見えなくなったのなら、渡さない
-            if view(tx, &me.person, group)?.is_none() { Err(Code::NotFound.into()) } else { Ok(false) }
-        });
-        if !matches!(kept, Ok(true)) {
-            self.collect().await?;
-            kept?;
-        }
-        Ok(sink.to.body())
+        Ok(sink)
     }
     async fn ask_file(&self, me: &Account, group: &str, r: &FileRef, from: u64) -> Result<Box<dyn crate::outside::Incoming>> {
         let mut wait = BUSY_MS;
@@ -1079,7 +1152,8 @@ impl Cloud {
             let full;
             (sink, full) = away(&*self.outside, move || sink.push(buf, part, limit)).await??;
             let Some(buf) = full else { break };
-            if !self.evict(&name, false).await? {
+            // 置き場の外に書いているなら、置き場を空けても足りるとは限らない
+            if sink.outside || !self.evict(&name, false).await? {
                 if sink.to.place.take().is_none() {
                     return Err(Code::DeviceFull.into());
                 }
@@ -1124,10 +1198,12 @@ enum Begun {
     Left(Sink),
 }
 /// 受け取った分を書く所
-struct Sink {
-    /// 中身の名前
+pub(crate) struct Sink {
+    /// 中身の名前。置き場の外なら、空
     name: String,
-    to: Writing,
+    pub to: Writing,
+    /// 使う側が指定した場所。途中のことを、記録に残さない
+    outside: bool,
     /// 全部の大きさ
     size: u64,
     /// いまの部分の、ここまでのハッシュ
@@ -1138,8 +1214,16 @@ struct Sink {
     full: usize,
 }
 impl Sink {
+    /// hashes は、to に書き終わっている部分の分
+    pub fn new(name: String, to: Writing, size: u64, hashes: Vec<String>) -> Sink {
+        Sink { name, outside: to.place.is_none(), to, size, hash: Sha256::new(), full: hashes.len(), hashes }
+    }
+    /// 全部のハッシュ
+    pub fn root(&self) -> String {
+        root(&self.hashes)
+    }
     /// 1つの部分に収まる分を足す。置き場が足りなければ、足さずに返す
-    fn push(mut self, buf: Vec<u8>, part: u64, limit: Option<u64>) -> std::io::Result<(Sink, Option<Vec<u8>>)> {
+    pub fn push(mut self, buf: Vec<u8>, part: u64, limit: Option<u64>) -> std::io::Result<(Sink, Option<Vec<u8>>)> {
         if !self.to.push(&buf, limit)? {
             return Ok((self, Some(buf)));
         }

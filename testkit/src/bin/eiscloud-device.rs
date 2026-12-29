@@ -3,6 +3,7 @@
 //!
 //!     eiscloud-device <フォルダ> <サーバー>
 //!
+//! 環境変数 EISCLOUD_KEEP が no なら、サーバーから取り直せるファイルを、端末に残さない。
 //! フォルダが - なら、記録を開かずに待つだけ。メモリを比べる元にする
 
 #![forbid(unsafe_code)]
@@ -41,7 +42,16 @@ fn main() {
             return while lines.recv().await.is_some() {};
         }
         let store = Rc::new(Store::open(Path::new(&dir)).expect("開く"));
-        let cloud = Rc::new(Cloud::open(store, Rc::new(net), Rc::new(System), Options::default()).await.expect("開く"));
+        let cloud = Rc::new(
+            Cloud::open(
+                store,
+                Rc::new(net),
+                Rc::new(System),
+                Options { keep_files: std::env::var("EISCLOUD_KEEP").as_deref() != Ok("no"), ..Options::default() },
+            )
+            .await
+            .expect("開く"),
+        );
         println!("ready");
         let mut running = None;
         while let Some(line) = lines.recv().await {
@@ -63,7 +73,7 @@ async fn answer(cloud: &Rc<Cloud>, line: &str, running: &mut Option<JoinHandle<(
         ["many", group, count, bytes] => {
             let (count, data) = (number(count), format!("\"{}\"", "x".repeat(number(bytes))));
             for from in (0..count).step_by(200) {
-                cloud.write(|w| (from..count.min(from + 200)).for_each(|n| w.put(group, &format!("i{n}"), &data, &[]))).await?;
+                cloud.write(|w| (from..count.min(from + 200)).for_each(|n| drop(w.put(group, &format!("i{n}"), &data, &[])))).await?;
             }
             "ok".into()
         }
@@ -72,6 +82,15 @@ async fn answer(cloud: &Rc<Cloud>, line: &str, running: &mut Option<JoinHandle<(
             cloud.write(|w| w.put(group, item, "\"file\"", std::slice::from_ref(&id))).await?;
             id
         }
+        // 置いてあるファイルを、写しを作らずに渡す
+        ["staging"] => cloud.staging().await?.to_str().expect("文字").to_owned(),
+        ["place", group, item, path] => {
+            let added = cloud.add_placed(group, Path::new(path)).await?;
+            cloud.write(|w| w.put(group, item, "\"file\"", std::slice::from_ref(&added.id))).await?;
+            format!("{} {}", added.id, added.hash)
+        }
+        // 指定した場所に受け取る
+        ["save", group, id, to] => cloud.save_file(group, id, None, Path::new(to), None).await?.hash,
         ["sync"] => outcome(cloud.sync().await),
         ["send"] => outcome(cloud.send_files().await),
         ["pending"] => cloud.pending_count()?.to_string(),

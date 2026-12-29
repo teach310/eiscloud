@@ -240,7 +240,7 @@ export class Device {
     const { code } = accounts.has(this.person) ? accounts.issueCode(this.person)! : accounts.issueRebuild('back');
     await this.cloud.register(code, 'test');
   }
-  put(group: string, id: string, data: unknown): Promise<void> {
+  put(group: string, id: string, data: unknown): Promise<string> {
     this.world.now += 11;
     return this.cloud.write((w) => w.put(group, id, data));
   }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -111,6 +111,38 @@ test('送っている途中、受け取っている途中で強制終了して�
   const next = await s.start('two');
   assert.equal(await next.ask('open', g, to, id), String(60 * MB));
   assert.ok(readFileSync(join(to, id)).equals(f.bytes));
+});
+
+test('写しを増やさずに渡し、指定した場所に受け取る。途中で強制終了しても、続きから受け取り、端末の置き場には何も残らない', async (t) => {
+  process.env['EISCLOUD_KEEP'] = 'no';
+  t.after(() => delete process.env['EISCLOUD_KEEP']);
+  const s = await site(t);
+  const [one, two] = [await s.device('one'), await s.device('two')];
+  const g = await one.ask('group');
+  const f = s.file('big', 60 * MB);
+  const path = join(await one.ask('staging'), 'copy');
+  copyFileSync(f.path, path);
+  const [id, hash] = (await one.ask('place', g, 'a', path)).split(' ') as [string, string];
+  assert.ok(!existsSync(path));
+  const bodies = (p: Program) => (existsSync(join(p.dir, 'bodies')) ? readdirSync(join(p.dir, 'bodies')) : []);
+  assert.equal(await one.ask('send'), 'ok');
+  assert.deepEqual([await one.ask('pending'), bodies(one)], ['0', []]);
+
+  assert.equal(await two.ask('sync'), 'ok');
+  const to = join(s.dir, 'to');
+  two.tell('save', g, id, to);
+  // 受け取り終わるまでは、to の名前はなく、同じフォルダの書きかけに入る
+  const temp = () => readdirSync(s.dir).find((n) => n.startsWith('.eiscloud-') && !n.endsWith('.p'));
+  const got = () => (temp() ? statSync(join(s.dir, temp()!)).size : 0);
+  await until(() => got() >= 12 * MB);
+  await two.kill();
+  const had = got();
+  assert.ok(had < 60 * MB, `${had}`);
+  assert.ok(!existsSync(to));
+  const { ino } = statSync(join(s.dir, temp()!));
+  const next = await s.start('two');
+  assert.equal(await next.ask('save', g, id, to), hash);
+  assert.deepEqual([statSync(to).ino, statSync(to).nlink, temp(), readFileSync(to).equals(f.bytes), bodies(next)], [ino, 1, undefined, true, []]);
 });
 
 test('run で動かしていると、書いたらすぐ、ファイルも一緒に届き、もう1台にも伝わる', async (t) => {

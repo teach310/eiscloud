@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Cloud, CloudError, type CloudErrorCode, type CloudOptions, type SyncOutcome, type Writer } from '../src/client/index.ts';
+import { ChangedError, Cloud, CloudError, type CloudErrorCode, type CloudOptions, type SyncOutcome, type Writer } from '../src/client/index.ts';
+import type { FileRef } from '../src/shared/protocol.ts';
 import type { Reply } from '../src/client/transport.ts';
 import { type Bodies, type Store, type StoredItem, TABLES, type Table, type Tables, type Tx } from '../src/client/store.ts';
 import { askClient } from './testkit.ts';
@@ -9,6 +10,7 @@ import { askClient } from './testkit.ts';
 /** TypeScript 版の Cloud と同じ窓口 */
 export type Client = Pick<Cloud, keyof Cloud>;
 type Row = Record<string, unknown>;
+export interface Added { id: string; size: number; hash: string }
 
 let stores = 0;
 let clouds = 0;
@@ -59,6 +61,8 @@ export class RustStore implements Store {
     this.#temporary = dir === undefined;
   }
   readonly #temporary: boolean;
+  /** 受け取ったものと、送り終えたものを、置き場に残すか */
+  keepFiles = true;
   text(table: Table): string {
     return askClient('table', { id: this.id, table }).text;
   }
@@ -137,6 +141,7 @@ type Event =
   | { t: 'get'; cloud: number; call: number; key: string; group: string; id: string; hash: string; from: number }
   | { t: 'next'; cloud: number; call: number; stream: number }
   | { t: 'sleep'; cloud: number; call: number; ms: number }
+  | { t: 'offload'; cloud: number; call: number }
   | { t: 'stop'; call: number }
   | { t: 'close'; stream: number }
   | { t: 'progress'; task: number; done: number; size: number };
@@ -166,7 +171,7 @@ export class RustCloud implements Client {
     this.#o = o;
     this.#random = random;
     opened.set(this.id, this);
-    const text = askClient('open', { id: this.id, store: store.id, now: this.#now(), mergeMs: o.mergeMs ?? 60_000, partBytes: o.partBytes ?? 4 * 1024 * 1024, ...(store.limit !== null && { keepBytes: store.limit }) }).text;
+    const text = askClient('open', { id: this.id, store: store.id, now: this.#now(), mergeMs: o.mergeMs ?? 60_000, partBytes: o.partBytes ?? 4 * 1024 * 1024, keepFiles: String(store.keepFiles), ...(store.limit !== null && { keepBytes: store.limit }) }).text;
     this.#state(text);
   }
   #now(): number {
@@ -231,6 +236,9 @@ export class RustCloud implements Client {
         const got = await streams.get(e.stream)!.next();
         return { header: { status: got.done ? 204 : 200 }, body: got.done ? '' : Buffer.from(got.value).toString('hex') };
       }
+      case 'offload':
+        await this.#paused?.();
+        return { header: { status: 200 }, body: '' };
       case 'sleep':
         await new Promise<void>((done) => {
           const timer = setTimeout(done, e.ms);
@@ -238,6 +246,12 @@ export class RustCloud implements Client {
         });
         return { header: { status: 200 }, body: '' };
     }
+  }
+  /** 読み書きが1つ終わるたびに、then を待ってから続ける。null で、やめる */
+  #paused: (() => unknown) | null = null;
+  pause(then: (() => unknown) | null): void {
+    this.#paused = then;
+    this.#ask('pause', { on: String(then !== null) }, '');
   }
   #do<T>(what: string, args: object = {}, task = tasks++): Promise<T> {
     this.#tasks.add(task);
@@ -275,6 +289,9 @@ export class RustCloud implements Client {
   }
   groups: Client['groups'] = (service) => this.#do('groups', { service });
   items: Client['items'] = (service, group) => this.#do('items', { service, ...(group !== undefined && { group }) });
+  item: Client['item'] = (group, id) => this.#do('item', { group, id });
+  /** Rust 版だけにある（each_state）。件の ID と、版か、消した印なら null */
+  states = (group: string): Promise<{ whole: boolean; states: [id: string, ver: string | null][] }> => this.#do('states', { group });
   pendingCount: Client['pendingCount'] = () => this.#do('pendingCount');
   onChange(fn: () => void): () => void {
     this.#listeners.add(fn);
@@ -287,11 +304,15 @@ export class RustCloud implements Client {
     const out = fn({
       // ID は Rust 版が作る。分かるまでは、何番目に作ったものかで指す
       createGroup: (service, scope) => (changes.push({ kind: 'createGroup', service, scope }), `#${made++}`),
-      put: (group, id, data, files) => void changes.push({ kind: 'put', group, id, data: JSON.stringify(data) ?? '', files: files ?? [] }),
+      put: (group, id, data, files) => (changes.push({ kind: 'put', group, id, data: JSON.stringify(data) ?? '', files: files ?? [] }), `#${made++}`),
+      putIf: (group, id, data, seen, files) =>
+        (changes.push({ kind: 'putIf', group, id, data: JSON.stringify(data) ?? '', files: files ?? [], ...(seen !== null && { seen }) }), `#${made++}`),
+      removeIf: (group, id, seen) => void changes.push({ kind: 'removeIf', group, id, seen }),
       remove: (group, id) => void changes.push({ kind: 'remove', group, id }),
       share: (group, scope) => void changes.push({ kind: 'share', group, scope }),
     });
-    const ids = await this.#do<string[]>('write', { changes });
+    const ids = await this.#do<string[] | { changed: { group: string; id: string }[] }>('write', { changes });
+    if (!Array.isArray(ids)) throw new ChangedError(ids.changed);
     const fill = (v: unknown): unknown =>
       typeof v === 'string' ? (/^#\d+$/.test(v) ? ids[Number(v.slice(1))] : v) : Array.isArray(v) ? v.map(fill) : v;
     return fill(out) as T;
@@ -347,6 +368,23 @@ export class RustCloud implements Client {
       signal?.removeEventListener('abort', stop);
     }
   };
+  // Rust 版だけにあるもの（client/src/folder.rs）
+  staging = (): Promise<string> => this.#do('staging');
+  addPlaced = (group: string, path: string): Promise<Added> => this.#placed('addPlaced', { group, path });
+  giveFile = (group: string, id: string, path: string): Promise<boolean> => this.#placed('giveFile', { group, id, path });
+  /** 渡したファイルが戻らなかったときは、例外の left に、いまある場所が入る */
+  async #placed<T>(what: string, args: object): Promise<T> {
+    const got = await this.#do<T | { error: CloudErrorCode; left: string }>(what, args);
+    if (typeof got === 'object' && got !== null && 'left' in got) throw Object.assign(new CloudError(got.error), { left: got.left });
+    return got as T;
+  }
+  saveFile = (group: string, id: string, to: string, ref?: FileRef, onProgress?: (done: number, size: number) => void): Promise<Added> => {
+    const task = tasks++;
+    if (onProgress) watching.set(task, onProgress);
+    return this.#do<Added>('saveFile', { group, id, to, ...(ref && { ref }) }, task).finally(() => watching.delete(task));
+  };
+  /** 見えている件が使うファイルの ID とハッシュ */
+  fileHashes = (service: string, group: string): Promise<[id: string, hash: string | null][]> => this.#do('fileHashes', { service, group });
   stopFile: Client['stopFile'] = (group, id) => this.#do('stopFile', { group, id });
   fileUsage: Client['fileUsage'] = () => this.#do('fileUsage');
 
