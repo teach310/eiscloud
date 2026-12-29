@@ -116,7 +116,8 @@ fn clean(app: &App) -> Result<()> {
     {
         app.take_over()?;
     }
-    let (gone, kept) = tidy(&app.disk, app.due()?, app.now());
+    // 標準出力は試験との通り道なので、失敗のログは出さない
+    let (gone, kept, _) = tidy(&app.disk, app.due()?, app.now());
     app.removed(&gone, &kept)
 }
 fn part(app: &App, h: &Object<'_>, body: &[u8]) -> Result<Reply> {
