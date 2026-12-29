@@ -24,5 +24,6 @@ pub mod state;
 pub mod tree;
 
 pub type Id = String;
-/// 中身の SHA-256
+/// 中身のハッシュ。4MB ごとの SHA-256（16進）をつなげた文字の SHA-256 の 32 バイトで、ふつうの SHA-256 とは違う。
+/// 同期の部品（`client/`）の `FileHash` と同じ値を、フォルダに書く所が計算する
 pub type Hash = [u8; 32];

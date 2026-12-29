@@ -94,9 +94,7 @@ pub(crate) fn chance(outside: &dyn Outside) -> f64 {
     outside.random(&mut bytes);
     f64::from(u32::from_le_bytes(bytes)) / 4_294_967_296.0
 }
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+pub(crate) use crate::file_hash::hex;
 /// 別のスレッドでして、結果を受け取る
 pub(crate) async fn away<T: Send + 'static>(outside: &dyn Outside, work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     let (tell, wait) = oneshot::channel();

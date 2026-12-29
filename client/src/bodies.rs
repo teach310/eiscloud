@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::outside::hex;
-use crate::protocol::PART_BYTES;
+pub use crate::file_hash::FileHash;
+use crate::file_hash::hex;
+pub(crate) use crate::file_hash::root;
 use crate::store::{private, private_dir, private_file, sync_dir, sync_parent};
 
 /// 一度に読み書きする量
@@ -75,45 +76,7 @@ impl Seek for Body {
     }
 }
 
-pub(crate) fn root(hashes: &[String]) -> String {
-    hex(&Sha256::digest(hashes.concat()))
-}
-/// ファイルのハッシュ。4MB ごとの SHA-256（16進）をつなげた文字の SHA-256 で、ふつうの SHA-256 とは違う。[`crate::ItemFile`] の hash と比べられる
-#[derive(Clone)]
-pub struct FileHash {
-    part: u64,
-    size: u64,
-    now: Sha256,
-    done: Vec<String>,
-}
-impl Default for FileHash {
-    fn default() -> FileHash {
-        FileHash::with_part(PART_BYTES.unsigned_abs())
-    }
-}
 impl FileHash {
-    pub fn new() -> FileHash {
-        FileHash::default()
-    }
-    pub(crate) fn with_part(part: u64) -> FileHash {
-        FileHash { part, size: 0, now: Sha256::new(), done: Vec::new() }
-    }
-    pub fn update(&mut self, mut bytes: &[u8]) {
-        while !bytes.is_empty() {
-            let left = self.part - self.size % self.part;
-            let (now, rest) = bytes.split_at(usize::try_from(left).unwrap_or(usize::MAX).min(bytes.len()));
-            self.now.update(now);
-            self.size += now.len() as u64;
-            if self.size.is_multiple_of(self.part) {
-                self.done.push(hex(&self.now.finalize_reset()));
-            }
-            bytes = rest;
-        }
-    }
-    /// 大きさとハッシュ
-    pub fn finish(self) -> (u64, String) {
-        (self.size, self.root())
-    }
     /// 終わりまで読む
     pub(crate) fn read(&mut self, from: &mut impl Read) -> io::Result<()> {
         let mut buf = vec![0; CHUNK];
@@ -125,20 +88,6 @@ impl FileHash {
                 Err(e) => return Err(e),
             }
         }
-    }
-    pub(crate) fn size(&self) -> u64 {
-        self.size
-    }
-    /// 部分ごとのハッシュ。最後は短くてもよい
-    pub(crate) fn parts(&self) -> Vec<String> {
-        let mut all = self.done.clone();
-        if !self.size.is_multiple_of(self.part) {
-            all.push(hex(&self.now.clone().finalize()));
-        }
-        all
-    }
-    pub(crate) fn root(&self) -> String {
-        root(&self.parts())
     }
 }
 /// 全部を読んで、大きさとハッシュを返す。呼んだスレッドで計算する

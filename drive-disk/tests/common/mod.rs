@@ -9,18 +9,21 @@ use eisdrive::plan::Before;
 use eisdrive::ports::{Bin, Disk, Part};
 use eisdrive::state::{Scan, Sort, Stat};
 use eisdrive_disk::local::LocalDisk;
-use eisdrive_disk::write::{Did, Journal, Next, Old, Outcome, Record, Step, Writer};
+use eisdrive_disk::write::{Did, Journal, Moves, Next, Old, Outcome, Record, Shift, Step, Writer};
+use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+/// 試験の中身は 4MB より小さいので、区切りは1つだけ。大きいものは `tests/hash.rs` で見る
 pub fn hash(text: &str) -> Hash {
-    Sha256::digest(text.as_bytes()).into()
+    let part: String = if text.is_empty() { String::new() } else { Sha256::digest(text).iter().map(|b| format!("{b:02x}")).collect() };
+    Sha256::digest(part).into()
 }
 
 /// 一時フォルダ。`folder/` がそろえるフォルダ、`bin/` がゴミ箱、`outside/` は触ってはいけない所
@@ -34,7 +37,8 @@ pub struct World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.base);
+        // `std::fs::remove_dir_all` は、1段ごとに再帰して開いたままにするので、深いと残る（macOS は開ける数が少ない）
+        let _ = std::process::Command::new("rm").arg("-rf").arg(&self.base).status();
     }
 }
 
@@ -79,6 +83,24 @@ impl World {
         let path = self.folder.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+    /// `top/d/d/…/f` を、1段ずつ相対で作る。道の全体が、OS が1回に受け取る上限を超えてもよいように。
+    /// 中身も `f`。返すのは、`top` からファイルまでの、相対の道の全部
+    pub fn put_deep(&self, top: &str, levels: usize) -> Vec<String> {
+        let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        self.mkdir(top);
+        let mut at = openat(CWD, self.folder.join(top), dir, Mode::empty()).unwrap();
+        let mut paths = vec![top.to_string()];
+        for _ in 0..levels {
+            mkdirat(&at, "d", Mode::RWXU).unwrap();
+            at = openat(&at, "d", dir, Mode::empty()).unwrap();
+            paths.push(format!("{}/d", paths.last().unwrap()));
+        }
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        let file = openat(&at, "f", flags, Mode::RUSR | Mode::WUSR).unwrap();
+        fs::File::from(file).write_all(b"f").unwrap();
+        paths.push(format!("{}/f", paths.last().unwrap()));
+        paths
     }
     pub fn mkdir(&self, path: &str) {
         fs::create_dir_all(self.folder.join(path)).unwrap();
@@ -193,7 +215,11 @@ pub struct Control {
     pub meddle: Vec<(usize, Meddle, String)>,
     /// 割り込んだ直後ごとの、中身と、フォルダの外
     pub meddled: Vec<Meddled>,
+    /// 手の中の割り込み。次の置く、フォルダを作るで、ディスクがしたあと、姿を取り直す前に1回だけする
+    pub inside: Option<Inside>,
 }
+
+pub type Inside = Box<dyn FnOnce(&World)>;
 
 pub struct Meddled {
     pub before: BTreeSet<String>,
@@ -250,6 +276,15 @@ macro_rules! wrap {
     )*};
 }
 
+impl Faulty<'_> {
+    /// [`Control::inside`] があれば、して、道の名前で姿を取り直す（本物のディスクの口と同じ順）
+    fn after(&self, path: &Path, stat: Stat) -> io::Result<Stat> {
+        let Some(inside) = self.control.borrow_mut().inside.take() else { return Ok(stat) };
+        inside(self.world);
+        Ok(self.disk.stat(path)?.ok_or(io::ErrorKind::NotFound)?.1)
+    }
+}
+
 impl Disk for Faulty<'_> {
     wrap! {
         root() -> Root;
@@ -258,14 +293,22 @@ impl Disk for Faulty<'_> {
         list(dir: &Path) -> Option<Vec<OsString>>;
         hash(path: &Path) -> Option<(Hash, Stat)>;
         keep_mode(new: &Path, like: &Path, exec: bool) -> ();
-        make_dir(path: &Path) -> Stat;
+        prepare() -> ();
+        put_mark(new: &Path) -> ();
+        set_exec(path: &Path, ino: u64, hash: Hash, exec: bool) -> Option<Stat>;
+        exchange(a: &Path, b: &Path) -> ();
         discard(part: Part, name: &str) -> ();
         sync(dir: &Path) -> ();
         full(path: &Path) -> PathBuf;
-        place(new: &Path, to: &Path) -> Stat;
         swap(new: &Path, to: &Path) -> Stat;
         rename(from: &Path, to: &Path) -> Stat;
         clone_file(from: &Path, to: &Path) -> Option<Stat>;
+    }
+    fn place(&self, new: &Path, to: &Path) -> io::Result<Stat> {
+        step(self.world, self.control, "place", || self.after(to, self.disk.place(new, to)?))
+    }
+    fn make_dir(&self, path: &Path) -> io::Result<Stat> {
+        step(self.world, self.control, "make_dir", || self.after(path, self.disk.make_dir(path)?))
     }
     fn create(&self, new: &Path, from: &mut dyn Read, mtime: i64, exec: bool) -> io::Result<(Hash, Stat)> {
         step(self.world, self.control, "create", || self.disk.create(new, from, mtime, exec))
@@ -363,8 +406,31 @@ pub fn take(writer: &mut Faulted, told: &mut Told, outcome: Outcome) -> io::Resu
     }
 }
 
+/// まとめた名前の変更を、終わりまで進める。呼ぶ側と同じく、1手ごとに控えに入れる
+pub fn run_moves(writer: &mut Faulted, told: &mut Told, moves: &mut Moves) -> io::Result<()> {
+    while let Some(turn) = writer.next_move(moves)? {
+        take(writer, told, turn.outcome)?;
+    }
+    Ok(())
+}
+
+impl World {
+    /// `from` を `to` へ。姿は、いまのもの
+    pub fn moves(&self, list: &[(&str, &str)]) -> Moves {
+        let one = |(from, to): &(&str, &str)| Shift { note: "n".into(), from: from.into(), to: to.into(), before: self.before(from) };
+        Moves::new(list.iter().map(one).collect())
+    }
+}
+
 pub fn recover(writer: &mut Faulted, told: &mut Told) -> io::Result<()> {
-    for (no, _, next) in writer.recover()? {
+    let recovered = writer.recover()?;
+    if let Some((_, record, error)) = recovered.failed.into_iter().next() {
+        return Err(io::Error::other(format!("{record:?}: {error}")));
+    }
+    if let Some(error) = recovered.cleanup {
+        return Err(error);
+    }
+    for (no, _, next) in recovered.next {
         match next {
             Next::Done(did) => told.done.push(did),
             Next::Restored(old) | Next::Redecide(old) => told.kept.extend(old),
