@@ -156,6 +156,8 @@ pub enum Error {
     NotFolder,
     /// ほかの端末が使っているフォルダ
     Taken,
+    /// ほかのプロセスが、このデータのフォルダを使っている
+    Busy,
     /// 別のサーバーで使い始めている
     OtherServer,
     /// 使い始めた人と違う人で登録されている（設定の「自分だけ」が、自分のものとして見えない）
@@ -179,6 +181,7 @@ impl fmt::Display for Error {
             Error::Overlap => f.write_str("データのフォルダと、そろえるフォルダが重なっている"),
             Error::NotFolder => f.write_str("リンクか、フォルダでないものがある"),
             Error::Taken => f.write_str("ほかの端末が使っているフォルダ"),
+            Error::Busy => f.write_str("ほかのプロセスが使っている"),
             Error::OtherServer => f.write_str("別のサーバーで使い始めている"),
             Error::OtherPerson => f.write_str("別の人で登録されている"),
             Error::AlreadySetUp => f.write_str("別のフォルダで使い始めている"),
@@ -268,10 +271,11 @@ pub fn setup(request: &Request<'_>, connect: &Connector) -> Result<Config, Error
     if request.url.is_empty() || request.url.contains(['\n', ' ']) {
         return Err(Error::Path);
     }
-    let before = read(&data)?;
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&data)?;
     fs::set_permissions(&data, fs::Permissions::from_mode(0o700))?;
-    // 2つ同時には進めない
+    // 回している間と、2つ同時には進めない
+    let _lock = crate::lock(&data)?.ok_or(Error::Busy)?;
+    let before = read(&data)?;
     let store = Store::open(&data.join("state"))?;
     let done = before.as_ref().filter(|c| c.mine.is_some());
     if done.is_some_and(|c| c.folder != folder) {

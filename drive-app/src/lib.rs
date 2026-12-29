@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod lock;
 pub mod pace;
 mod run;
 pub mod setup;
@@ -18,6 +19,7 @@ use eiscloud_client::outside::{Net, Outside};
 
 pub use eisdrive_menu::{Reason, Status};
 pub use eisdrive_sync::{Note, Why};
+pub use lock::{Lock, lock};
 pub use run::{Front, Options, Signals, run};
 pub use setup::{Config, Request, setup};
 
