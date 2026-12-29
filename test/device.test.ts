@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -195,8 +195,16 @@ test('登録した端末でも、暗号にならない道でほかの機械に�
   await new Promise<void>((done) => other.listen(0, done));
   t.after(() => other.close());
   const { port } = other.address() as AddressInfo;
+  const input = join(s.dir, 'stdin');
+  writeFileSync(input, 'sync\n');
   for (const url of [`http://localhost:${port}`, `http://0.0.0.0:${port}`, `http://[::ffff:127.0.0.1]:${port}`, 'http://192.0.2.1:8080', 'http://example.com']) {
-    assert.equal(execFileSync(DEVICE, [join(s.dir, 'one'), url], { encoding: 'utf8', input: 'sync\n' }), 'Insecure\n', url);
+    // 断らずに始まったら同期するように、sync を渡す。読まずに終わるので、パイプに書くと EPIPE になることがある。ファイルにする
+    const stdin = openSync(input, 'r');
+    try {
+      assert.equal(execFileSync(DEVICE, [join(s.dir, 'one'), url], { encoding: 'utf8', stdio: [stdin, 'pipe', 'inherit'] }), 'Insecure\n', url);
+    } finally {
+      closeSync(stdin);
+    }
   }
   assert.equal(came, 0);
 });
