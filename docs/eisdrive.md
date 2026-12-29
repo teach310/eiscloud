@@ -583,6 +583,7 @@ cargo run -p eisdrive-menu --example show -- two --seconds 30   # synced、sendi
 - `drive-sync/tests/random.rs`：2台か3台の端末で、本人の操作（書いている最中の直しも）、切断、答え、2つのフォルダの間の移動、どこかで落ちることを、乱数で混ぜる。最後に、同じ形になること、本人が消しも直しもしていない中身が残っていること、`new/` と記録に何も残らないことを見る。`SYNC_SEEDS`（数）、`SYNC_STEPS`（長さ）、`SYNC_FROM`（はじめの種）、`SYNC_SEED`（1つだけ）、`SYNC_TRACE`（操作を出す）。時計は本物に、ずれを足して進める
 - `drive-link/tests/link.rs`：本物のサーバーを同じプロセスで動かし、通信と時計を途中で曲げて、「本物の通信」の決まりを1つずつ
 - `drive-link/tests/engine.rs`：本物の見直しとつないで、断られた書き込みを捨てたあとに、もう一度送ること
+- `drive-link/tests/random.rs`：本物のサーバーと、本物の `Engine`・`LocalDisk`・`Store`・`Link` の端末3台（2人）で、`drive-sync` の試験と同じ本人の操作（`drive-sync/tests/common/book.rs`）、通信の障害、端末とサーバーの停止を混ぜる。最後に、同じ形になること、本人の中身が残っていること、送信待ちや途中のものが残らないこと、サーバーと合っていることを見る。途中でも、`Link` が見直しに渡すもの（はじめの同期の前は姿を返さない、送れなかった分の件は「分からない」、受け取った中身は合っている）と、書いた直後に落ちても控えが先に進んでいることを見る。写しが増えないことは見ない（控えをなくしたときなどは、増えてよい）。`LINK_SEEDS`（数）、`LINK_STEPS`（長さ）、`LINK_FROM`（はじめの種）、`LINK_SEED`（1つだけ）、`LINK_TRACE`（操作を出す）。通信は本物の時間で進むので、同じ種でも同じにはならない。サーバーを控えから戻す場合は入れていない
 - `test/drive-link.test.ts`：本物のサーバーと、2台の端末（`testkit/src/bin/eisdrive-device.rs`）で、ふつうの操作、サーバーの停止、送っている途中、受け取っている途中、書いた直後の強制終了
 - `test/drive-app.test.ts`：本物のサーバーと、回すアプリを動かす端末（`testkit/src/bin/eisdrive-app-device.rs`）で、2台でそろうこと、何もなければ見直さないこと、サーバーの停止、たくさん消したときの質問と答え、使い始める途中と見直しの途中の強制終了、「家族」、通信のスレッドの停止、登録が外れたとき
 - `drive-disk/tests/hash.rs` と `client/tests/file_hash.rs`：同じ見本で、ハッシュが同じ値になること
