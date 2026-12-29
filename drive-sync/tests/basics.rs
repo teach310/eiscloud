@@ -4,8 +4,10 @@ mod common;
 
 use common::*;
 use eisdrive::gate::{Answer, Limits, Topic};
-use eisdrive_store::Area;
+use eisdrive_disk::write::Journal;
+use eisdrive_store::{Area, Store};
 use eisdrive_sync::{State, Stop, Why};
+use std::collections::BTreeMap;
 use std::fs;
 
 const ONE: &[Area] = &[Area::Mine];
@@ -488,6 +490,132 @@ fn crash_while_restoring_changed_files() {
         }
     }
     assert!(failed.is_empty(), "{} 通りで失った: {failed:#?}", failed.len());
+}
+
+/// `old/` から戻す途中で回が止まっても、開き直さずに、次の見直しで続きをする
+#[test]
+fn a_restore_stopped_midway_is_finished_by_the_next_look() {
+    let mut world = pair(&[("dir/a.txt", "one")]);
+    world.devices[0].write(M, "dir/a.txt", "two!");
+    world.run(0);
+    world.run(1);
+    let dir = world.devices[1].folder(M).join(".eisdrive/old");
+    let name = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    fs::write(name, "written late").unwrap();
+    world.offset += 700_000;
+    world.round(1);
+    world.devices[1].control.borrow_mut().records_fail = Some(("sync", ".eisdrive/old"));
+    let report = world.round(1);
+    assert!(report.folders.contains(&(M, State::Stopped(Stop::Records))), "{:?}", report.folders);
+    world.round(1);
+    let back = world.devices[1].shape(M).into_values().filter(|t| t == "written late").count();
+    assert_eq!(back, 1);
+    world.devices[1].engine = None;
+    let store = Store::open(&world.devices[1].base.join("state")).unwrap();
+    assert!(store.space(M).olds().unwrap().is_empty(), "一覧に残っている");
+    assert!(store.space(M).journal().open().unwrap().is_empty(), "記録が残っている");
+}
+
+/// 消えたフォルダを作り直す書き込みが失敗した回は、控えの行を忘れない
+#[test]
+fn a_folder_is_not_forgotten_before_it_is_made_again() {
+    let mut world = World::new(3, ONE);
+    world.devices[0].write(M, "d/first", "first");
+    // 残すもの。全部なくなると「空になった」と見て止まる
+    world.devices[0].write(M, "keep", "keep");
+    world.settle();
+    // 2台目は、中に足す。3台目と1台目は、フォルダごと消す
+    world.devices[1].write(M, "d/x", "x");
+    for _ in 0..3 {
+        let now = world.now();
+        world.devices[1].look(now);
+    }
+    for d in [0, 2] {
+        fs::remove_dir_all(world.devices[d].folder(M).join("d")).unwrap();
+    }
+    for _ in 0..2 {
+        world.offset += 40_000;
+        world.round(0);
+    }
+    // 消したことがサーバーに届き、足したものは、まだ届いていない
+    assert_eq!(world.cloud.borrow()[0].items.values().flatten().count(), 1, "keep だけ");
+    world.devices[1].sync();
+    world.devices[2].control.borrow_mut().broken.insert("put");
+    world.round(2);
+    // 待っている間の回も
+    world.round(2);
+    world.devices[2].control.borrow_mut().broken.clear();
+    world.offset += 100_000;
+    world.run(2);
+    // 忘れていると、d を作り直せず、中のものは「戻したもの」に出る
+    assert_eq!(world.devices[2].read(M, "d/x").as_deref(), Some("x"), "{:?}", world.devices[2].shape(M));
+    world.settle();
+    assert_eq!(world.devices[0].read(M, "d/x").as_deref(), Some("x"), "{:?}", world.devices[0].shape(M));
+}
+
+/// 消すと決めたあとで、中の件がサーバーで変わったら、入っていたフォルダも消さない
+#[test]
+fn a_folder_stays_when_something_in_it_was_not_deleted() {
+    let mut world = pair(&[("d/e/x", "x"), ("keep", "keep")]);
+    fs::remove_dir_all(world.devices[0].folder(M).join("d")).unwrap();
+    world.offset += 40_000;
+    world.round(0);
+    let x = world.cloud.borrow()[0].items.iter().find(|(_, v)| v.as_ref().is_some_and(|v| v.data.contains("\"x\""))).unwrap().0.clone();
+    let nets = world.devices[0].nets.clone();
+    let newer = world.cloud.borrow()[0].items[&x].clone().map(|v| Version { uid: 1_000_000, stamp: v.stamp + 1, base: Some(v.uid), ..v });
+    world.devices[0].control.borrow_mut().meddle = Some(Box::new(move |name, _| {
+        // 見直しのはじめの一覧のあと、消す前
+        if name == "put_mark" {
+            nets.borrow_mut()[0].queue.push(Op::Put(x.clone(), newer.clone().unwrap()));
+        }
+    }));
+    world.offset += 40_000;
+    world.round(0);
+    let live = world.cloud.borrow()[0].items.values().flatten().count();
+    assert_eq!(live, 4, "d、e、x、keep が残る");
+}
+
+/// 行き先が決まらないので、番号を付けた名前でどいてもらった直後に落ちても、その名前はサーバーへ送らない
+#[test]
+fn a_temporary_name_is_not_sent_after_a_crash() {
+    // 1回目は、名前を変えるのもフォルダを作るのも失敗し、サーバーの新しい場所だけが控えに書かれる
+    fn run(crash: Option<(u64, bool)>) -> (u64, BTreeMap<String, String>) {
+        let mut world = pair(&[("a", "A"), ("b", "B")]);
+        let root = world.devices[0].folder(M);
+        fs::create_dir(root.join("n")).unwrap();
+        fs::rename(root.join("a"), root.join("n/a")).unwrap();
+        world.run(0);
+        fs::rename(root.join("b"), root.join("a")).unwrap();
+        world.run(0);
+        world.devices[1].control.borrow_mut().broken.extend(["rename", "swap", "exchange", "make_dir"]);
+        world.round(1);
+        {
+            let mut control = world.devices[1].control.borrow_mut();
+            control.broken.clear();
+            control.calls = 0;
+            control.crash = crash;
+        }
+        world.offset += 40_000;
+        world.devices[1].sync();
+        let now = world.now();
+        world.devices[1].look(now);
+        let calls = world.devices[1].control.borrow().calls;
+        world.settle();
+        same(&world);
+        (calls, world.devices[0].shape(M))
+    }
+    let (calls, want) = run(None);
+    assert_eq!(want.keys().collect::<Vec<_>>(), ["a", "n/", "n/a"]);
+    let mut failed = Vec::new();
+    for n in 1..=calls {
+        for after in [false, true] {
+            let (_, got) = run(Some((n, after)));
+            if got != want {
+                failed.push((n, after, got));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} 通り: {failed:#?}", failed.len());
 }
 
 /// 残った記録を片づけられなければ、そのフォルダは止める

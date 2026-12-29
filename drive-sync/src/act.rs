@@ -211,9 +211,28 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
         let sign = sign(&view.scan);
         let mut paths = Paths::new(&view.scan, plan);
         self.moves(i, now, view, plan, &mut paths, sign, report)?;
+        // 前の動きができなかったら、それを前提にする後ろの動きもしない
+        let up = |id: &Id| server.get(id).and_then(There::as_live).and_then(|l| l.node.parent.clone());
+        // 書けなかった件は、控えの行を忘れない
+        let mut unsent: HashSet<&Id> = HashSet::new();
+        // 中のものを消せなかったフォルダは、上まで消さない（中から先に消す順に並んでいる）
+        let mut stays: HashSet<Id> = HashSet::new();
         for act in plan.acts.iter().filter(|a| !matches!(a, Act::Move { .. })) {
+            match act {
+                Act::Forget { id } if unsent.contains(id) => continue,
+                Act::Delete { id, .. } if stays.contains(id) => {
+                    stays.extend(up(id));
+                    continue;
+                }
+                _ => {}
+            }
             let key = key(&paths, act);
             if !self.due(i, &key, sign, now) {
+                match act {
+                    Act::Put { id, .. } => drop(unsent.insert(id)),
+                    Act::Delete { id, .. } => stays.extend(up(id)),
+                    _ => {}
+                }
                 continue;
             }
             let shown = match act {
@@ -228,11 +247,21 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
             };
             match self.one(i, now, view, server, act, &mut paths) {
                 Ok(done) => {
+                    if let Act::Delete { id, .. } = act
+                        && !done
+                    {
+                        stays.extend(up(id));
+                    }
                     report.done += usize::from(done);
                     self.folders[i].retries.remove(&key);
                 }
                 Err(Fail::Halt(halt)) => return Err(halt),
                 Err(Fail::One(kind)) => {
+                    match act {
+                        Act::Put { id, .. } => drop(unsent.insert(id)),
+                        Act::Delete { id, .. } => stays.extend(up(id)),
+                        _ => {}
+                    }
                     // 途中まで進んだ記録が残っていれば、次の見直しの前に片づける
                     self.folders[i].recovered = false;
                     let shown = shown.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();

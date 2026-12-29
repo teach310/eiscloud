@@ -26,11 +26,14 @@ fn text(path: &Path) -> String {
 
 impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
     /// 残った記録の続きをする。書くのは `old/` の一覧と記録だけで、控えの行は進めない（次の見直しが、いまの姿から決める）。
-    /// ゴミ箱へ移し終えたものの行だけは消す。残すと、本人が消したと読んで、サーバーの件まで消す
+    /// 直すのは2つだけ。ゴミ箱へ移し終えたものの行は消す（残すと、本人が消したと読んで、サーバーの件まで消す）。
+    /// 同じフォルダの中で名前を変え終えたものは、行の名前を合わせる
     pub(crate) fn recover(&mut self, i: usize, now: i64) -> Result<(), Halt> {
         let recovered = self.with_writer(i, |w| w.recover()).map_err(halt)?;
         let (mut old, mut done, mut forget) = (Vec::new(), Vec::new(), Vec::new());
         let mut trashed: Vec<Id> = Vec::new();
+        // 同じフォルダの中で、名前だけを変え終えたもの
+        let mut renamed: Vec<(Id, String)> = Vec::new();
         for (no, record, next) in recovered.next {
             done.push(no);
             let id = Some(record.note.clone()).filter(|n| !n.is_empty());
@@ -49,6 +52,10 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 }
                 (Step::Replace { to, .. }, Next::Restored(Some(found)) | Next::Redecide(Some(found))) => keep(found, true, to),
                 (Step::Trash { .. }, Next::Done(_)) => trashed.extend(id),
+                (Step::Move { from, to, .. }, Next::Done(_)) if parent(from) == parent(to) => {
+                    let name = to.file_name().and_then(|n| n.to_str());
+                    renamed.extend(id.zip(name.map(String::from)));
+                }
                 _ => {}
             }
         }
@@ -64,6 +71,15 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
             trashed.extend(inside);
             at += 1;
         }
+        // 控えの名前だけを合わせる。古いままだと、番号を付けてどいてもらった名前を、本人が変えたと読んで送る
+        let renamed: Vec<_> = renamed
+            .into_iter()
+            .filter_map(|(id, name)| {
+                let mut row = rows.get(&id)?.clone();
+                row.spot.name = name;
+                Some((id, row))
+            })
+            .collect();
         // 何も起きていないと分かる記録は、消してよい。次の見直しで決め直す
         let mut stuck = false;
         for (no, record, _) in &recovered.failed {
@@ -74,6 +90,7 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
             }
         }
         self.store.space(self.folders[i].area).apply(&Change {
+            put: &renamed,
             remove: &trashed,
             old: &old,
             forget_old: &forget,
