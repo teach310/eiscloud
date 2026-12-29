@@ -215,8 +215,8 @@ impl Bodies {
     fn sync(&self) -> io::Result<()> {
         sync_dir(&self.dir)?;
         if !self.named.load(Ordering::Relaxed) {
-            sync_parent(&self.dir)?;
-            self.named.store(true, Ordering::Relaxed);
+            // 書き切れなかったら、次もまた試す
+            self.named.store(sync_parent(&self.dir)?, Ordering::Relaxed);
         }
         Ok(())
     }

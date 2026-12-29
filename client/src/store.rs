@@ -190,12 +190,17 @@ pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
 pub(crate) fn sync_dir(_: &Path) -> std::io::Result<()> {
     Ok(())
 }
-/// path そのものの名前を、ディスクへ書き切る
-pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
-    match path.parent() {
+/// path そのものの名前を、ディスクへ書き切る。書き切ったら true。
+/// 親のフォルダは、使う側のものとは限らない。通れて書けるだけで読めないと、書き切れないが、使うのには困らないので、失敗にせず false
+pub(crate) fn sync_parent(path: &Path) -> std::io::Result<bool> {
+    let synced = match path.parent() {
         Some(dir) if dir.as_os_str().is_empty() => sync_dir(Path::new(".")),
         Some(dir) => sync_dir(dir),
         None => Ok(()),
+    };
+    match synced {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+        synced => synced.map(|()| true),
     }
 }
 /// 本人だけのフォルダにする。なければ作る
@@ -233,8 +238,8 @@ fn private_db(dir: &Path, path: &Path) -> std::io::Result<()> {
     match create(path) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => private_file(path),
         Err(e) => Err(e),
-        // 電源が切れても、フォルダごとなくならないように
-        Ok(_) => sync_dir(dir).and_then(|()| sync_parent(dir)),
+        // 電源が切れても、フォルダごとなくならないように。親を書き切れない置き場所では、OS が書き切るのに任せる
+        Ok(_) => sync_dir(dir).and_then(|()| sync_parent(dir)).map(drop),
     }
 }
 /// ないときだけ、本人だけのファイルを作る

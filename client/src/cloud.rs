@@ -295,11 +295,12 @@ impl Cloud {
     pub async fn forget(&self) -> Result<Forgot> {
         let forgot = self.store.erase()?;
         *self.me.borrow_mut() = None;
-        // ファイルの中身が消えなければ、次に開いたときに、また消す
+        // ファイルの中身が消えなければ、次の機会に、また消す。前に消せなかったことは、いまの答えに入れない
         let staged = away(&*self.outside, self.store.staging.clear()).await;
-        let files = self.collect().await.and(staged?.map_err(Error::from));
+        self.dropped().set(true);
+        self.clean_up().await;
         self.changed();
-        Ok(if files.is_ok() && !self.dropped().get() { forgot } else { Forgot::Partly })
+        Ok(if staged?.is_err() || self.dropped().get() { Forgot::Partly } else { forgot })
     }
 
     // ---- 読む ----
