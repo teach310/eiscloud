@@ -60,11 +60,8 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
             }
         }
         // 中にあったものの行も。控えは件の数だけ大きいので、使うときだけ読む
-        let rows = if trashed.is_empty() && renamed.is_empty() {
-            Default::default()
-        } else {
-            self.store.space(self.folders[i].area).rows()?
-        };
+        let rows =
+            if trashed.is_empty() && renamed.is_empty() { Default::default() } else { self.store.space(self.folders[i].area).rows()? };
         let mut at = 0;
         while at < trashed.len() {
             let inside: Vec<Id> = rows
