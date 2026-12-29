@@ -78,6 +78,14 @@ export const onlyHere = (f: StoredFile): boolean => f.added && (f.state === 'add
 /** 送っている間に、巻き戻りに気づいた。前のサーバーの返事かもしれないので、使わずに、もう一度尋ねる */
 const changed = (now: StoredFile, sent: StoredFile): boolean => now.resend !== sent.resend || now.lost !== sent.lost;
 
+/** 端末の中身を、いまは読めなかった。外には CloudError ではないので、結果は 'error' になる */
+class Unreadable extends Error {}
+/** 部分の中身を、端末から読む */
+const readPiece = (piece: Blob): Promise<ArrayBuffer> =>
+  piece.arrayBuffer().catch((cause: unknown) => {
+    throw new Unreadable('unreadable', { cause });
+  });
+
 export class FileRoom {
   readonly #host: Host;
   /** このタブの目印 */
@@ -207,14 +215,24 @@ export class FileRoom {
     if (!key) throw new CloudError('unregistered');
     const failed = new Set<string>();
     let sent = false;
+    let unread: Unreadable | null = null;
     try {
       for (;;) {
         const f = await this.#lease(key, failed);
-        if (!f) return sent;
+        if (!f) {
+          if (!sent && unread) throw unread;
+          return sent;
+        }
         try {
           await this.#sendOne(key, f);
           sent = true;
         } catch (e) {
+          // 記録も中身も残し、ほかのファイルを続けて、次に頼まれたときにやり直す
+          if (e instanceof Unreadable) {
+            unread = e;
+            failed.add(f.k);
+            continue;
+          }
           if (!(e instanceof CloudError)) throw e;
           if (e.code === 'offline' || e.code === 'unregistered') throw e;
           failed.add(f.k);
@@ -277,7 +295,7 @@ export class FileRoom {
       let hashes = (await store.tx('readonly', (tx) => tx.get('hashes', f.body)))?.list ?? [];
       const read = async (n: number): Promise<{ piece: Blob; hash: string }> => {
         const piece = body.slice(n * partBytes, (n + 1) * partBytes);
-        return { piece, hash: (hashes[n] ??= await sha256(new Uint8Array(await piece.arrayBuffer()))) };
+        return { piece, hash: (hashes[n] ??= await sha256(new Uint8Array(await readPiece(piece)))) };
       };
       const root = (): Promise<string> => sha256(utf8.encode(hashes.join('')));
 
@@ -317,6 +335,8 @@ export class FileRoom {
             }, active.stop.signal);
           } catch {
             await goOn();
+            // 中身を読めなくても、通り道は失敗する。端末の中だけで読み直して、つながらないのと分ける
+            await readPiece(piece);
             throw new CloudError('offline');
           }
           if (reply.status === 200) {
