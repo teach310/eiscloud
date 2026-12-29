@@ -4,6 +4,8 @@
 //! ディスクの口では、本人の操作も割り込ませる。
 #![allow(dead_code)]
 
+pub mod book;
+
 use eisdrive::gate::{Answer, Limits, Question, Root};
 use eisdrive::name::{Os, normal};
 use eisdrive::ports::{Ask, Bin, Disk, Part};
@@ -23,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Default)]
 pub struct Rng(pub u64);
 impl Rng {
     pub fn next(&mut self) -> u64 {
@@ -192,7 +195,13 @@ pub struct Control {
 
 pub type Shared = Rc<RefCell<Control>>;
 
-fn step<T>(control: &Shared, name: &'static str, path: Option<&Path>, disk: bool, act: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+pub fn step<T>(
+    control: &Shared,
+    name: &'static str,
+    path: Option<&Path>,
+    disk: bool,
+    act: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     let (crash, n) = {
         let mut c = control.borrow_mut();
         c.calls += 1;
@@ -269,6 +278,12 @@ pub struct TestBin {
     dir: PathBuf,
     control: Shared,
     made: Cell<u32>,
+}
+
+impl TestBin {
+    pub fn new(dir: PathBuf, control: Shared) -> TestBin {
+        TestBin { dir, control, made: Cell::new(0) }
+    }
 }
 
 impl Bin for TestBin {
