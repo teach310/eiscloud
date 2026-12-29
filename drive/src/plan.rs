@@ -821,25 +821,40 @@ impl<'a> Maker<'a, '_> {
     }
 
     /// 直した中身を送る。一度に多ければ聞く
-    /// この回で決められない件（まだ読んでいない、見えない）の答えは、捨てずに残す。
-    /// 捨てると、残りが聞く数より少ないときに、「戻す」と答えた分が、聞かずに進む
+    /// 答えのとおりになったか、件の姿が答えたときから変わったと分かるまで、答えは捨てない。
+    /// 「戻す」と決めた件は、この回から一覧に入らないので、書けなかったときに、次の回で答えがなくなる。
+    /// 捨てると、残りが聞く数より少ないときに、聞かずに進む
     fn weigh(&mut self, topic: Topic, subjects: &[Subject]) -> BTreeSet<Id> {
-        let undecided = |id: &Id| {
-            let there = match self.i.server.get(id) {
-                Some(There::Gone(_)) => topic == Topic::DeletedThere,
-                Some(There::Live(_)) => topic != Topic::DeletedThere,
-                _ => false,
-            };
-            there && self.i.rows.contains_key(id) && matches!(self.here(id), Here::Hidden | Here::At { look: Look::Wait, .. })
+        let pending = |id: &Id, mark: &Option<String>| {
+            let here = self.here(id);
+            // まだ読んでいない、見えない
+            let unsure = matches!(here, Here::Hidden | Here::At { look: Look::Wait, .. });
+            self.i.rows.contains_key(id)
+                && match (topic, self.i.server.get(id)) {
+                    // 書き直しが届いていない
+                    (Topic::DeletedThere, Some(There::Gone(gone))) => gone == mark && here != Here::Absent,
+                    // 控えの行を、まだ消していない
+                    (Topic::DeletedHere, Some(There::Live(live))) => mark.as_ref() == Some(&live.ver) && (unsure || here == Here::Absent),
+                    (Topic::ChangedHere, Some(There::Live(_))) => {
+                        unsure || matches!(here, Here::At { entry, look: Look::Changed, .. } if self.content_mark(entry) == *mark)
+                    }
+                    _ => false,
+                }
         };
-        let held: Vec<_> =
-            self.gate.answers.iter().filter(|((t, id), _)| *t == topic && undecided(id)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let held: Vec<_> = self
+            .gate
+            .answers
+            .iter()
+            .filter(|((t, id), (mark, _))| *t == topic && pending(id, mark))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let total = self.files();
         let pass = self.gate.weigh(topic, self.i.now, &self.i.settings.limits, subjects, total);
         self.gate.answers.extend(held);
         pass
     }
 
+    /// 直した中身を送る。一度に多ければ聞く
     fn sends(&mut self) {
         let subjects: Vec<Subject> = self.sends.iter().map(|(s, _, _)| s.clone()).collect();
         let changed_back: Vec<Subject> = self
