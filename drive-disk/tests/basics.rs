@@ -732,28 +732,39 @@ fn recovery_goes_on_after_a_failing_record() {
     assert_eq!(world.read("good").unwrap(), "good");
 }
 
-/// 深いフォルダでも、一覧とゴミ箱の確認で落ちない。小さいスタックで回す
+/// 深いフォルダでも、一覧とゴミ箱の確認で落ちない。小さいスタックで回す。
+/// 600段の道は約1200バイトで、macOS が1回に受け取る上限（1024バイト）を超える
 #[test]
 fn a_deep_tree() {
     let run = || {
         let world = World::new();
-        let deep = vec!["d"; 600].join("/");
-        world.put(&format!("top/{deep}/f"), "f");
+        let paths = world.put_deep("top", 600);
         world.put("top/z/g", "g");
         let scan = world.disk().scan().unwrap();
         assert_eq!(scan.len(), 604);
         assert!(scan.iter().all(|e| !e.unread));
         // `all` を作るのは、試験の側で深さの分だけかかるので、道を1つずつ見る
-        let mut all = vec![("top".to_string(), world.before("top"))];
-        let mut at = "top".to_string();
-        for name in deep.split('/').chain(["f"]) {
-            at = format!("{at}/{name}");
-            all.push((at.clone(), world.before(&at)));
-        }
-        all.extend(["top/z", "top/z/g"].map(|p| (p.to_string(), world.before(p))));
-        let all = all.into_iter().map(|(p, b)| (p.into(), b)).collect();
+        let all = paths.iter().map(String::as_str).chain(["top/z", "top/z/g"]).map(|p| (p.into(), world.before(p))).collect();
         with(&world, |w| done(w.trash("n", path("top"), all).unwrap()));
         assert!(!world.folder.join("top").exists());
+
+        // 深い所のものそのものを移すと、道の全体を渡す。OS が受け取れなければエラーで、元の場所に残る
+        let paths = world.put_deep("long", 600);
+        let file = Path::new(paths.last().unwrap());
+        let before = world.before(paths.last().unwrap());
+        let book = with(&world, |w| {
+            match w.trash("n", file, vec![(file.into(), before)]) {
+                Ok(out) => {
+                    let at = done(out).trashed.unwrap();
+                    assert_eq!(fs::read_to_string(at).unwrap(), "f");
+                    assert_eq!(w.disk.stat(file).unwrap(), None);
+                }
+                Err(_) => assert_eq!(w.disk.hash(file).unwrap().unwrap().0, hash("f")),
+            }
+            w.journal.open().unwrap().len()
+        });
+        // 移せなかった記録は残さない（移せた記録は、呼ぶ側が消すまで残る）
+        assert_eq!(book, usize::from(world.disk().stat(file).unwrap().is_none()));
     };
     std::thread::Builder::new().stack_size(192 << 10).spawn(run).unwrap().join().unwrap();
 }

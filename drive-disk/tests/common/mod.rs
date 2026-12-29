@@ -10,12 +10,13 @@ use eisdrive::ports::{Bin, Disk, Part};
 use eisdrive::state::{Scan, Sort, Stat};
 use eisdrive_disk::local::LocalDisk;
 use eisdrive_disk::write::{Did, Journal, Moves, Next, Old, Outcome, Record, Shift, Step, Writer};
+use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
@@ -36,7 +37,8 @@ pub struct World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.base);
+        // `std::fs::remove_dir_all` は、1段ごとに再帰して開いたままにするので、深いと残る（macOS は開ける数が少ない）
+        let _ = std::process::Command::new("rm").arg("-rf").arg(&self.base).status();
     }
 }
 
@@ -81,6 +83,24 @@ impl World {
         let path = self.folder.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+    /// `top/d/d/…/f` を、1段ずつ相対で作る。道の全体が、OS が1回に受け取る上限を超えてもよいように。
+    /// 中身も `f`。返すのは、`top` からファイルまでの、相対の道の全部
+    pub fn put_deep(&self, top: &str, levels: usize) -> Vec<String> {
+        let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        self.mkdir(top);
+        let mut at = openat(CWD, self.folder.join(top), dir, Mode::empty()).unwrap();
+        let mut paths = vec![top.to_string()];
+        for _ in 0..levels {
+            mkdirat(&at, "d", Mode::RWXU).unwrap();
+            at = openat(&at, "d", dir, Mode::empty()).unwrap();
+            paths.push(format!("{}/d", paths.last().unwrap()));
+        }
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        let file = openat(&at, "f", flags, Mode::RUSR | Mode::WUSR).unwrap();
+        fs::File::from(file).write_all(b"f").unwrap();
+        paths.push(format!("{}/f", paths.last().unwrap()));
+        paths
     }
     pub fn mkdir(&self, path: &str) {
         fs::create_dir_all(self.folder.join(path)).unwrap();
