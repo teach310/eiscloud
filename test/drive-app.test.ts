@@ -59,6 +59,10 @@ class Pc {
     this.last = { status: status!, looks: Number(looks), questions: questions.join(' ') };
     return this.last;
   }
+  /** 前に聞いてから見せた様子 */
+  history(): Promise<string> {
+    return this.program.ask('history');
+  }
   async shows(status: string): Promise<void> {
     await until(
       () => `${status} にならない：${this.last.status}`,
@@ -165,10 +169,12 @@ test('2台で置いたものが届く。何もなければ見直さない。サ�
   // 通信の部品は 0.1 秒ごとにサーバーを見るが、変わりがなければ見直さない
   await sleep(2000);
   const before = [(await one.state()).looks, (await two.state()).looks];
+  await one.history();
   await sleep(3000);
   const after = [(await one.state()).looks, (await two.state()).looks];
   t.diagnostic(`見直した回数 ${before.join(',')} → 3秒後 ${after.join(',')}`);
   assert.deepEqual(after, before);
+  assert.equal(await one.history(), '', '様子も変わらない');
 
   await s.stop();
   await one.shows('Stopped(Offline)');
@@ -346,6 +352,26 @@ test('使い始めたあとは、別の人や別のサーバーとしてはつ�
   }
 });
 
+test('通信の合図だけで、見直す前に「そろっています」を下げる', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.ok('setup', s.code());
+  // 合図から見直すまでが 3 秒
+  await one.ok('run', 'slow');
+  await two.begin(s.code());
+  // synced() は時計を進めて合図を出し続けるので、ここでは使わない
+  await one.shows('Synced');
+  await two.shows('Synced');
+  await sleep(4000);
+  const { status, looks } = await one.state();
+  assert.equal(status, 'Synced');
+  writeFileSync(two.path('a'), 'a');
+  await one.shows('Checking');
+  assert.equal(one.last.looks, looks, '見直す前');
+  await one.shows('Synced');
+  assert.deepEqual(Object.keys(one.files()), ['a']);
+});
+
 test('通信のスレッドが止まっても作り直して続く。登録が外れても、フォルダは変えない', async (t) => {
   const s = await site(t);
   const [one, two] = [await s.pc('one'), await s.pc('two')];
@@ -363,9 +389,12 @@ test('通信のスレッドが止まっても作り直して続く。登録が�
   const device = cli(s.db, 'device', 'list').split('\n').map((line) => line.split('\t')[0]!);
   for (const id of device) cli(s.db, 'device', 'remove', id);
   await one.shows('Stopped(Unregistered)');
+  await one.history();
   const before = one.files();
   writeFileSync(one.path('c'), 'c');
   await sleep(2000);
+  // フォルダが変わっても、途中も含めて、ほかの様子にならない
+  assert.equal(await one.history(), '');
   assert.equal((await one.state()).status, 'Stopped(Unregistered)');
   assert.deepEqual(one.files(), { ...before, c: createHash('sha256').update('c').digest('hex') });
 });
