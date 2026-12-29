@@ -415,6 +415,8 @@ impl Disk for LocalDisk {
         if !self.scan_all(&mut out) {
             return Err(io::Error::other("そろえるフォルダを読めない"));
         }
+        // 見直しの間ずっと持つので、伸ばしたときの空きを返す
+        out.shrink_to_fit();
         Ok(out)
     }
 
