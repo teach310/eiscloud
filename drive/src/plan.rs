@@ -122,7 +122,10 @@ pub struct Moving {
 }
 impl Moving {
     pub fn of(rows: &Rows, scan: &Scan) -> Moving {
-        let seen = find(rows, scan);
+        Moving::from_seen(&find(rows, scan), rows, scan)
+    }
+    /// `seen` は、同じ `rows` と `scan` を [`find`] に渡したもの
+    pub fn from_seen(seen: &Seen, rows: &Rows, scan: &Scan) -> Moving {
         let mut out = Moving::default();
         for (e, entry) in scan.iter().enumerate().filter(|(_, entry)| entry.sort == Sort::File) {
             if seen.item[e].is_none_or(|id| !rows[id].confirmed) {
@@ -182,7 +185,11 @@ struct Maker<'a, 'f> {
 
 /// `fresh` は、新しい件の ID と、削除の番号を作る。どちらも、同期の部品と同じ、使い回さない乱数
 pub fn plan(input: &Input, gate: &mut Gate, fresh: &mut dyn FnMut() -> Id) -> Plan {
-    let seen = find(input.rows, input.scan);
+    plan_seen(input, find(input.rows, input.scan), gate, fresh)
+}
+
+/// [`plan`] と同じ。`seen` は、`input` の `rows` と `scan` を [`find`] に渡したもの
+pub fn plan_seen<'a>(input: &'a Input<'a>, seen: Seen<'a>, gate: &'a mut Gate, fresh: &mut dyn FnMut() -> Id) -> Plan {
     let known = |id: &Id| input.rows.get(id).is_some_and(|r| r.node.kind == Kind::Dir);
     let tree = resolve(input.server, known, input.settings.place);
     let mut inside: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
