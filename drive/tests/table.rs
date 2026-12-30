@@ -208,6 +208,32 @@ fn an_item_is_taken_over_once() {
     assert!(matches!(&plan.acts[..], [Act::Know { id: a, .. }, Act::Put { id: b, .. }] if a == "x" && b == "new1"), "{plan:?}");
 }
 
+/// 3つがほとんど同じでも、することがある件
+#[test]
+fn small_differences_are_not_skipped() {
+    // 時刻も大きさも同じまま、中身だけが違う
+    let mut s = Set::new();
+    let e = s.synced("x", Kind::File, None, "a.txt", 11);
+    s.scan[e].hash = Some(hash(12));
+    assert_eq!(s.words(), "書く");
+
+    // 名前の字の組み立て方（NFC と NFD）だけが違う。控えの名前を直す
+    let mut s = Set::new();
+    let e = s.synced("x", Kind::File, None, "\u{304c}.txt", 11);
+    s.scan[e].name = Some("\u{304b}\u{3099}.txt".into());
+    let plan = s.plan();
+    assert!(matches!(&plan.acts[..], [Act::Know { row, .. }] if Some(&row.spot.name) == s.scan[e].name.as_ref()), "{plan:?}");
+
+    // 見た時刻が、ファイルの時刻に近すぎた。見た時刻を書き直す
+    let mut s = Set::new();
+    let e = s.synced("x", Kind::File, None, "a.txt", 11);
+    (s.scan[e].stat.ctime, s.scan[e].hash) = (NOW - 1000, Some(hash(11)));
+    let row = s.rows.get_mut("x").unwrap();
+    (row.spot.stat, row.spot.seen) = (s.scan[e].stat, NOW - 500);
+    let plan = s.plan();
+    assert!(matches!(&plan.acts[..], [Act::Know { row, .. }] if row.spot.seen == NOW), "{plan:?}");
+}
+
 /// 直した中身が、知らない端末の名前の変更で戻らない。名前は変わったほう、中身は新しいほう
 #[test]
 fn a_rename_does_not_bring_back_old_content() {
