@@ -108,6 +108,9 @@ pub struct Plan {
     /// フォルダの一覧の順に、どの件か。置く先のフォルダを探すのに使う
     pub item: Vec<Option<Id>>,
     pub notes: BTreeSet<Note>,
+    /// することは決まっているのに、いまは待っていて、`acts` にも `notes` にも出ないものがある。
+    /// 時間（消す前の待ち、大きいファイルの間隔）か、ファイルを開いているアプリを待っている。本人に聞いている分は入れない
+    pub waiting: bool,
 }
 
 /// もう一方のまとまり（「自分だけ」と「家族」）で、まだサーバーに届いていないもの。
@@ -150,6 +153,8 @@ struct Maker<'a, 'f> {
     fresh: &'f mut dyn FnMut() -> Id,
     acts: Vec<Act>,
     notes: BTreeSet<Note>,
+    /// [`Plan::waiting`]
+    waiting: bool,
     /// 一覧の順に、どの件か。この回で足す分も入れる
     item: Vec<Option<Id>>,
     /// 一覧の順に、中に入っているもの
@@ -195,6 +200,7 @@ pub fn plan(input: &Input, gate: &mut Gate, fresh: &mut dyn FnMut() -> Id) -> Pl
         fresh,
         acts: Vec::new(),
         notes: BTreeSet::new(),
+        waiting: false,
         item,
         inside,
         stored: None,
@@ -224,7 +230,8 @@ pub fn plan(input: &Input, gate: &mut Gate, fresh: &mut dyn FnMut() -> Id) -> Pl
     m.trash();
     m.answers();
     m.readable();
-    Plan { acts: m.acts, item: m.item, notes: m.notes }
+    let waiting = m.waiting || m.gate.holding.is_some();
+    Plan { acts: m.acts, item: m.item, notes: m.notes, waiting }
 }
 
 fn boxed(row: Row) -> Box<Row> {
@@ -313,6 +320,7 @@ impl<'a> Maker<'a, '_> {
     }
     fn aside(&mut self, id: Option<Id>, entry: usize) {
         if self.i.scan[entry].locked {
+            self.waiting = true;
             return;
         }
         let s = self.i.settings;
@@ -607,6 +615,7 @@ impl<'a> Maker<'a, '_> {
                 let wait = blob.size.max(scanned.stat.size) > self.i.settings.large
                     && (self.i.now - row.sent_at).abs() < self.i.settings.large_wait;
                 if wait || local && self.gate.restores(Topic::ChangedHere, id, &self.content_mark(entry)) {
+                    self.waiting |= wait;
                     if !wait {
                         // 送らないと答えた。フォルダのほうをゴミ箱へ移し、サーバーのものを置く
                         self.trash.insert(id.clone(), entry);
@@ -685,7 +694,9 @@ impl<'a> Maker<'a, '_> {
             return;
         }
         if write {
-            if !scanned.locked {
+            if scanned.locked {
+                self.waiting = true;
+            } else {
                 let mut new = placed(live);
                 new.spot = row_new.spot;
                 self.acts.push(Act::Replace { id: id.clone(), entry, old: self.before(entry), row: boxed(new) });
@@ -697,6 +708,7 @@ impl<'a> Maker<'a, '_> {
             if scanned.exec.is_some_and(|x| x != live.node.exec) {
                 // 開いている間は、控えも進めない。閉じたら、次に変える
                 if scanned.locked {
+                    self.waiting = true;
                     return;
                 }
                 self.acts.push(Act::Mode { id: id.clone(), entry, row: boxed(row_new) });
@@ -897,7 +909,9 @@ impl<'a> Maker<'a, '_> {
     fn moves(&mut self) {
         let mut list = std::mem::take(&mut self.moves);
         // 開いているものは、動かさないし、どいてもらわない。控えも進めないので、閉じたら、次に動かす
+        let all = list.len();
         list.retain(|(_, _, entry, _)| !self.held_open(*entry));
+        self.waiting |= list.len() < all;
         let mut stuck: HashMap<usize, (Id, Box<Row>)> = HashMap::new();
         // どいてもらうもの
         let mut shift = BTreeSet::new();
@@ -1111,6 +1125,10 @@ impl<'a> Maker<'a, '_> {
                 && !(row.blob.is_some() && self.i.moving.numbers.contains(&row.spot.stat.ino))
                 && !(strange && row.node.kind == Kind::Dir)
         });
+        // 送る前の待ちと、移した先が届くのを待っている分。聞いているなら質問が出る。
+        // 読めない件があるときのフォルダは、次にすることが決まっていないので、数えない
+        let held = |id: &Id| !pass.contains(id) && !(strange && self.i.rows[id].node.kind == Kind::Dir);
+        self.waiting |= !self.gate.questions.contains_key(&Topic::DeletedHere) && self.deletes.keys().any(held);
         // 中が残るなら、フォルダも残す
         let mut order: Vec<(usize, Id)> = pass.iter().map(|id| (self.row_depth(id), id.clone())).collect();
         order.sort_by(|a, b| b.cmp(a));
@@ -1224,7 +1242,10 @@ impl<'a> Maker<'a, '_> {
             if covered.contains(&entry) {
                 continue;
             }
-            let Some(under) = self.under(entry, &pass) else { continue };
+            let Some(under) = self.under(entry, &pass) else {
+                self.waiting |= self.held_open(entry);
+                continue;
+            };
             covered.extend(&under);
             let old = under.iter().map(|&e| (e, self.before(e))).collect();
             let all = under.iter().filter_map(|&e| self.item[e].clone()).collect();
