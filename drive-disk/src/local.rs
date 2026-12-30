@@ -29,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// そろえるフォルダの中の、eisdrive の場所
 pub const OWN: &str = ".eisdrive";
-const CHUNK: usize = 256 << 10;
+const CHUNK: usize = 64 << 10;
 
 /// `.eisdrive/` の中の道
 pub fn own(part: Part, name: &str) -> PathBuf {
