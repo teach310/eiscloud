@@ -4,11 +4,12 @@
 
 use crate::gate::{Answer, Gate, Limits, Subject, Topic};
 use crate::name::{conflict, ignored, key, normal, numbered};
-use crate::node::{Kind, Node, Order, next_past, order};
+use crate::node::{Kind, Node, Order, hex, next_past, order};
 use crate::seen::{Here, Look, Seen, find, too_close};
 use crate::state::{Blob, Live, Row, Rows, Scan, Server, Sort, Spot, Stat, There};
 use crate::tree::{LOST, LOST_NAME, Place, Tree, Why, resolve};
 use crate::{Hash, Id};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Debug)]
@@ -122,7 +123,10 @@ pub struct Moving {
 }
 impl Moving {
     pub fn of(rows: &Rows, scan: &Scan) -> Moving {
-        let seen = find(rows, scan);
+        Moving::from_seen(&find(rows, scan), rows, scan)
+    }
+    /// `seen` は、同じ `rows` と `scan` を [`find`] に渡したもの
+    pub fn from_seen(seen: &Seen, rows: &Rows, scan: &Scan) -> Moving {
         let mut out = Moving::default();
         for (e, entry) in scan.iter().enumerate().filter(|(_, entry)| entry.sort == Sort::File) {
             if seen.item[e].is_none_or(|id| !rows[id].confirmed) {
@@ -148,7 +152,7 @@ pub struct Input<'a> {
 struct Maker<'a, 'f> {
     i: &'a Input<'a>,
     seen: Seen<'a>,
-    tree: Tree,
+    tree: Tree<'a>,
     gate: &'a mut Gate,
     fresh: &'f mut dyn FnMut() -> Id,
     acts: Vec<Act>,
@@ -182,7 +186,11 @@ struct Maker<'a, 'f> {
 
 /// `fresh` は、新しい件の ID と、削除の番号を作る。どちらも、同期の部品と同じ、使い回さない乱数
 pub fn plan(input: &Input, gate: &mut Gate, fresh: &mut dyn FnMut() -> Id) -> Plan {
-    let seen = find(input.rows, input.scan);
+    plan_seen(input, find(input.rows, input.scan), gate, fresh)
+}
+
+/// [`plan`] と同じ。`seen` は、`input` の `rows` と `scan` を [`find`] に渡したもの
+pub fn plan_seen<'a>(input: &'a Input<'a>, seen: Seen<'a>, gate: &'a mut Gate, fresh: &mut dyn FnMut() -> Id) -> Plan {
     let known = |id: &Id| input.rows.get(id).is_some_and(|r| r.node.kind == Kind::Dir);
     let tree = resolve(input.server, known, input.settings.place);
     let mut inside: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
@@ -279,7 +287,7 @@ impl<'a> Maker<'a, '_> {
     }
     /// 「中身が多く変わった」の答えが効く中身。答えたあとに変わったら、効かない
     fn content_mark(&self, entry: usize) -> Option<String> {
-        self.before(entry).hash.map(|hash| hash.iter().map(|b| format!("{b:02x}")).collect())
+        self.before(entry).hash.map(|hash| hex(&hash))
     }
     /// 開いているか、中に開いているものがある。名前も場所も変えない
     fn held_open(&self, entry: usize) -> bool {
@@ -308,8 +316,8 @@ impl<'a> Maker<'a, '_> {
         let there = self.used_there.get_or_insert_with(|| {
             let mut out: HashMap<Option<Id>, HashSet<String>> = HashMap::new();
             for (id, want) in &self.tree.want {
-                if let Some(live) = server.get(id).and_then(There::as_live) {
-                    out.entry(want.parent.clone()).or_default().insert(key(&live.node.name));
+                if let Some(live) = server.get(*id).and_then(There::as_live) {
+                    out.entry(want.parent.map(Into::into)).or_default().insert(key(&live.node.name));
                 }
             }
             out
@@ -341,14 +349,13 @@ impl<'a> Maker<'a, '_> {
 
     /// 控えにないもの
     fn fresh_entries(&mut self) {
-        // まだ置いていない件の、置く場所
-        let mut slots: HashMap<(Option<&Id>, String), &Id> = HashMap::new();
+        // まだ置いていない件の、置く場所。引き継いだ件は `None` にする（1件を2つに引き継がない）
+        let mut slots: HashMap<(Option<&str>, String), Cell<Option<&str>>> = HashMap::new();
         for (id, want) in &self.tree.want {
-            if !self.i.rows.contains_key(id) && !matches!(want.not, Some(Why::Wait | Why::Ignored)) {
-                slots.insert((want.parent.as_ref(), key(&want.name)), id);
+            if !self.i.rows.contains_key(*id) && !matches!(want.not, Some(Why::Wait | Why::Ignored)) {
+                slots.insert((want.parent, key(&want.name)), Cell::new(Some(*id)));
             }
         }
-        let slots: HashMap<(Option<Id>, String), Id> = slots.into_iter().map(|((p, k), id)| ((p.cloned(), k), id.clone())).collect();
         let mut count = self.i.server.values().filter(|t| !matches!(t, There::Gone(_) | There::Consent(..))).count();
         let most = self.i.settings.most.unwrap_or(usize::MAX);
         if count >= most / 10 * 9 {
@@ -373,14 +380,16 @@ impl<'a> Maker<'a, '_> {
             }
             let kind = if entry.sort == Sort::Dir { Kind::Dir } else { Kind::File };
             let hash = entry.hash.filter(|_| entry.calm);
-            if let Some(id) = slots.get(&(parent.clone(), key(name))).filter(|id| !self.item.contains(&Some((*id).clone()))) {
+            let slot = (!slots.is_empty()).then(|| slots.get(&(parent.as_deref(), key(name)))).flatten();
+            if let Some((slot, id)) = slot.and_then(|s| Some((s, s.get()?))) {
                 let live = self.live(id).expect("want にあるのは、生きている件だけ");
                 let same = match &live.blob {
                     None => kind == Kind::Dir,
                     Some(blob) => kind == Kind::File && hash == Some(blob.hash),
                 };
                 if same {
-                    let (id, spot) = (id.clone(), self.spot(e, parent));
+                    slot.set(None);
+                    let (id, spot) = (Id::from(id), self.spot(e, parent));
                     // 控えをなくす前に、自分が直したものかもしれない
                     let row = Row { spot, mine: true, ..placed(live) };
                     self.item[e] = Some(id.clone());
@@ -552,10 +561,42 @@ impl<'a> Maker<'a, '_> {
         node.exec = e.exec.unwrap_or(row.node.exec);
     }
 
+    /// 3つとも同じで、[`Self::both`] が何もせずに終わる件。写しを作らずに分かる分だけを見る。
+    /// 当てはまらないときは、何も決めない。
+    /// `both` に「変わっていなくてもすること」を足すときは、ここも直す（直さないと、その件には届かない）
+    fn unchanged(&self, id: &Id, row: &Row, live: &Live, entry: usize, moved: bool, look: Look) -> bool {
+        let e = &self.i.scan[entry];
+        let parent = match e.up {
+            None => row.spot.parent.is_none(),
+            Some(up) => self.item[up].is_some() && self.item[up] == row.spot.parent,
+        };
+        let Some(name) = e.name.as_deref() else { return false };
+        // 場所と中身
+        parent
+            && !moved
+            && !(row.blob.is_some() && look == Look::Changed)
+            && row.confirmed
+            && !live.missing
+            && live.node == row.node
+            && live.blob == row.blob
+            && name == row.spot.name
+            && e.stat == row.spot.stat
+            && !self.exec_changed(row, entry)
+            // サーバーの形に合わせて動かすものがない
+            && self.tree.want.get(id.as_str()).is_none_or(|w| {
+                w.not.is_some() || w.parent == row.spot.parent.as_deref() && (name == w.name || normal(name) == w.name)
+            })
+            // 見た時刻を書き直さなくてよい
+            && !(e.hash.is_some() && too_close(e.stat.ctime, row.spot.seen) && self.i.now != row.spot.seen)
+    }
+
     /// 3つともある
     fn both(&mut self, id: &Id, row: &Row, live: &Live, entry: usize, moved: bool, look: Look) {
         if self.seen.emptied.contains(id) {
             // 中のものをどうするか決まるまで、替わったことを控えに書かない。書くと、次から、ただ消えたように見える
+            return;
+        }
+        if self.unchanged(id, row, live, entry, moved, look) {
             return;
         }
         let scanned = &self.i.scan[entry];
@@ -718,12 +759,12 @@ impl<'a> Maker<'a, '_> {
         // 控えの姿が進んだなら、前の姿が届いていたことは、当てにしない
         row_new.confirmed = !live.pending || row.confirmed && row_new.node == row.node;
         // サーバーの形に合わせて動かす
-        if let Some(want) = self.tree.want.get(id).filter(|w| w.not.is_none()) {
+        if let Some(want) = self.tree.want.get(id.as_str()).filter(|w| w.not.is_none()) {
             let parent = self.parent(entry);
             let same_name = scanned.name.as_deref().is_some_and(|n| n == want.name || normal(n) == want.name);
-            if parent.as_ref() != Some(&want.parent) || !same_name {
+            if parent.as_ref().map(Option::as_deref) != Some(want.parent) || !same_name {
                 let mut to = row_new.clone();
-                (to.spot.parent, to.spot.name) = (want.parent.clone(), want.name.clone());
+                (to.spot.parent, to.spot.name) = (want.parent.map(Into::into), want.name.to_string());
                 self.moves.push((want.depth, id.clone(), entry, boxed(to)));
                 return;
             }
@@ -999,20 +1040,25 @@ impl<'a> Maker<'a, '_> {
 
     /// まだ置いていない件を置く
     fn makes(&mut self) {
-        let adopted: HashSet<&Id> = self.item.iter().flatten().collect();
-        let mut list: Vec<(&Id, &crate::tree::Want)> =
-            self.tree.want.iter().filter(|(id, _)| !self.i.rows.contains_key(*id) && !adopted.contains(id)).collect();
+        let adopted: HashSet<&str> = self.item.iter().flatten().map(String::as_str).collect();
+        let mut list: Vec<(&str, &crate::tree::Want)> = self
+            .tree
+            .want
+            .iter()
+            .map(|(id, w)| (*id, w))
+            .filter(|(id, _)| !self.i.rows.contains_key(*id) && !adopted.contains(id))
+            .collect();
         if list.is_empty() {
             return;
         }
         list.sort_by_key(|(id, w)| (w.depth, *id));
-        let mut used: HashMap<Option<&Id>, HashMap<String, usize>> = HashMap::new();
+        let mut used: HashMap<Option<&str>, HashMap<String, usize>> = HashMap::new();
         for (e, entry) in self.i.scan.iter().enumerate() {
             let parent = match entry.up {
                 None => None,
                 Some(up) => match &self.item[up] {
                     None => continue,
-                    some => some.as_ref(),
+                    some => some.as_deref(),
                 },
             };
             if let Some(name) = &entry.name {
@@ -1021,39 +1067,39 @@ impl<'a> Maker<'a, '_> {
         }
         let mut made: Vec<Act> = Vec::new();
         let mut shift = BTreeSet::new();
-        let mut ready: HashSet<&Id> = self.ready.iter().collect();
+        let mut ready: HashSet<&str> = self.ready.iter().map(String::as_str).collect();
         for (id, want) in list {
             match want.not {
-                Some(Why::Long) => drop(self.notes.insert(Note::TooLong(id.clone()))),
+                Some(Why::Long) => drop(self.notes.insert(Note::TooLong(id.into()))),
                 Some(_) => {}
                 None => {
-                    if want.parent.as_ref().is_some_and(|p| !ready.contains(p)) {
+                    if want.parent.is_some_and(|p| !ready.contains(p)) {
                         continue;
                     }
                     let live = self.i.server[id].as_live().expect("want にあるのは、生きている件だけ");
                     if live.missing {
-                        self.notes.insert(Note::NoBody(id.clone()));
+                        self.notes.insert(Note::NoBody(id.into()));
                         continue;
                     }
                     let name = key(&want.name);
-                    let there = used.get(&want.parent.as_ref());
+                    let there = used.get(&want.parent);
                     if let Some(&e) = there.and_then(|u| u.get(&name)) {
                         if self.stuck.contains_key(&e) {
                             shift.insert(e);
                         } else if self.item[e].is_none() {
-                            self.notes.insert(Note::Blocked(id.clone()));
+                            self.notes.insert(Note::Blocked(id.into()));
                         }
                         continue;
                     }
-                    if self.taken.get(&want.parent).is_some_and(|t| t.contains(&name)) {
+                    if self.taken.get(&want.parent.map(Id::from)).is_some_and(|t| t.contains(&name)) {
                         continue;
                     }
                     let mut row = placed(live);
-                    (row.spot.parent, row.spot.name) = (want.parent.clone(), want.name.clone());
+                    (row.spot.parent, row.spot.name) = (want.parent.map(Into::into), want.name.to_string());
                     if live.node.kind == Kind::Dir {
                         ready.insert(id);
                     }
-                    made.push(Act::Make { id: id.clone(), row: boxed(row) });
+                    made.push(Act::Make { id: id.into(), row: boxed(row) });
                 }
             }
         }
