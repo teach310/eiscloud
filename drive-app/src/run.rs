@@ -24,7 +24,7 @@ use eisdrive_sync::{Engine, Note, State, Why};
 
 use crate::Connector;
 use crate::pace::{self, Times, Waiting};
-use crate::setup::Config;
+use crate::setup::{self, Config, registered_to_other};
 use crate::status::{Facts, status};
 
 /// 「家族」の件の上限（2万）から、答えの件の分を空ける
@@ -247,6 +247,7 @@ struct Seen {
     folders: Vec<(Area, State)>,
     unsynced: usize,
     done: usize,
+    waiting: bool,
 }
 
 /// 終了の合図があるまで回す。いまの見直し1回が終わるのを待って、片づけて戻る。
@@ -259,16 +260,20 @@ pub fn run<B: Bin, A: Ask, F: Front>(config: &Config, options: &Options, signals
     let mut delay = options.retry.0;
     while !signals.quitting() {
         let began = mono();
-        let reason = match link(config, options) {
-            Ok(link) => {
+        let checked = registered_to_other(config, &options.data, &options.connect);
+        let reason = match checked.map(|other| (!other).then(|| link(config, options))) {
+            // 使い始めた人と違う登録では、同期も送信も始めない
+            Ok(None) => Some(Reason::Unregistered),
+            Ok(Some(Ok(link))) => {
                 signals.inner().waker = Some(link.waker());
                 let session = Session { engine: None, link: Rc::new(RefCell::new(link)), busy: Rc::default() };
                 let ended = serve(session, config, options, signals, &bin, &ask, front, &mut shown, &mono);
                 signals.inner().waker = None;
                 ended
             }
-            Err(e) if e.kind() == io::ErrorKind::StorageFull => Some(Reason::DiskFull),
-            Err(_) => Some(Reason::Restarting),
+            Ok(Some(Err(e))) if e.kind() == io::ErrorKind::StorageFull => Some(Reason::DiskFull),
+            Err(setup::Error::Io(io::ErrorKind::StorageFull)) => Some(Reason::DiskFull),
+            Ok(Some(Err(_))) | Err(_) => Some(Reason::Restarting),
         };
         let Some(reason) = reason else { break };
         show(&mut shown, front, Status::Stopped(reason));
@@ -356,7 +361,8 @@ fn serve<B: Bin, A: Ask, F: Front>(
         let looked = session.engine.as_mut().filter(|_| !removed).map(|engine| {
             let report = engine.look((options.clock)());
             front.looked(&report.notes);
-            (Seen { folders: report.folders, unsynced: unsynced(&report.notes), done: report.done }, report.next)
+            let seen = Seen { folders: report.folders, unsynced: unsynced(&report.notes), done: report.done, waiting: report.waiting };
+            (seen, report.next)
         });
         let ended = mono();
         waiting = after_look(&mut seen, looked, ended, ended - began);
@@ -381,6 +387,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
             held: held.as_deref(),
             unsynced: seen.unsynced,
             done: seen.done,
+            waiting: seen.waiting,
             settling: session.busy.get() || quiet_at.is_some() || confirm_at.is_some(),
         };
         let mut now = if session.engine.is_none() && outcome != Some(Outcome::Unregistered) {

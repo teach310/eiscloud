@@ -228,6 +228,7 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
             }
             let key = key(&paths, act);
             if !self.due(i, &key, sign, now) {
+                report.waiting = true;
                 match act {
                     Act::Put { id, .. } => drop(unsent.insert(id)),
                     Act::Delete { id, .. } => stays.extend(up(id)),
@@ -253,6 +254,8 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                         stays.extend(up(id));
                     }
                     report.done += usize::from(done);
+                    // 前提が変わった、受け取っている途中、などで、しなかった。次の見直しで決め直す
+                    report.waiting |= !done;
                     self.folders[i].retries.remove(&key);
                 }
                 Err(Fail::Halt(halt)) => return Err(halt),
@@ -569,6 +572,7 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 _ => None,
             })
             .collect();
+        report.waiting |= plan.acts.iter().filter(|a| matches!(a, Act::Move { .. })).count() > wanted.len();
         if wanted.is_empty() {
             return Ok(());
         }
@@ -584,6 +588,8 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
             list.push(Shift { note: id.clone(), from, to, before });
             items.push((id, entry, row));
         }
+        // 行き先が分からず、動かさないものは、次の見直しに任せる
+        report.waiting |= items.len() < wanted.len();
         let mut moves = Moves::new(list);
         loop {
             let was: Vec<PathBuf> = (0..items.len()).map(|n| moves.at(n).to_path_buf()).collect();
@@ -592,7 +598,10 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 Ok(None) => break,
                 Err(e) => return self.move_failed(i, e, &items, paths, sign, now, report),
             };
-            let Outcome::Done(did) = turn.outcome else { continue };
+            let Outcome::Done(did) = turn.outcome else {
+                report.waiting = true;
+                continue;
+            };
             match turn.items[..] {
                 [a] => paths.moved(&was[a], moves.at(a), false),
                 [a, b] => paths.moved(&was[a], &was[b], true),

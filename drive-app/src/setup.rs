@@ -9,6 +9,7 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use eiscloud_client::cloud::owner;
 use eiscloud_client::protocol::Scope;
 use eiscloud_client::store::Store as Records;
 use eiscloud_client::{Cloud, Code, Options, Outcome};
@@ -54,6 +55,10 @@ impl Config {
     pub(crate) fn groups(&self) -> Vec<(Area, String)> {
         let mine = self.mine.iter().map(|g| (Area::Mine, g.clone()));
         mine.chain(self.family.iter().map(|g| (Area::Family, g.clone()))).collect()
+    }
+    /// `person` の登録が、使い始めた人と違う。使い始める前と、登録がないときは false
+    fn other_person(&self, person: Option<&str>) -> bool {
+        person.is_some_and(|p| self.mine.as_deref().is_some_and(|mine| owner(mine) != p))
     }
     /// そろえるフォルダ。見張る側も使う
     pub fn folders(&self) -> Vec<(Area, PathBuf)> {
@@ -160,7 +165,7 @@ pub enum Error {
     Busy,
     /// 別のサーバーで使い始めている
     OtherServer,
-    /// 使い始めた人と違う人で登録されている（設定の「自分だけ」が、自分のものとして見えない）
+    /// 使い始めた人と違う人の番号。今回作った登録は外すので、正しい番号で呼び直せる
     OtherPerson,
     /// 別のフォルダで使い始めている
     AlreadySetUp,
@@ -302,11 +307,23 @@ pub fn setup(request: &Request<'_>, connect: &Connector) -> Result<Config, Error
         } else {
             write(&data, &config)?;
         }
-        if cloud.person().is_none() || cloud.sync().await == Outcome::Unregistered {
+        let fresh = cloud.person().is_none();
+        // 違う人の登録が残っていたら（外せなかった分）、何も通信しない
+        if config.other_person(cloud.person().as_deref()) {
+            return Err(Error::OtherPerson);
+        }
+        if fresh || cloud.sync().await == Outcome::Unregistered {
             cloud.register(request.code, request.name).await?;
         }
-        // 登録がなければ、番号の人で登録される。使い始めた人かは、まとまりが見えるかで毎回確認する
+        // 登録がなければ、番号の人で登録される。使い始めた人かは、毎回確認する
         if done.is_some() {
+            // 同期の前に見る。違う人の登録では、何も送らず、受け取らない
+            if config.other_person(cloud.person().as_deref()) {
+                if fresh {
+                    withdraw(&cloud).await?;
+                }
+                return Err(Error::OtherPerson);
+            }
             synced(&cloud).await?;
             let groups = cloud.groups(SERVICE)?;
             if !groups.iter().any(|g| g.mine && config.mine.as_ref() == Some(&g.group)) {
@@ -326,6 +343,29 @@ pub fn setup(request: &Request<'_>, connect: &Connector) -> Result<Config, Error
     adopt(store, &config, done)?;
     write(&data, &config)?;
     Ok(config)
+}
+
+/// 通信の記録の登録が、使い始めた人と違うか。何も通信しない。同期を始める前に見る
+pub(crate) fn registered_to_other(config: &Config, data: &Path, connect: &Connector) -> Result<bool, Error> {
+    let (net, outside) = connect(&config.url)?;
+    let records = Rc::new(Records::open(&data.join("cloud"))?);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    LocalSet::new().block_on(&runtime, async {
+        let options = Options { keep_files: false, ..Options::default() };
+        let cloud = Cloud::open(records, net, outside, options).await?;
+        Ok(config.other_person(cloud.person().as_deref()))
+    })
+}
+
+/// いま作ったばかりの登録を外して、次の番号を使えるようにする。同期していないので、手元の記録には、登録のほかに何もない。
+/// 登録がなかった記録には、送れていない変更もない（書くには登録が要り、登録が消えるのは、記録を全部消すときだけ）
+async fn withdraw(cloud: &Cloud) -> Result<(), Error> {
+    // サーバーに端末を残さない。届かなくても、手元の登録は外す。残った端末の鍵は、ここで消える
+    if let Ok(me) = cloud.me().await {
+        let _ = cloud.remove_device(&me.device).await;
+    }
+    let _ = cloud.forget().await?;
+    Ok(())
 }
 
 async fn synced(cloud: &Cloud) -> Result<(), Error> {

@@ -6,7 +6,8 @@ mod world;
 
 use eisdrive::gate::Answer;
 use eisdrive::name::Os;
-use eisdrive::state::Sort;
+use eisdrive::plan::Plan;
+use eisdrive::state::{Scan, Sort, There};
 use std::collections::{HashMap, HashSet};
 use world::*;
 
@@ -188,7 +189,58 @@ impl Run {
         }
         self.log.clear();
     }
-    fn chaos(&mut self) {
+    /// することも、知らせも、質問も、待ちもない回は、サーバー、控え、フォルダがそろっている（「そろっています」と出るため）
+    fn quiet(&self, d: usize, plan: &Plan, inos: &[u64], scan: &Scan) -> Result<(), String> {
+        let device = &self.devices[d];
+        if !plan.acts.is_empty() || !plan.notes.is_empty() || !device.gate.questions.is_empty() || plan.waiting {
+            return Ok(());
+        }
+        let server = device.server();
+        // 読めないもの、読めないフォルダがある回は見ない。見えないものは消したことにせず、それに絡む移動や直しも待つ。
+        // 書いている途中のものがある回も見ない（フォルダの変化の合図と確認の見直しで扱う）
+        let fs = &device.fs;
+        if inos.iter().any(|i| fs.unread.contains(i) || fs.busy.contains(i)) {
+            return Ok(());
+        }
+        let fail = |what: String| Err(format!("{d}: 何もしないのに、そろっていない：{what}"));
+        for (id, there) in &server {
+            let Some(live) = there.as_live() else { continue };
+            match device.rows.get(id) {
+                None => return fail(format!("置いていない {} {}", &id[..4], live.node.name)),
+                Some(row) if row.blob.as_ref().map(|b| b.hash) != live.blob.as_ref().map(|b| b.hash) => {
+                    return fail(format!("中身が古い {}", &id[..4]));
+                }
+                Some(row) if (&row.node.parent, &row.node.name, row.node.exec) != (&live.node.parent, &live.node.name, live.node.exec) => {
+                    return fail(format!("場所か印が古い {} {}", &id[..4], live.node.name));
+                }
+                Some(_) => {}
+            }
+        }
+        for (id, row) in &device.rows {
+            if server.get(id).and_then(There::as_live).is_none() {
+                return fail(format!("消えた件の控えが残る {}", &id[..4]));
+            }
+            let Some(e) = inos.iter().position(|&i| i == row.spot.stat.ino) else {
+                return fail(format!("フォルダにない {} {}", &id[..4], row.spot.name));
+            };
+            let up = row.spot.parent.as_ref().map(|p| device.rows.get(p).map(|r| r.spot.stat.ino));
+            if scan[e].name.as_ref() != Some(&row.spot.name) || scan[e].up.map(|u| Some(inos[u])) != up {
+                return fail(format!("置き場所が違う {} {}", &id[..4], row.spot.name));
+            }
+            let file = &device.fs.files[&inos[e]];
+            // 時刻を変えずに書いたものは、大きさ、時刻、番号からは分からない
+            let mapped = self.mapped.contains(&(d, inos[e]));
+            if !mapped && row.blob.as_ref().is_some_and(|b| b.hash != hash(file.token)) {
+                return fail(format!("フォルダの中身が違う {}", &id[..4]));
+            }
+        }
+        let known: HashSet<u64> = device.rows.values().map(|r| r.spot.stat.ino).collect();
+        match inos.iter().find(|i| !known.contains(i)) {
+            Some(&ino) => fail(format!("控えにない {}", device.fs.path(ino))),
+            None => Ok(()),
+        }
+    }
+    fn chaos(&mut self) -> Result<(), String> {
         for _ in 0..self.rng.below(self.steps) + 5 {
             let d = self.rng.below(self.devices.len());
             match self.rng.below(10) {
@@ -220,6 +272,7 @@ impl Run {
                     }
                     self.now += self.rng.below(40_000) as i64;
                     let (plan, inos, scan) = self.devices[d].think(self.now, &mut self.rng);
+                    self.quiet(d, &plan, &inos, &scan)?;
                     if self.rng.one_in(6) {
                         // 決めたあと、する前に、本人が動かした
                         self.user(d);
@@ -231,6 +284,7 @@ impl Run {
                 }
             }
         }
+        Ok(())
     }
     /// 直したあとのものまで、全部
     fn after(&self, token: u64) -> HashSet<u64> {
@@ -266,6 +320,10 @@ impl Run {
         // 前に落ち着いたあとの分も
         self.log.push("そろえる".into());
         settle(&mut self.devices, &mut self.cloud, &mut self.now, &mut self.rng, &mut self.log);
+        for d in 0..self.devices.len() {
+            let (plan, inos, scan) = self.devices[d].think(self.now, &mut self.rng);
+            self.quiet(d, &plan, &inos, &scan)?;
+        }
         let shape = self.devices[0].fs.shape();
         for (i, d) in self.devices.iter().enumerate().skip(1) {
             if d.fs.shape() != shape {
@@ -297,7 +355,7 @@ fn one(seed: u64) -> Result<(), String> {
     // 何回も直したことのあるファイルから始める。前の中身の印が、埋まっていることがある
     run.old(number("DRIVE_OLD").unwrap_or([0, 0, 0, 0, 0, 0, 3, 9][seed as usize / 2 % 8]));
     for _ in 0..2 {
-        run.chaos();
+        run.chaos().map_err(|e| format!("種 {seed}: {e}\n{}", run.log.join("\n")))?;
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run.check())).unwrap_or_else(|_| Err("panic".into()));
         done.map_err(|e| format!("種 {seed}: {e}\n{}", run.log.join("\n")))?;
     }
