@@ -223,7 +223,33 @@ impl Site {
 
     /// every は、定期の同期の間隔
     pub fn link_every(&self, data: &Path, group: &str, switches: &Arc<Switches>, every: u64) -> Link {
-        let config = Config { data: data.to_owned(), groups: vec![(Area::Mine, group.to_owned())], every };
+        self.link_groups(data, vec![(Area::Mine, group.to_owned())], switches, every)
+    }
+
+    /// 家族のまとまりを作る。`data` の端末を開く前に呼ぶ
+    pub fn family(&self, data: &Path) -> String {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime(), async {
+            let store = Rc::new(Store::open(data).unwrap());
+            let cloud = Cloud::open(store, Rc::new(Http::new(&self.url).unwrap()), Rc::new(System), Options::default()).await.unwrap();
+            let group = cloud.write(|w| w.create_group("drive", Scope::Family)).await.unwrap();
+            cloud.sync().await;
+            group
+        })
+    }
+
+    /// 通信を閉じた端末の記録から、ファイルの大きさとハッシュを引く
+    pub fn file_info(&self, data: &Path, group: &str, file: &str) -> Option<(i64, String)> {
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime(), async {
+            let store = Rc::new(Store::open(data).unwrap());
+            let cloud = Cloud::open(store, Rc::new(Http::new(&self.url).unwrap()), Rc::new(System), Options::default()).await.unwrap();
+            cloud.file_info(group, file).unwrap()
+        })
+    }
+
+    pub fn link_groups(&self, data: &Path, groups: Vec<(Area, String)>, switches: &Arc<Switches>, every: u64) -> Link {
+        let config = Config { data: data.to_owned(), groups, every };
         let (url, switches) = (self.url.clone(), switches.clone());
         Link::open(
             config,

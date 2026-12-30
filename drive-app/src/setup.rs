@@ -454,7 +454,7 @@ impl Remote for Unused {
     fn upload(&mut self, _: Area, _: &Path, _: eisdrive::Hash, _: u64) -> io::Result<String> {
         unused()
     }
-    fn put(&mut self, _: Area, _: &str, _: &str, _: Option<&str>, _: Option<&str>) -> io::Result<bool> {
+    fn put(&mut self, _: Area, _: &str, _: &str, _: Option<&Blob>, _: Option<&str>) -> io::Result<bool> {
         unused()
     }
     fn delete(&mut self, _: Area, _: &str, _: &str, _: &str) -> io::Result<bool> {

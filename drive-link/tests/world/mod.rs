@@ -445,7 +445,7 @@ impl Remote for Port {
         Ok(got)
     }
     /// ファイルを新しく送った直後（控えの行が、書く前に進んでいなければ困る所）で落ちる
-    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&str>, ver: Option<&str>) -> io::Result<bool> {
+    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&Blob>, ver: Option<&str>) -> io::Result<bool> {
         let got = step(&self.control, "put", None, false, || self.link.borrow_mut().put(area, id, data, file, ver));
         // 名前をずらす書き込みと答えは、控えを進めない。確認するのは、ファイルを新しく送る書き込み
         if ver.is_none() && file.is_some() && self.die_after_write.take() {
