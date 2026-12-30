@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use eisdrive::ports::Ask as _;
 use eisdrive_app::{Config, Front, Note, Options, Reason, Signals, Status, lock};
-use eisdrive_mac::{Look, TrashBin, Watch, release_memory, utc_offset_ms};
+use eisdrive_mac::{Look, TrashBin, Watch, utc_offset_ms};
 use eisdrive_menu::mac::{App, Handle};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -187,7 +187,7 @@ fn start(config: &Config, data: &Path) -> Result<(), Box<dyn std::error::Error>>
     handle.on_answer(move || answered.answered());
     on_termination(signals.clone(), handle.clone(), done.clone())?;
     watch(config, signals.clone())?;
-    let options = Options { offset: utc_offset_ms(), release: Arc::new(release_memory), ..Options::new(data.to_path_buf()) };
+    let options = Options { offset: utc_offset_ms(), ..Options::new(data.to_path_buf()) };
     sync(config.clone(), options, signals.clone(), handle, done.clone())?;
 
     // 「終了」か、終了の合図で戻る。画面を出せなくなったときも戻るので、どれも同じに片づける

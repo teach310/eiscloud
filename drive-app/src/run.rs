@@ -49,9 +49,6 @@ pub struct Options {
     /// 通信が止まったときに、作り直すまでの間。はじめと上限
     pub retry: (i64, i64),
     pub times: Times,
-    /// 落ち着いたときに、手元の記録の控えを捨てたあとで呼ぶ。解放した分を OS に返すのは、OS ごと。
-    /// `run` のスレッドから呼ぶ
-    pub release: Arc<dyn Fn() + Send + Sync>,
 }
 impl Options {
     pub fn new(data: PathBuf) -> Options {
@@ -66,7 +63,6 @@ impl Options {
             offline_after: 30_000,
             retry: (60_000, 3_600_000),
             times: Times::default(),
-            release: Arc::new(|| {}),
         }
     }
 }
@@ -335,11 +331,11 @@ fn serve<B: Bin, A: Ask, F: Front>(
         if wait != Some(0) {
             let resting = rest.wait(now);
             if resting == Some(0) {
-                release(&mut session, options);
+                release(&mut session);
                 rest.released();
                 continue;
             }
-            // 返すために起きるだけで、見直しは増やさない
+            // 控えを捨てるために起きるだけで、見直しは増やさない
             let wait = [wait, resting].into_iter().flatten().min();
             let link = session.link.borrow();
             let rang = match wait {
@@ -387,10 +383,6 @@ fn serve<B: Bin, A: Ask, F: Front>(
             confirm_at = confirm_at.map(|at| at.max(ended + options.times.gather));
         }
 
-        if seen.done > 0 {
-            rest.stirred();
-        }
-
         let link = session.link.borrow();
         let (Ok(outcome), pending, held, full) = (link.outcome(), link.pending(), link.held(), link.full()) else {
             return Some(Reason::Restarting);
@@ -414,7 +406,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
         } else {
             status(&facts)
         };
-        // 止まっている様子でも、することがなければ返す。失敗のやり直しなど、先の予定を待っている分は数えない
+        // 止まっている様子でも、することがなければ捨てる。失敗のやり直しなど、先の予定を待っている分は数えない
         // （いつまでも待つことがある）
         let calm = seen.done == 0 && !facts.settling && !matches!(now, Status::Sending { .. });
         rest.looked(&options.times, mono(), calm);
@@ -434,14 +426,13 @@ fn serve<B: Bin, A: Ask, F: Front>(
     }
 }
 
-/// 使い終わったメモリを返す。できなくても、同期には関わりがないので、何もしない
-fn release<B: Bin, A: Ask>(session: &mut Session<B, A>, options: &Options) {
+/// 手元の記録が読むためにためた控えを捨てる。できなくても、同期には関わりがないので、何もしない
+fn release<B: Bin, A: Ask>(session: &mut Session<B, A>) {
     if let Some(engine) = &session.engine {
         engine.release_memory();
     }
     // 通信用のスレッドが止まっていれば、ほかの口で分かる
     let _ = session.link.borrow().release_memory();
-    (options.release)();
 }
 
 /// 見直しの回の結果を取り込んで、次の待ち方を決める。`looked` は、結果と次に見るまでの間。

@@ -13,7 +13,7 @@
 - できている控えには、上書きしない
 - 控えの置き場所の読み書きは、`server/src/shelf.rs` の `Guarded` だけでする。道の文字で開くのは、コマンドのはじめの1回だけ（`backup::open`）。開き直したり、道の文字を使う関数（`std::fs` など）で触ったりすると、途中でリンクに替えられたときに、サーバーの原本を消す
 - 控えの鍵は `backup-key show` のほかに出さない。暗号にせずに控えを書く道を作らない。控えの形（`server/src/seal.rs`、`docs/design.md` の「控えの暗号」）を変えると、前の控えが開けなくなる。`test/backup-v1/` は作り直さない
-- リクエストの処理で panic しない。`unsafe` は使わない（`drive-mac/src/memory.rs` の OS の呼び出し1つだけは別）
+- リクエストの処理で panic しない。`unsafe` は使わない
 - 試験のための入口は `testkit/` にだけ足す。`server/` に、試験のときだけ動く道を作らない
 - `src/client/` は、http のページでも動くようにする（`crypto.randomUUID`、`navigator.locks` は使えない）
 - `client/`（Rust の端末）は、`src/client/` と同じ動きにする。片方の決まりを変えたら両方を直し、`npm run test:client` で、同じ試験を Rust 版と、混ぜた形で回す

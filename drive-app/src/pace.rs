@@ -10,7 +10,7 @@ pub struct Times {
     pub factor: i64,
     /// 空ける時間の上限
     pub spacing: i64,
-    /// 落ち着いてからこれだけ何もなければ、使い終わったメモリを返す
+    /// 落ち着いてからこれだけ何もなければ、手元の記録の控えを捨てる
     pub rest: i64,
 }
 impl Default for Times {
@@ -44,39 +44,29 @@ pub fn wait(times: &Times, now: i64, waiting: &Waiting) -> Option<i64> {
     Some(due.max(floor).saturating_sub(now).max(0))
 }
 
-/// いつ、使い終わったメモリを返すか。何かあったあとに落ち着いたら、1回だけ
-#[derive(Debug)]
+/// いつ、手元の記録の控えを捨てるか。何もしなかった見直しのあと、落ち着いたら1回。
+/// 定期の見直しも控えを読み直すので、そのあとにも捨てる
+#[derive(Debug, Default)]
 pub struct Rest {
-    /// 前に返したあとで、何かあった。はじめは、開くのに使った分がある
-    stirred: bool,
-    /// 返す時刻。落ち着いていない間は、ない
+    /// 捨てる時刻。待っていなければ、ない
     at: Option<i64>,
 }
-impl Default for Rest {
-    fn default() -> Rest {
-        Rest { stirred: true, at: None }
-    }
-}
 impl Rest {
-    /// 合図が届いたか、見直しで何かした。落ち着くのを待ち直す
+    /// 合図が届いた。次の見直しまで待つ
     pub fn stirred(&mut self) {
-        (self.stirred, self.at) = (true, None);
+        self.at = None;
     }
     /// 見直しの回のあとに呼ぶ。`calm` は、この回は何もせず、送っている途中でも、確認の途中でもない。
-    /// 何もない回がくり返しても、返す時刻は延ばさない
+    /// 待っている間に何もない回がくり返しても、時刻は延ばさない
     pub fn looked(&mut self, times: &Times, now: i64, calm: bool) {
-        if !calm {
-            self.at = None;
-        } else if self.stirred && self.at.is_none() {
-            self.at = Some(now.saturating_add(times.rest));
-        }
+        self.at = calm.then(|| self.at.unwrap_or(now.saturating_add(times.rest)));
     }
-    /// 返すまで眠る時間。0 なら、いま返して [`Rest::released`] を呼ぶ。返すものがなければ None
+    /// 捨てるまで眠る時間。0 なら、いま捨てて [`Rest::released`] を呼ぶ。待っていなければ None
     pub fn wait(&self, now: i64) -> Option<i64> {
         self.at.map(|at| at.saturating_sub(now).max(0))
     }
     pub fn released(&mut self) {
-        (self.stirred, self.at) = (false, None);
+        self.at = None;
     }
 }
 
@@ -129,13 +119,12 @@ mod tests {
     }
 
     #[test]
-    fn 返すのは_何かあって落ち着いたあとの1回だけ() {
+    fn 控えを捨てるのは_見直しのあと落ち着いて1回だけ() {
         let t = Times::default();
         let mut rest = Rest::default();
-        assert_eq!(rest.wait(0), None, "見直すまでは返さない");
-        // 開いたあと、確認の途中は返さない
+        assert_eq!(rest.wait(0), None, "見直すまでは捨てない");
         rest.looked(&t, 100, false);
-        assert_eq!(rest.wait(100), None);
+        assert_eq!(rest.wait(100), None, "確認の途中");
         rest.looked(&t, 35_000, true);
         assert_eq!(rest.wait(35_000), Some(t.rest));
         // 何もない見直しがはさまっても、時刻は延びない
@@ -143,22 +132,16 @@ mod tests {
         assert_eq!(rest.wait(40_000), Some(t.rest - 5000));
         assert_eq!(rest.wait(45_000), Some(0));
         rest.released();
-        // 静かな間は、何回見直しても返さない
-        for now in (60_000..3_600_000).step_by(60_000) {
-            rest.looked(&t, now, true);
-            assert_eq!(rest.wait(now), None);
-        }
-        // 合図が届いたら、落ち着いたあとにもう1回
+        // 見直しがなければ（30 秒ごとの同期だけなら）、もう捨てない
+        assert_eq!(rest.wait(3_600_000), None);
+        // 定期の見直しは控えを読み直すので、そのあとにもう1回
+        rest.looked(&t, 100_000, true);
+        assert_eq!(rest.wait(110_000), Some(0));
+        // 待っている間に合図が届くか、何かする回があれば、待ち直す
         rest.stirred();
-        assert_eq!(rest.wait(4_000_000), None);
-        rest.looked(&t, 4_000_000, true);
-        // 待っている間にまた何かあれば、待ち直す
-        rest.stirred();
-        assert_eq!(rest.wait(4_010_000), None);
-        rest.looked(&t, 4_020_000, true);
-        rest.looked(&t, 4_021_000, false);
-        assert_eq!(rest.wait(4_031_000), None, "落ち着いていない");
-        rest.looked(&t, 4_050_000, true);
-        assert_eq!(rest.wait(4_060_000), Some(0));
+        assert_eq!(rest.wait(110_000), None);
+        rest.looked(&t, 120_000, true);
+        rest.looked(&t, 121_000, false);
+        assert_eq!(rest.wait(131_000), None);
     }
 }
