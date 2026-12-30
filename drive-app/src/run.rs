@@ -247,6 +247,7 @@ struct Seen {
     folders: Vec<(Area, State)>,
     unsynced: usize,
     done: usize,
+    waiting: bool,
 }
 
 /// 終了の合図があるまで回す。いまの見直し1回が終わるのを待って、片づけて戻る。
@@ -356,7 +357,8 @@ fn serve<B: Bin, A: Ask, F: Front>(
         let looked = session.engine.as_mut().filter(|_| !removed).map(|engine| {
             let report = engine.look((options.clock)());
             front.looked(&report.notes);
-            (Seen { folders: report.folders, unsynced: unsynced(&report.notes), done: report.done }, report.next)
+            let seen = Seen { folders: report.folders, unsynced: unsynced(&report.notes), done: report.done, waiting: report.waiting };
+            (seen, report.next)
         });
         let ended = mono();
         waiting = after_look(&mut seen, looked, ended, ended - began);
@@ -381,6 +383,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
             held: held.as_deref(),
             unsynced: seen.unsynced,
             done: seen.done,
+            waiting: seen.waiting,
             settling: session.busy.get() || quiet_at.is_some() || confirm_at.is_some(),
         };
         let mut now = if session.engine.is_none() && outcome != Some(Outcome::Unregistered) {

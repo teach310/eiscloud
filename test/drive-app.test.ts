@@ -78,7 +78,13 @@ class Pc {
     const out: Record<string, string> = {};
     if (!existsSync(dir)) return out;
     for (const name of readdirSync(dir).sort()) {
-      if (name !== '.eisdrive') out[name] = createHash('sha256').update(readFileSync(join(dir, name))).digest('hex');
+      if (name === '.eisdrive') continue;
+      try {
+        out[name] = createHash('sha256').update(readFileSync(join(dir, name))).digest('hex');
+      } catch (e) {
+        // 一覧を取ったあとに、移されたもの
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      }
     }
     return out;
   }
@@ -226,6 +232,48 @@ test('たくさん消すと聞く。「戻す」で戻り、「消してよい�
   assert.equal(readdirSync(join(two.base, 'bin')).length, 14);
 });
 
+test('ほかの端末の削除を移すのを保留している間は、「そろっています」にしない', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.begin(s.code());
+  await two.begin(s.code());
+  const names = Array.from({ length: 16 }, (_, i) => `f${String(i).padStart(2, '0')}`);
+  for (const name of names) writeFileSync(one.path(name), name);
+  await synced([one, two]);
+  await two.ok('quit');
+
+  // 聞かれない数ずつ、間を空けて消す。止まっていた端末には、まとめて届く
+  for (const batch of [names.slice(0, 8), names.slice(8, 15)]) {
+    await one.ok('later', 3_700_000);
+    for (const name of batch) rmSync(one.path(name));
+    // 消すのを送る前の待ち（30秒）を越えて、送り終える
+    for (let i = 0; i < 3; i++) {
+      await sleep(1000);
+      await one.ok('later', 40_000);
+    }
+    await synced([one]);
+    assert.equal((await one.state()).questions, '-');
+  }
+
+  await two.ok('run');
+  await sleep(3000);
+  assert.equal((await two.state()).status, 'Checking');
+  assert.equal(two.last.questions, '-');
+  assert.ok(!(await two.history()).split(';').includes('Synced'));
+  assert.deepEqual(Object.keys(two.files()), names, 'まだ移していない');
+
+  // 保留の時間が過ぎると聞く。移し終わったら「そろっています」
+  await until(
+    () => `聞かれない：${two.last.status}`,
+    async () => (await two.state()).questions !== '-',
+    () => two.ok('later', 120_000),
+  );
+  await two.ok('answer', two.last.questions.split(':')[0]!, 'allow');
+  await synced([one, two]);
+  assert.deepEqual(Object.keys(two.files()), ['f15']);
+  assert.equal(readdirSync(join(two.base, 'bin')).length, 15);
+});
+
 test('途中で強制終了しても、続きができ、まとまりは増えない', async (t) => {
   const s = await site(t);
   const [one, two] = [await s.pc('one'), await s.pc('two')];
@@ -343,13 +391,65 @@ test('使い始めたあとは、別の人や別のサーバーとしてはつ�
   await one.ok('setup', s.code());
 
   forget();
+  // 記録がない間に置いたもの
+  writeFileSync(one.path('b'), 'b');
+  const changed = one.files();
+  const devices = (): string => cli(s.db, 'device', 'list');
+  const listed = devices();
   const other = cli(s.db, 'person', 'add', 'two');
   for (let i = 0; i < 2; i++) {
     assert.match(await one.program.ask('setup', cli(s.db, 'code', other), 'family'), /^error 別の人/);
     assert.equal(config(), kept);
-    assert.deepEqual(one.files(), before);
+    assert.deepEqual(one.files(), changed);
     assert.deepEqual(s.groups(), ['private']);
+    assert.equal(devices(), listed, '違う人の端末を残さない');
   }
+
+  // 正しい番号で、続きからそろう
+  await one.begin(s.code());
+  const two = await s.pc('two');
+  await two.begin(s.code());
+  await synced([one, two]);
+  assert.equal(config(), kept);
+  assert.deepEqual(two.files(), changed);
+});
+
+test('送れていない変更があるときに違う人の番号を入れても、正しい番号で続ければ届く', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.begin(s.code());
+  await two.begin(s.code());
+  writeFileSync(one.path('a'), 'a');
+  await synced([one, two]);
+  await two.ok('quit');
+
+  await s.stop();
+  await one.shows('Stopped(Offline)');
+  writeFileSync(one.path('a'), 'edited');
+  writeFileSync(one.path('b'), 'b');
+  const records = side(join(one.base, 'data', 'cloud', 'cloud.db'));
+  const pending = (): number => records.get<{ n: number }>('SELECT count(*) AS n FROM outbox')!.n;
+  await until(
+    () => '送れていない変更ができない',
+    () => pending() > 0,
+    () => one.ok('later', 40_000),
+  );
+  await one.ok('quit');
+  const count = pending();
+  const changed = one.files();
+  await s.start();
+  for (const line of cli(s.db, 'device', 'list').split('\n')) cli(s.db, 'device', 'remove', line.split('\t')[0]!);
+
+  // 前からある登録の記録は外さないので、違う人の番号は、登録の所で断られる
+  const other = cli(s.db, 'person', 'add', 'two');
+  assert.match(await one.program.ask('setup', cli(s.db, 'code', other)), /^error wrong_person/);
+  assert.equal(pending(), count);
+  assert.deepEqual(one.files(), changed);
+
+  await one.begin(s.code());
+  await two.begin(s.code());
+  await synced([one, two]);
+  assert.deepEqual(two.files(), changed);
 });
 
 test('通信の合図だけで、見直す前に「そろっています」を下げる', async (t) => {

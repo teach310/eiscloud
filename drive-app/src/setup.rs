@@ -9,6 +9,7 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use eiscloud_client::cloud::owner;
 use eiscloud_client::protocol::Scope;
 use eiscloud_client::store::Store as Records;
 use eiscloud_client::{Cloud, Code, Options, Outcome};
@@ -160,7 +161,7 @@ pub enum Error {
     Busy,
     /// 別のサーバーで使い始めている
     OtherServer,
-    /// 使い始めた人と違う人で登録されている（設定の「自分だけ」が、自分のものとして見えない）
+    /// 使い始めた人と違う人の番号。今回作った登録は外すので、正しい番号で呼び直せる
     OtherPerson,
     /// 別のフォルダで使い始めている
     AlreadySetUp,
@@ -302,11 +303,19 @@ pub fn setup(request: &Request<'_>, connect: &Connector) -> Result<Config, Error
         } else {
             write(&data, &config)?;
         }
-        if cloud.person().is_none() || cloud.sync().await == Outcome::Unregistered {
+        let fresh = cloud.person().is_none();
+        if fresh || cloud.sync().await == Outcome::Unregistered {
             cloud.register(request.code, request.name).await?;
         }
-        // 登録がなければ、番号の人で登録される。使い始めた人かは、まとまりが見えるかで毎回確認する
+        // 登録がなければ、番号の人で登録される。使い始めた人かは、毎回確認する
         if done.is_some() {
+            // 同期の前に見る。違う人の登録では、何も送らず、受け取らない
+            if config.mine.as_deref().is_some_and(|mine| cloud.person().as_deref() != Some(owner(mine))) {
+                if fresh {
+                    withdraw(&cloud).await?;
+                }
+                return Err(Error::OtherPerson);
+            }
             synced(&cloud).await?;
             let groups = cloud.groups(SERVICE)?;
             if !groups.iter().any(|g| g.mine && config.mine.as_ref() == Some(&g.group)) {
@@ -326,6 +335,17 @@ pub fn setup(request: &Request<'_>, connect: &Connector) -> Result<Config, Error
     adopt(store, &config, done)?;
     write(&data, &config)?;
     Ok(config)
+}
+
+/// いま作ったばかりの登録を外して、次の番号を使えるようにする。同期していないので、手元の記録には、登録のほかに何もない。
+/// 登録がなかった記録には、送れていない変更もない（書くには登録が要り、登録が消えるのは、記録を全部消すときだけ）
+async fn withdraw(cloud: &Cloud) -> Result<(), Error> {
+    // サーバーに端末を残さない。届かなくても、手元の登録は外す。残った端末の鍵は、ここで消える
+    if let Ok(me) = cloud.me().await {
+        let _ = cloud.remove_device(&me.device).await;
+    }
+    let _ = cloud.forget().await?;
+    Ok(())
 }
 
 async fn synced(cloud: &Cloud) -> Result<(), Error> {

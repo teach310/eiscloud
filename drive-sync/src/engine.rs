@@ -79,6 +79,9 @@ pub struct Report {
     pub next: i64,
     pub folders: Vec<(Area, State)>,
     pub notes: Vec<Note>,
+    /// することが決まっているのに、待っていて、`done` にも `notes` にも出ないものがある（消すのを待っている、
+    /// 失敗して次に試すまでの間、など）。そろったとは言えない。本人に聞いている分は入れない
+    pub waiting: bool,
 }
 
 #[derive(Debug)]
@@ -329,6 +332,7 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
         for i in 0..count {
             let (Some(view), Some((plan, server))) = (&views[i], &plans[i]) else { continue };
             self.notes(i, view, plan, server, report);
+            report.waiting |= plan.waiting;
             let done = self.carry_out(i, now, view, plan, server, report).and_then(|()| self.tidy_old(i, now, report));
             // 途中で止めると記録が残る。次の見直しは、続きをしてから
             if done.is_err() {

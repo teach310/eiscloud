@@ -24,6 +24,8 @@ pub struct Facts<'a> {
     pub unsynced: usize,
     /// この回にしたことの数
     pub done: usize,
+    /// することが決まっていて、待っているものがある（[`eisdrive_sync::Report::waiting`]）
+    pub waiting: bool,
     /// 中身を受け取っている途中か、変わった所をまだ確認し終えていない
     pub settling: bool,
 }
@@ -91,6 +93,7 @@ pub fn status(facts: &Facts<'_>) -> Status {
         return Status::Unsent { left };
     }
     let settled = !facts.settling
+        && !facts.waiting
         && facts.done == 0
         && held.is_empty()
         && facts.outcome == Some(Outcome::Ok)
@@ -120,7 +123,7 @@ mod tests {
         let held: [&[(Code, bool)]; 3] = [&[], &[(Code::Invalid, false)], &[(Code::NotFound, true)]];
         for outcome in outcomes {
             for held in held {
-                for bits in 0..64u32 {
+                for bits in 0..128u32 {
                     let bit = |n: u32| bits >> n & 1 == 1;
                     let facts = Facts {
                         outcome,
@@ -132,6 +135,7 @@ mod tests {
                         expected: 2 + usize::from(bit(4)),
                         folders: if bit(5) { &[] } else { &folders },
                         unreachable: false,
+                        waiting: bit(6),
                     };
                     let want = bits == 0 && held.is_empty() && outcome == Some(Outcome::Ok);
                     assert_eq!(status(&facts) == Status::Synced, want, "{facts:?}");
