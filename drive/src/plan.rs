@@ -552,10 +552,42 @@ impl<'a> Maker<'a, '_> {
         node.exec = e.exec.unwrap_or(row.node.exec);
     }
 
+    /// 3つとも同じで、[`Self::both`] が何もせずに終わる件。写しを作らずに分かる分だけを見る。
+    /// 当てはまらないときは、何も決めない。
+    /// `both` に「変わっていなくてもすること」を足すときは、ここも直す（直さないと、その件には届かない）
+    fn unchanged(&self, id: &Id, row: &Row, live: &Live, entry: usize, moved: bool, look: Look) -> bool {
+        let e = &self.i.scan[entry];
+        let parent = match e.up {
+            None => row.spot.parent.is_none(),
+            Some(up) => self.item[up].is_some() && self.item[up] == row.spot.parent,
+        };
+        let Some(name) = e.name.as_deref() else { return false };
+        // 場所と中身
+        parent
+            && !moved
+            && !(row.blob.is_some() && look == Look::Changed)
+            && row.confirmed
+            && !live.missing
+            && live.node == row.node
+            && live.blob == row.blob
+            && name == row.spot.name
+            && e.stat == row.spot.stat
+            && !self.exec_changed(row, entry)
+            // サーバーの形に合わせて動かすものがない
+            && self.tree.want.get(id.as_str()).is_none_or(|w| {
+                w.not.is_some() || w.parent == row.spot.parent.as_deref() && (name == w.name || normal(name) == w.name)
+            })
+            // 見た時刻を書き直さなくてよい
+            && !(e.hash.is_some() && too_close(e.stat.ctime, row.spot.seen) && self.i.now != row.spot.seen)
+    }
+
     /// 3つともある
     fn both(&mut self, id: &Id, row: &Row, live: &Live, entry: usize, moved: bool, look: Look) {
         if self.seen.emptied.contains(id) {
             // 中のものをどうするか決まるまで、替わったことを控えに書かない。書くと、次から、ただ消えたように見える
+            return;
+        }
+        if self.unchanged(id, row, live, entry, moved, look) {
             return;
         }
         let scanned = &self.i.scan[entry];
