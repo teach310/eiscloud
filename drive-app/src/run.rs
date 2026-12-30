@@ -25,7 +25,7 @@ use eisdrive_sync::{Engine, Note, State, Why};
 use crate::Connector;
 use crate::pace::{self, Rest, Times, Waiting};
 use crate::setup::{self, Config, registered_to_other};
-use crate::status::{Facts, status};
+use crate::status::{Facts, sending, status};
 
 /// 「家族」の件の上限（2万）から、答えの件の分を空ける
 const FAMILY_MOST: usize = 19_500;
@@ -408,7 +408,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
         };
         // 止まっている様子でも、することがなければ捨てる。失敗のやり直しなど、先の予定を待っている分は数えない
         // （いつまでも待つことがある）
-        let calm = seen.done == 0 && !facts.settling && !matches!(now, Status::Sending { .. });
+        let calm = seen.done == 0 && !facts.settling && !sending(&facts);
         rest.looked(&options.times, mono(), calm);
         // 見ている間に合図が届いていれば、まだ確認していないことがある。合図の分は、次の回で見る
         match link.changes().try_recv() {

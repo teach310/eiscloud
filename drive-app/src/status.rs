@@ -72,6 +72,20 @@ pub fn first(reasons: impl IntoIterator<Item = Reason>) -> Option<Reason> {
     reasons.into_iter().min_by_key(|&r| rank(r))
 }
 
+/// サーバーに置く場所がなくて、送れていないものがある
+fn server_full(facts: &Facts<'_>) -> bool {
+    facts.full == Some(true) || facts.held.is_some_and(|held| held.iter().any(|&(code, _)| code == Code::Full))
+}
+
+/// 送っている途中か。見せる様子は、ほかの止まっている理由が先になるので、材料から決める。
+/// つながらない、登録が外れた、置き場がいっぱいのときは、送れていない変更が残り続けるので、途中にしない
+pub fn sending(facts: &Facts<'_>) -> bool {
+    facts.pending.is_some_and(|pending| pending > 0)
+        && facts.outcome != Some(Outcome::Unregistered)
+        && !facts.unreachable
+        && !server_full(facts)
+}
+
 pub fn status(facts: &Facts<'_>) -> Status {
     let stops = facts.folders.iter().filter_map(|&(_, state)| match state {
         State::Stopped(stop) => Some(of_stop(stop)),
@@ -79,8 +93,7 @@ pub fn status(facts: &Facts<'_>) -> Status {
     });
     let others = [
         (facts.outcome == Some(Outcome::Unregistered)).then_some(Reason::Unregistered),
-        (facts.full == Some(true) || facts.held.is_some_and(|held| held.iter().any(|&(code, _)| code == Code::Full)))
-            .then_some(Reason::ServerFull),
+        server_full(facts).then_some(Reason::ServerFull),
         facts.unreachable.then_some(Reason::Offline),
     ];
     if let Some(reason) = first(stops.chain(others.into_iter().flatten())) {
@@ -164,6 +177,25 @@ mod tests {
                     assert!(shown, "{facts:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn 送っている途中かは_見せる様子によらない() {
+        let folders = [(Area::Mine, State::Stopped(Stop::NotReady)), (Area::Family, State::Running)];
+        let busy = Facts { pending: Some(3), ..good(&folders) };
+        assert_eq!(status(&busy), Status::Stopped(Reason::Waiting));
+        assert!(sending(&busy), "片方が止まっていても、もう片方は送っている");
+        let full = [(Code::Full, true)];
+        for facts in [
+            Facts { unreachable: true, ..busy.clone() },
+            Facts { outcome: Some(Outcome::Unregistered), ..busy.clone() },
+            Facts { full: Some(true), ..busy.clone() },
+            Facts { held: Some(&full), ..busy.clone() },
+            Facts { pending: Some(0), ..busy.clone() },
+            Facts { pending: None, ..busy.clone() },
+        ] {
+            assert!(!sending(&facts), "{facts:?}");
         }
     }
 
