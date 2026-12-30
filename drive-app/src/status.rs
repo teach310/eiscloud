@@ -202,6 +202,17 @@ mod tests {
         assert_eq!(status(&facts), Status::Stopped(Reason::ServerFull));
         assert_eq!(status(&Facts { full: None, ..good(&folders) }), Status::Stopped(Reason::Records));
         assert_eq!(status(&Facts { full: None, unreachable: true, ..good(&folders) }), Status::Stopped(Reason::Offline));
+        // 置き場は本人が直せるので、待つか調べるしかないものより先
+        for stop in [Stop::Recovery, Stop::Records, Stop::Failed(ErrorKind::Other)] {
+            let folders = [(Area::Mine, State::Stopped(stop))];
+            assert_eq!(status(&Facts { full: Some(true), ..good(&folders) }), Status::Stopped(Reason::ServerFull), "{stop:?}");
+        }
+        let full = Facts { full: Some(true), ..good(&folders) };
+        assert_eq!(status(&Facts { pending: None, ..full.clone() }), Status::Stopped(Reason::ServerFull));
+        assert_eq!(status(&Facts { held: None, ..full }), Status::Stopped(Reason::ServerFull));
+        // フォルダの様子は、置き場より先
+        let missing = [(Area::Mine, State::Stopped(Stop::Missing))];
+        assert_eq!(status(&Facts { full: Some(true), ..good(&missing) }), Status::Stopped(Reason::FolderMissing));
         // 送れなかった分が読めないときも、そろっていると言わない。ほかの理由があれば、そちらが先
         let unread = Facts { held: None, ..good(&folders) };
         assert_eq!(status(&unread), Status::Stopped(Reason::Records));
