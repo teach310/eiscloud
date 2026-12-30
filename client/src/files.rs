@@ -433,6 +433,12 @@ impl Cloud {
 
     // ---- 見せる ----
 
+    /// このファイルは、まだ送っていないか。送り直すものは含めない
+    pub fn unsent_file(&self, group: &str, id: &str) -> Result<bool> {
+        let sql = "SELECT 1 FROM files WHERE group_id = ? AND id = ? AND state = 'unsent' AND resend = 0";
+        Ok(self.store.read(|tx| tx.get(sql, [group, id], |_| Ok(())))?.is_some())
+    }
+
     /// 送っているもの、受け取っているもの、端末にあるもの
     pub fn files(&self, group: Option<&str>) -> Result<Vec<FileView>> {
         let active = self.files.active.borrow().clone();
@@ -618,8 +624,8 @@ impl Cloud {
             if by != self.files.by && until > now && until <= now + LEASE_MS {
                 return Ok(false);
             }
-            // 期限が 3分の2 より多く残っていれば、書き直さない。小さいファイルを続けて送るとき、1件ごとの確定を減らす
-            if by == self.files.by && until >= now + LEASE_MS * 2 / 3 && until <= now + LEASE_MS {
+            // 前に書いてから1秒以内なら、書き直さない。小さいファイルを続けて送るとき、1件ごとの確定を減らす
+            if by == self.files.by && until >= now + LEASE_MS - 1000 && until <= now + LEASE_MS {
                 return Ok(true);
             }
         }

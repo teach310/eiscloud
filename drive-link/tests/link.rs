@@ -4,6 +4,7 @@ mod common;
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -164,6 +165,26 @@ fn stored(dir: &std::path::Path) -> u64 {
             _ => 0,
         })
         .sum()
+}
+
+#[test]
+fn まだ送っていないファイルを使う件は_送ってから1回だけ同期する() {
+    let site = Site::new();
+    let (data_dir, group) = site.register();
+    let switches = Arc::default();
+    // 定期の同期が数に混ざらないように、間を長くする
+    let mut link = site.link_every(&data_dir, &group, &switches, 600_000);
+    ready(&mut link);
+    let syncs = || switches.syncs.load(Ordering::SeqCst);
+    let before = syncs();
+    let (file, ..) = upload(&mut link, b"abc");
+    // 断られたあとの書き直しと、同じファイルを使う2件目
+    assert!(!link.put(MINE, "f1", &data(Kind::File, "one"), Some(&file), Some("no-such-version")).unwrap());
+    assert!(link.put(MINE, "f1", &data(Kind::File, "one"), Some(&file), None).unwrap());
+    assert!(link.put(MINE, "f2", &data(Kind::File, "two"), Some(&file), None).unwrap());
+    wait(|| link.pending().unwrap() == 0);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(syncs() - before, 1);
 }
 
 #[test]
