@@ -131,6 +131,8 @@ pub fn on_disk(name: &str, os: Os, id: &str) -> String {
             "" => "_".into(),
             "." => "．".into(),
             ".." => "．．".into(),
+            // 替える字がなければ、写しは1回
+            _ if !name.contains(['/', '\0']) => name.into(),
             _ => name.replace('/', "／").replace('\0', "␀"),
         },
     };
