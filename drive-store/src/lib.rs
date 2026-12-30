@@ -157,6 +157,12 @@ impl Store {
         self.hook = Some(hook);
     }
 
+    /// 記録を読むためにためた控え（SQLite のページ）を捨てる。次に読むときは、ディスクから読み直す。
+    /// 中身は変わらないので、できなくても何もしない
+    pub fn release_memory(&self) {
+        let _ = self.db.execute_batch("PRAGMA shrink_memory");
+    }
+
     fn writing(&self) {
         if let Some(hook) = &self.hook {
             hook();

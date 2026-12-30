@@ -10,10 +10,12 @@ pub struct Times {
     pub factor: i64,
     /// 空ける時間の上限
     pub spacing: i64,
+    /// 落ち着いてからこれだけ何もなければ、手元の記録の控えを捨てる
+    pub rest: i64,
 }
 impl Default for Times {
     fn default() -> Times {
-        Times { gather: 500, most: 5000, factor: 4, spacing: 30_000 }
+        Times { gather: 500, most: 5000, factor: 4, spacing: 30_000, rest: 10_000 }
     }
 }
 
@@ -40,6 +42,32 @@ pub fn wait(times: &Times, now: i64, waiting: &Waiting) -> Option<i64> {
     let due = [gathered, waiting.at].into_iter().flatten().min()?;
     let floor = ended.saturating_add(took.saturating_mul(times.factor).clamp(0, times.spacing));
     Some(due.max(floor).saturating_sub(now).max(0))
+}
+
+/// いつ、手元の記録の控えを捨てるか。何もしなかった見直しのあと、落ち着いたら1回。
+/// 定期の見直しも控えを読み直すので、そのあとにも捨てる
+#[derive(Debug, Default)]
+pub struct Rest {
+    /// 捨てる時刻。待っていなければ、ない
+    at: Option<i64>,
+}
+impl Rest {
+    /// 合図が届いた。次の見直しまで待つ
+    pub fn stirred(&mut self) {
+        self.at = None;
+    }
+    /// 見直しの回のあとに呼ぶ。`calm` は、この回は何もせず、送っている途中でも、確認の途中でもない。
+    /// 待っている間に何もない回がくり返しても、時刻は延ばさない
+    pub fn looked(&mut self, times: &Times, now: i64, calm: bool) {
+        self.at = calm.then(|| self.at.unwrap_or(now.saturating_add(times.rest)));
+    }
+    /// 捨てるまで眠る時間。0 なら、いま捨てて [`Rest::released`] を呼ぶ。待っていなければ None
+    pub fn wait(&self, now: i64) -> Option<i64> {
+        self.at.map(|at| at.saturating_sub(now).max(0))
+    }
+    pub fn released(&mut self) {
+        self.at = None;
+    }
 }
 
 #[cfg(test)]
@@ -88,5 +116,32 @@ mod tests {
         // 1回見たあとは、また先の時刻まで眠る
         let next = Waiting { last: Some((10, 0)), at: Some(60_010), ..Waiting::default() };
         assert_eq!(wait(&t, 10, &next), Some(60_000));
+    }
+
+    #[test]
+    fn 控えを捨てるのは_見直しのあと落ち着いて1回だけ() {
+        let t = Times::default();
+        let mut rest = Rest::default();
+        assert_eq!(rest.wait(0), None, "見直すまでは捨てない");
+        rest.looked(&t, 100, false);
+        assert_eq!(rest.wait(100), None, "確認の途中");
+        rest.looked(&t, 35_000, true);
+        assert_eq!(rest.wait(35_000), Some(t.rest));
+        // 何もない見直しがはさまっても、時刻は延びない
+        rest.looked(&t, 40_000, true);
+        assert_eq!(rest.wait(40_000), Some(t.rest - 5000));
+        assert_eq!(rest.wait(45_000), Some(0));
+        rest.released();
+        // 見直しがなければ（30 秒ごとの同期だけなら）、もう捨てない
+        assert_eq!(rest.wait(3_600_000), None);
+        // 定期の見直しは控えを読み直すので、そのあとにもう1回
+        rest.looked(&t, 100_000, true);
+        assert_eq!(rest.wait(110_000), Some(0));
+        // 待っている間に合図が届くか、何かする回があれば、待ち直す
+        rest.stirred();
+        assert_eq!(rest.wait(110_000), None);
+        rest.looked(&t, 120_000, true);
+        rest.looked(&t, 121_000, false);
+        assert_eq!(rest.wait(131_000), None);
     }
 }

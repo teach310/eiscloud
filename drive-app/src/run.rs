@@ -23,9 +23,9 @@ use eisdrive_store::Store;
 use eisdrive_sync::{Engine, Note, State, Why};
 
 use crate::Connector;
-use crate::pace::{self, Times, Waiting};
+use crate::pace::{self, Rest, Times, Waiting};
 use crate::setup::{self, Config, registered_to_other};
-use crate::status::{Facts, status};
+use crate::status::{Facts, sending, status};
 
 /// 「家族」の件の上限（2万）から、答えの件の分を空ける
 const FAMILY_MOST: usize = 19_500;
@@ -305,6 +305,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
     // 書き終えたとみなせる時刻と、もう一度確認する時刻
     let (mut quiet_at, mut confirm_at): (Option<i64>, Option<i64>) = (None, None);
     let mut failing: Option<i64> = None;
+    let mut rest = Rest::default();
     // はじめの回も、確認し終えるまでは「そろっています」にしない
     let mut changed = true;
     loop {
@@ -328,6 +329,14 @@ fn serve<B: Bin, A: Ask, F: Front>(
         let at = [waiting.at, quiet_at, confirm_at, offline_at].into_iter().flatten().min();
         let wait = pace::wait(&options.times, now, &Waiting { at, ..waiting });
         if wait != Some(0) {
+            let resting = rest.wait(now);
+            if resting == Some(0) {
+                release(&mut session);
+                rest.released();
+                continue;
+            }
+            // 控えを捨てるために起きるだけで、見直しは増やさない
+            let wait = [wait, resting].into_iter().flatten().min();
             let link = session.link.borrow();
             let rang = match wait {
                 Some(ms) => link.changes().recv_timeout(Duration::from_millis(ms.unsigned_abs())),
@@ -337,6 +346,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
                 // 通信の合図でも、見直すまで「そろっています」のままにしない
                 Ok(()) => {
                     changed |= heard(signals, mono(), &mut waiting);
+                    rest.stirred();
                     if *shown == Some(Status::Synced) {
                         show(shown, front, Status::Checking);
                     }
@@ -396,10 +406,15 @@ fn serve<B: Bin, A: Ask, F: Front>(
         } else {
             status(&facts)
         };
+        // 止まっている様子でも、することがなければ捨てる。失敗のやり直しなど、先の予定を待っている分は数えない
+        // （いつまでも待つことがある）
+        let calm = seen.done == 0 && !facts.settling && !sending(&facts);
+        rest.looked(&options.times, mono(), calm);
         // 見ている間に合図が届いていれば、まだ確認していないことがある。合図の分は、次の回で見る
         match link.changes().try_recv() {
             Ok(()) => {
                 changed |= heard(signals, mono(), &mut waiting);
+                rest.stirred();
                 if now == Status::Synced {
                     now = Status::Checking;
                 }
@@ -409,6 +424,15 @@ fn serve<B: Bin, A: Ask, F: Front>(
         }
         show(shown, front, now);
     }
+}
+
+/// 手元の記録が読むためにためた控えを捨てる。できなくても、同期には関わりがないので、何もしない
+fn release<B: Bin, A: Ask>(session: &mut Session<B, A>) {
+    if let Some(engine) = &session.engine {
+        engine.release_memory();
+    }
+    // 通信用のスレッドが止まっていれば、ほかの口で分かる
+    let _ = session.link.borrow().release_memory();
 }
 
 /// 見直しの回の結果を取り込んで、次の待ち方を決める。`looked` は、結果と次に見るまでの間。

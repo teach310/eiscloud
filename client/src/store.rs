@@ -70,6 +70,10 @@ impl Store {
         let beside = bodies.clone();
         Store::with(Connection::open_in_memory()?, None, bodies, |name| beside.with_extension(name))
     }
+    /// 記録を読むためにためた控え（SQLite のページ）を捨てる。中身は変わらないので、できなくても何もしない
+    pub(crate) fn release_memory(&self) {
+        let _ = self.raw.execute_batch("PRAGMA shrink_memory");
+    }
     fn with(raw: Connection, spare: Option<PathBuf>, bodies: PathBuf, beside: impl Fn(&str) -> PathBuf) -> Result<Store> {
         raw.set_prepared_statement_cache_capacity(96);
         raw.execute_batch("PRAGMA cache_size = -2048; PRAGMA foreign_keys = ON;")?;
