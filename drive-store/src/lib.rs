@@ -157,9 +157,10 @@ impl Store {
         self.hook = Some(hook);
     }
 
-    /// 記録を読むためにためた控え（SQLite のページ）を捨てる。次に読むときは、ディスクから読み直す。
+    /// 記録を読むためにためた控え（SQLite のページと、準備した SQL 文）を捨てる。次に読むときは、ディスクから読み直す。
     /// 中身は変わらないので、できなくても何もしない
     pub fn release_memory(&self) {
+        self.db.flush_prepared_statement_cache();
         let _ = self.db.execute_batch("PRAGMA shrink_memory");
     }
 
