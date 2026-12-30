@@ -10,7 +10,7 @@
 - 依存パッケージ（npm もクレートも）は増やさない。要るときは PR に理由を書き、版を `=` で固定する
 - サーバーの JSON の読み書きは JavaScript と同じにする（`server/src/json.rs`、`test/json.test.ts`）。上限や ID の形を変えたら、`src/shared/protocol.ts` と `server/src/protocol.rs` の両方を直す
 - ファイルは、ディスクへ書き切ってから「預かった」と記録する。本文をメモリに丸ごと載せない。ディスクの読み書きを、データベースと HTTP のスレッドでしない
-- できている控えには、上書きしない。`server/src/backup.rs` を変えたら、`npm run test:long -- --backup` も回す
+- できている控えには、上書きしない
 - 控えの置き場所の読み書きは、`server/src/shelf.rs` の `Guarded` だけでする。道の文字で開くのは、コマンドのはじめの1回だけ（`backup::open`）。開き直したり、道の文字を使う関数（`std::fs` など）で触ったりすると、途中でリンクに替えられたときに、サーバーの原本を消す
 - 控えの鍵は `backup-key show` のほかに出さない。暗号にせずに控えを書く道を作らない。控えの形（`server/src/seal.rs`、`docs/design.md` の「控えの暗号」）を変えると、前の控えが開けなくなる。`test/backup-v1/` は作り直さない
 - リクエストの処理で panic しない。`unsafe` は使わない
@@ -24,12 +24,18 @@
 - `drive-mac/` を変えたら、Mac で `cargo test -p eisdrive-mac` と `drive-mac/tests/on-image.sh` を回す（CI では回らない）。ゴミ箱の試験は、ディスクイメージの外で動かさない
 - `drive-store/` の記録の形（`schema.sql`、`codec.rs`）を変えたら、`lib.rs` の `VERSION` を上げ、前の形から移す
 - `drive/names/` の表は、TypeScript 版でも使う。名前の決まりを変えたら `cases.json` に例を足す。使い始めたあとに変えると、端末の版によって答えが食い違う
-- `drive/` の決め方を変えたら、`DRIVE_SEEDS=20000 cargo test -p eisdrive --test random` も回す
 - `drive-disk/` は、ふつうの rename（上書き）を使わない（`.eisdrive/id` の `put_mark` だけは別）。`.eisdrive/new/` には、自分で書いたものしか置かない（記録になければ消すため）。変えたら `docs/eisdrive.md` の「フォルダに書く」も直す
-- `drive-sync/` を変えたら、`SYNC_SEEDS=2000 cargo test -p eisdrive-sync --test random` も回す。決まりは `docs/eisdrive.md` の「つなぐ部分」
-- `drive-link/` を変える前に、`docs/eisdrive.md` の「本物の通信」を読む。変えたら `node --test test/drive-link.test.ts` と `LINK_SEEDS=150 cargo test -p eisdrive-link --test random` も回す。送れなかった分を捨てるのは、中身がほかにもあると分かるものだけ
+- `drive-sync/` を変える前に、`docs/eisdrive.md` の「つなぐ部分」を読む
+- `drive-link/` を変える前に、`docs/eisdrive.md` の「本物の通信」を読む。変えたら `node --test test/drive-link.test.ts` も回す。送れなかった分を捨てるのは、中身がほかにもあると分かるものだけ
 - `drive-app/` を変える前に、`docs/eisdrive.md` の「回すアプリ」を読む。変えたら `node --test test/drive-app.test.ts` も回す
 - `drive-desktop/` を変える前に、`docs/eisdrive.md` の「アプリ（Mac）」を読む。変えたら、Mac で `cargo clippy` と `cargo test -p eisdrive-desktop` を回す（Mac の部分は CI ではビルドされない）
 - IndexedDB のトランザクションの中で、ほかのもの（fetch など）を await しない
 - `deploy/` の見本に、家の情報（アドレス、機器名、起こし方、通知の送り先）を書かない。手順を変えたら、`test/install.sh`（CI だけで動く）も合わせる
-- 出す前に `npm run typecheck`、`npm run check`、変えた所の試験。`npm test` は CI に任せる。同期や共有を変えたら `npm run test:long` も回す。控えから戻したあとの決まり（`docs/design.md` の表）を変えたら、`npm run test:long -- --small 4` と `--small 3 --rebuild` も回す。ビルドとテストの並列は2まで
+- 出す前に `npm run typecheck`、`npm run check`、変えた所の試験。`npm test` は CI に任せる。ビルドとテストの並列は2まで
+- 長い試験は、変えた所の分だけ、マージの前に1回
+  - 同期、共有：`npm run test:long`
+  - 控えから戻したあとの決まり（`docs/design.md` の表）：`npm run test:long -- --small 4` と `--small 3 --rebuild`
+  - `server/src/backup.rs`：`npm run test:long -- --backup`
+  - `drive/` の決め方：`DRIVE_SEEDS=20000 cargo test -p eisdrive --test random`
+  - `drive-sync/`：`SYNC_SEEDS=2000 cargo test -p eisdrive-sync --test random`
+  - `drive-link/`：`LINK_SEEDS=150 cargo test -p eisdrive-link --test random`
