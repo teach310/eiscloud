@@ -27,6 +27,10 @@ use crate::{Config, Connect};
 
 pub(crate) type Job = Box<dyn FnOnce(Rc<Work>) -> Pin<Box<dyn Future<Output = ()>>> + Send>;
 
+/// 送るものを足している間は、この間だけ静かになるまで待ってから送る。長くても [`GATHER_MOST_MS`]
+const GATHER_QUIET_MS: u64 = 200;
+const GATHER_MOST_MS: u64 = 2000;
+
 /// どの件にも使わない ID。これが「ない」と言われれば、受け取りが終わっている
 const PROBE: &str = "0";
 
@@ -150,11 +154,35 @@ impl Work {
         }
     }
 
+    /// 続けて足される間は、まとめて送り、まとめて同期する。1件ごとに同期すると、記録の確定が件数の何倍にもなる
     async fn keep_sending(self: Rc<Self>) {
         loop {
             self.send.notified().await;
-            self.cloud.send_files().await;
+            self.gather().await;
+            let (sent, outcome) = self.cloud.send_queued().await;
+            // 書いたときに同期しないので、つながらないことは、ここからも知らせる。戻ったことは、次の同期で分かる
+            if matches!(outcome, Outcome::Offline | Outcome::Unregistered) && self.outcome.replace(Some(outcome)) != Some(outcome) {
+                self.signal();
+            }
+            // 同期の返事で、送り直すものが増えることがある
+            if sent {
+                self.send.notify_one();
+            }
         }
+    }
+
+    async fn gather(&self) {
+        either(self.outside.sleep(GATHER_MOST_MS), async {
+            let more = Cell::new(true);
+            while more.replace(false) {
+                either(self.outside.sleep(GATHER_QUIET_MS), async {
+                    self.send.notified().await;
+                    more.set(true);
+                })
+                .await;
+            }
+        })
+        .await;
     }
 
     pub fn group(&self, area: Area) -> io::Result<&str> {
@@ -255,8 +283,15 @@ impl Work {
             return Ok(false);
         }
         let files: Vec<String> = file.into_iter().collect();
+        // まだ送っていないファイルを使う件は、送り終えるまで同期に載らないので、送る側に頼む。そちらが、送ったあとに同期する。
+        // 名前の変更などは、大きいファイルを送っている間も待たせないように、すぐ同期する
+        let mut unsent = false;
+        for file in &files {
+            unsent |= self.cloud.unsent_file(group, file).map_err(|e| failed(e.0))?;
+        }
+        let next = if unsent { &self.send } else { &self.wake };
         let wrote = self.cloud.write(|w| drop(w.put_if(group, id, data, &files, ver))).await;
-        self.wrote(wrote)
+        self.wrote(wrote, next)
     }
 
     pub async fn delete(&self, area: Area, id: &str, ver: &str, mark: &str) -> io::Result<bool> {
@@ -265,13 +300,13 @@ impl Work {
             return Ok(false);
         }
         let wrote = self.cloud.write(|w| w.remove_if_as(group, id, ver, mark)).await;
-        self.wrote(wrote)
+        self.wrote(wrote, &self.wake)
     }
 
-    fn wrote(&self, wrote: Result<(), WriteError>) -> io::Result<bool> {
+    fn wrote(&self, wrote: Result<(), WriteError>, next: &Notify) -> io::Result<bool> {
         match wrote {
             Ok(()) => {
-                self.wake.notify_one();
+                next.notify_one();
                 Ok(true)
             }
             Err(e) if matches!(e.code, Code::Changed | Code::NotFound) => Ok(false),

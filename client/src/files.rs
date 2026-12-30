@@ -433,6 +433,12 @@ impl Cloud {
 
     // ---- 見せる ----
 
+    /// このファイルは、まだ送っていないか。送り直すものは含めない
+    pub fn unsent_file(&self, group: &str, id: &str) -> Result<bool> {
+        let sql = "SELECT 1 FROM files WHERE group_id = ? AND id = ? AND state = 'unsent' AND resend = 0";
+        Ok(self.store.read(|tx| tx.get(sql, [group, id], |_| Ok(())))?.is_some())
+    }
+
     /// 送っているもの、受け取っているもの、端末にあるもの
     pub fn files(&self, group: Option<&str>) -> Result<Vec<FileView>> {
         let active = self.files.active.borrow().clone();
@@ -486,6 +492,16 @@ impl Cloud {
     /// 前に、ファイルを送り終えて、使う件を送る前に止まっていることがあるため
     pub async fn send_files(&self) -> Outcome {
         self.send_after(false).await
+    }
+    /// [`Cloud::send_files`] の1回り分。送れるものを全部送ってから、1回だけ同期する。同期の間に足されたものは、次に回す。
+    /// たくさん足している横で呼ぶと、同期が何件かに1回で済む。true は、1つでも送り終えた
+    pub async fn send_queued(&self) -> (bool, Outcome) {
+        let sent = self.files.sending.run(|| (), async || self.send_all().await).await;
+        match sent.and_then(|sent| Ok((sent, sent || self.pending_count()? > 0))) {
+            Ok((sent, true)) => (sent, self.sync().await),
+            Ok((sent, false)) => (sent, Outcome::Ok),
+            Err(e) => (false, e.into()),
+        }
     }
     /// synced なら、同期し終えたところ
     pub(crate) async fn send_after(&self, mut synced: bool) -> Outcome {
@@ -608,6 +624,10 @@ impl Cloud {
             if by != self.files.by && until > now && until <= now + LEASE_MS {
                 return Ok(false);
             }
+            // 前に書いてから1秒以内なら、書き直さない。小さいファイルを続けて送るとき、1件ごとの確定を減らす
+            if by == self.files.by && until >= now + LEASE_MS - 1000 && until <= now + LEASE_MS {
+                return Ok(true);
+            }
         }
         tx.set_meta("sending", &Json::new().int("by", self.files.by).int("until", now + LEASE_MS).end())?;
         Ok(true)
@@ -701,6 +721,12 @@ impl Cloud {
                 match reply.status {
                     200 => {
                         there[n] = true;
+                        // 最後の部分は、すぐ finish して送り終わりを書くので、進み具合は書かない。画面には届いた分として見せる
+                        if there.iter().all(|t| *t) {
+                            active.bytes.set(part.min(f.size - from) as _);
+                            self.changed();
+                            continue;
+                        }
                         active.bytes.set(0);
                         let sent = f.size.min(there.iter().filter(|t| **t).count() as u64 * part);
                         let kept = self.write_as(key, |tx| {

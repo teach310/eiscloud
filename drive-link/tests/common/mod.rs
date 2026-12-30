@@ -218,7 +218,12 @@ impl Site {
     }
 
     pub fn link(&self, data: &Path, group: &str, switches: &Arc<Switches>) -> Link {
-        let config = Config { data: data.to_owned(), groups: vec![(Area::Mine, group.to_owned())], every: 100 };
+        self.link_every(data, group, switches, 100)
+    }
+
+    /// every は、定期の同期の間隔
+    pub fn link_every(&self, data: &Path, group: &str, switches: &Arc<Switches>, every: u64) -> Link {
+        let config = Config { data: data.to_owned(), groups: vec![(Area::Mine, group.to_owned())], every };
         let (url, switches) = (self.url.clone(), switches.clone());
         Link::open(
             config,
