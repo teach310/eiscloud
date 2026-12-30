@@ -20,6 +20,8 @@ pub struct Facts<'a> {
     pub pending: Option<i64>,
     /// 送れなかった分の理由と、自動では捨てないか。読めなければ None
     pub held: Option<&'a [(Code, bool)]>,
+    /// サーバーに置く場所がなくて、まだ送れていないファイルがあるか。読めなければ None
+    pub full: Option<bool>,
     /// 本人に見せることのうち、そろわないもの
     pub unsynced: usize,
     /// この回にしたことの数
@@ -77,13 +79,16 @@ pub fn status(facts: &Facts<'_>) -> Status {
     });
     let others = [
         (facts.outcome == Some(Outcome::Unregistered)).then_some(Reason::Unregistered),
-        facts.held.is_some_and(|held| held.iter().any(|&(code, _)| code == Code::Full)).then_some(Reason::ServerFull),
+        (facts.full == Some(true) || facts.held.is_some_and(|held| held.iter().any(|&(code, _)| code == Code::Full)))
+            .then_some(Reason::ServerFull),
         facts.unreachable.then_some(Reason::Offline),
     ];
     if let Some(reason) = first(stops.chain(others.into_iter().flatten())) {
         return Status::Stopped(reason);
     }
-    let (Some(pending), Some(held)) = (facts.pending, facts.held) else { return Status::Stopped(Reason::Records) };
+    let (Some(pending), Some(held), Some(_)) = (facts.pending, facts.held, facts.full) else {
+        return Status::Stopped(Reason::Records);
+    };
     let kept = held.iter().filter(|(_, kept)| *kept).count();
     let left = (kept + facts.unsynced) as u64;
     if pending > 0 {
@@ -111,7 +116,15 @@ mod tests {
     const RUNNING: (Area, State) = (Area::Mine, State::Running);
 
     fn good(folders: &[(Area, State)]) -> Facts<'_> {
-        Facts { outcome: Some(Outcome::Ok), folders, expected: folders.len(), pending: Some(0), held: Some(&[]), ..Facts::default() }
+        Facts {
+            outcome: Some(Outcome::Ok),
+            folders,
+            expected: folders.len(),
+            pending: Some(0),
+            held: Some(&[]),
+            full: Some(false),
+            ..Facts::default()
+        }
     }
 
     #[test]
@@ -123,7 +136,7 @@ mod tests {
         let held: [&[(Code, bool)]; 3] = [&[], &[(Code::Invalid, false)], &[(Code::NotFound, true)]];
         for outcome in outcomes {
             for held in held {
-                for bits in 0..128u32 {
+                for bits in 0..256u32 {
                     let bit = |n: u32| bits >> n & 1 == 1;
                     let facts = Facts {
                         outcome,
@@ -136,6 +149,7 @@ mod tests {
                         folders: if bit(5) { &[] } else { &folders },
                         unreachable: false,
                         waiting: bit(6),
+                        full: Some(bit(7)),
                     };
                     let want = bits == 0 && held.is_empty() && outcome == Some(Outcome::Ok);
                     assert_eq!(status(&facts) == Status::Synced, want, "{facts:?}");
@@ -144,8 +158,9 @@ mod tests {
                         Status::Sending { .. } => bit(0),
                         Status::Unsent { .. } => !bit(0) && kept,
                         Status::Synced | Status::Checking => !bit(0) && !kept,
-                        Status::Stopped(_) => false,
+                        Status::Stopped(reason) => reason == Reason::ServerFull && bit(7),
                     };
+                    assert_eq!(status(&facts) == Status::Stopped(Reason::ServerFull), bit(7), "{facts:?}");
                     assert!(shown, "{facts:?}");
                 }
             }
@@ -182,6 +197,22 @@ mod tests {
         let facts = Facts { unreachable: true, pending: Some(3), ..good(&folders) };
         assert_eq!(status(&facts), Status::Stopped(Reason::Offline));
         assert_eq!(status(&Facts { pending: None, ..good(&folders) }), Status::Stopped(Reason::Records));
+        // まだ送れていないファイルに場所がなければ、「送っています」にしない。つながらないより先
+        let facts = Facts { full: Some(true), unreachable: true, pending: Some(3), ..good(&folders) };
+        assert_eq!(status(&facts), Status::Stopped(Reason::ServerFull));
+        assert_eq!(status(&Facts { full: None, ..good(&folders) }), Status::Stopped(Reason::Records));
+        assert_eq!(status(&Facts { full: None, unreachable: true, ..good(&folders) }), Status::Stopped(Reason::Offline));
+        // 置き場は本人が直せるので、待つか調べるしかないものより先
+        for stop in [Stop::Recovery, Stop::Records, Stop::Failed(ErrorKind::Other)] {
+            let folders = [(Area::Mine, State::Stopped(stop))];
+            assert_eq!(status(&Facts { full: Some(true), ..good(&folders) }), Status::Stopped(Reason::ServerFull), "{stop:?}");
+        }
+        let full = Facts { full: Some(true), ..good(&folders) };
+        assert_eq!(status(&Facts { pending: None, ..full.clone() }), Status::Stopped(Reason::ServerFull));
+        assert_eq!(status(&Facts { held: None, ..full }), Status::Stopped(Reason::ServerFull));
+        // フォルダの様子は、置き場より先
+        let missing = [(Area::Mine, State::Stopped(Stop::Missing))];
+        assert_eq!(status(&Facts { full: Some(true), ..good(&missing) }), Status::Stopped(Reason::FolderMissing));
         // 送れなかった分が読めないときも、そろっていると言わない。ほかの理由があれば、そちらが先
         let unread = Facts { held: None, ..good(&folders) };
         assert_eq!(status(&unread), Status::Stopped(Reason::Records));

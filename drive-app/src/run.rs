@@ -374,7 +374,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
         }
 
         let link = session.link.borrow();
-        let (Ok(outcome), pending, held) = (link.outcome(), link.pending(), link.held()) else {
+        let (Ok(outcome), pending, held, full) = (link.outcome(), link.pending(), link.held(), link.full()) else {
             return Some(Reason::Restarting);
         };
         let held: Option<Vec<_>> = held.ok().map(|held| held.iter().map(|s| (s.reason, s.kept)).collect());
@@ -385,6 +385,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
             expected,
             pending: pending.ok(),
             held: held.as_deref(),
+            full: full.ok(),
             unsynced: seen.unsynced,
             done: seen.done,
             waiting: seen.waiting,

@@ -203,6 +203,10 @@ impl Work {
         self.cloud.pending_count().map_err(|e| failed(e.0))
     }
 
+    pub fn full(&self) -> io::Result<bool> {
+        self.cloud.any_full().map_err(|e| failed(e.0))
+    }
+
     fn held_ids(&self, group: &str) -> io::Result<HashSet<String>> {
         let mut ids = HashSet::new();
         self.cloud

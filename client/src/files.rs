@@ -162,6 +162,12 @@ fn unlinked(tx: &Tx<'_>, group: &str, ids: &str, k: impl rusqlite::ToSql, now: i
 pub(crate) fn unlink_op(tx: &Tx<'_>, group: &str, k: i64, now: i64) -> Result<()> {
     unlinked(tx, group, "SELECT id FROM outbox_files WHERE k = ?3", k, now)
 }
+/// 送る対象から外れたファイルの「置き場がいっぱい」の印を消す。残すと、あとで対象に戻ったときに、
+/// 送り直す前から [`Cloud::any_full`] が真になる。送信待ちの変更を取り消したあとに呼ぶ
+pub(crate) fn unmark_full(tx: &Tx<'_>, group: &str) -> Result<()> {
+    let sql = format!("UPDATE files SET error = NULL WHERE group_id = ? AND error = 'full' AND resend = 0 AND NOT {WAITING}");
+    tx.run(&sql, [group]).map(drop)
+}
 /// もう見えないファイルを、端末から消す。which は、どの行か
 fn drop_files(tx: &Tx<'_>, which: &str, args: &[&str], dropped: &Cell<bool>) -> Result<()> {
     // give_file が足している途中のものは、消さない。まとまりが見えなくなったら、give_file が元の場所に戻す
@@ -439,6 +445,14 @@ impl Cloud {
         Ok(self.store.read(|tx| tx.get(sql, [group, id], |_| Ok(())))?.is_some())
     }
 
+    /// サーバーに置く場所がなくて、まだ送れていないファイルがあるか。数えも並べもしない。
+    /// 送らないもの（使う変更がなくなった、まとまりが見えないと断られた）に残った印は、数えない
+    pub fn any_full(&self) -> Result<bool> {
+        let sql =
+            format!("SELECT 1 FROM files WHERE state = 'unsent' AND error = 'full' AND denied = 0 AND (resend = 1 OR {WAITING}) LIMIT 1");
+        Ok(self.store.read(|tx| tx.get(&sql, [], |_| Ok(())))?.is_some())
+    }
+
     /// 送っているもの、受け取っているもの、端末にあるもの
     pub fn files(&self, group: Option<&str>) -> Result<Vec<FileView>> {
         let active = self.files.active.borrow().clone();
@@ -574,8 +588,10 @@ impl Cloud {
                 }),
             };
             if let Some(error) = failure {
-                let wrote =
-                    self.write_as(&key, |tx| tx.run("UPDATE files SET error = ? WHERE group_id = ? AND id = ?", [error, &at.0, &at.1]));
+                // 送っている間に、送る対象から外れたものには、「いっぱい」の印を付けない
+                let sql =
+                    format!("UPDATE files SET error = ?1 WHERE group_id = ?2 AND id = ?3 AND (?1 <> 'full' OR resend = 1 OR {WAITING})");
+                let wrote = self.write_as(&key, |tx| tx.run(&sql, [error, &at.0, &at.1]));
                 if let Err(e) = wrote {
                     break Err(e);
                 }
@@ -822,7 +838,10 @@ impl Cloud {
     async fn refused(&self, key: &str, f: &Stored) -> Result<()> {
         self.write_as(key, |tx| {
             tx.run(&format!("DELETE FROM files WHERE {SAME} AND gone = 1"), params![f.group, f.id, f.resend, f.lost])?;
-            tx.run(&format!("UPDATE files SET denied = 1, sent = 0 WHERE {SAME}"), params![f.group, f.id, f.resend, f.lost])
+            tx.run(
+                &format!("UPDATE files SET denied = 1, sent = 0, error = nullif(error, 'full') WHERE {SAME}"),
+                params![f.group, f.id, f.resend, f.lost],
+            )
         })?;
         self.collect().await.map(drop)
     }
@@ -833,7 +852,7 @@ impl Cloud {
             tx.run(
                 &format!(
                     "UPDATE files SET state = iif(added, 'unsent', 'here'), resend = 0, ask = 0, lost = NULL, sent = 0, at = ?5,
-                       given = 0, unseen = NULL
+                       given = 0, unseen = NULL, error = nullif(error, 'full')
                      WHERE {SAME} AND gone = 0"
                 ),
                 params![f.group, f.id, f.resend, f.lost, self.outside.now()],
@@ -874,6 +893,7 @@ impl Cloud {
                     [uid, group],
                 )?;
             }
+            unmark_full(tx, group)?;
             // 使う版がほかにあるかを、尋ねてから送る。なければ送らずに済むので、置き場がいっぱいでも止まらない
             if resend {
                 if using.is_empty() {
@@ -1269,3 +1289,7 @@ impl Sink {
         Ok((self, None))
     }
 }
+
+#[cfg(test)]
+#[path = "files_full_tests.rs"]
+mod full_tests;
