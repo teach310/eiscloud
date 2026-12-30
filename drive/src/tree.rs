@@ -126,7 +126,8 @@ pub fn resolve<'a>(server: &'a Server, known: impl Fn(&Id) -> bool, place: Place
         let Some(mut ids) = inside.remove(&dir) else { continue };
         ids.sort_by_key(|id| (live[id].node.made, *id));
         let keys: Vec<String> = ids.iter().map(|id| key(&live[id].node.name)).collect();
-        let mut taken: HashSet<String> = keys.iter().cloned().collect();
+        // 名前が重なるまで要らないので、重なってから作る
+        let mut taken: Option<HashSet<String>> = None;
         let mut held: HashSet<&str> = HashSet::new();
         let mut next: HashMap<&str, u32> = HashMap::new();
         for (id, k) in ids.into_iter().zip(&keys) {
@@ -134,6 +135,7 @@ pub fn resolve<'a>(server: &'a Server, known: impl Fn(&Id) -> bool, place: Place
             let name = on_disk(&node.name, place.os, id);
             let length = length + 1 + units(&name);
             let not = if !held.insert(k) {
+                let taken = taken.get_or_insert_with(|| keys.iter().cloned().collect());
                 let new = numbered_from(&node.name, next.entry(&node.name).or_insert(2), |k| taken.contains(k));
                 taken.insert(key(&new));
                 tree.rename.insert(id.into(), new);

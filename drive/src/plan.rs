@@ -4,7 +4,7 @@
 
 use crate::gate::{Answer, Gate, Limits, Subject, Topic};
 use crate::name::{conflict, ignored, key, normal, numbered};
-use crate::node::{Kind, Node, Order, next_past, order};
+use crate::node::{Kind, Node, Order, hex, next_past, order};
 use crate::seen::{Here, Look, Seen, find, too_close};
 use crate::state::{Blob, Live, Row, Rows, Scan, Server, Sort, Spot, Stat, There};
 use crate::tree::{LOST, LOST_NAME, Place, Tree, Why, resolve};
@@ -279,7 +279,7 @@ impl<'a> Maker<'a, '_> {
     }
     /// 「中身が多く変わった」の答えが効く中身。答えたあとに変わったら、効かない
     fn content_mark(&self, entry: usize) -> Option<String> {
-        self.before(entry).hash.map(|hash| hash.iter().map(|b| format!("{b:02x}")).collect())
+        self.before(entry).hash.map(|hash| hex(&hash))
     }
     /// 開いているか、中に開いているものがある。名前も場所も変えない
     fn held_open(&self, entry: usize) -> bool {
@@ -348,7 +348,6 @@ impl<'a> Maker<'a, '_> {
                 slots.insert((want.parent, key(&want.name)), id);
             }
         }
-        let slots: HashMap<(Option<Id>, String), Id> = slots.into_iter().map(|((p, k), id)| ((p.map(Into::into), k), id.into())).collect();
         let mut count = self.i.server.values().filter(|t| !matches!(t, There::Gone(_) | There::Consent(..))).count();
         let most = self.i.settings.most.unwrap_or(usize::MAX);
         if count >= most / 10 * 9 {
@@ -373,14 +372,15 @@ impl<'a> Maker<'a, '_> {
             }
             let kind = if entry.sort == Sort::Dir { Kind::Dir } else { Kind::File };
             let hash = entry.hash.filter(|_| entry.calm);
-            if let Some(id) = slots.get(&(parent.clone(), key(name))).filter(|id| !self.item.contains(&Some((*id).clone()))) {
+            let slot = (!slots.is_empty()).then(|| slots.get(&(parent.as_deref(), key(name)))).flatten().copied();
+            if let Some(id) = slot.filter(|&id| !self.item.iter().any(|x| x.as_deref() == Some(id))) {
                 let live = self.live(id).expect("want にあるのは、生きている件だけ");
                 let same = match &live.blob {
                     None => kind == Kind::Dir,
                     Some(blob) => kind == Kind::File && hash == Some(blob.hash),
                 };
                 if same {
-                    let (id, spot) = (id.clone(), self.spot(e, parent));
+                    let (id, spot) = (Id::from(id), self.spot(e, parent));
                     // 控えをなくす前に、自分が直したものかもしれない
                     let row = Row { spot, mine: true, ..placed(live) };
                     self.item[e] = Some(id.clone());
