@@ -113,11 +113,11 @@ async function synced(pcs: Pc[], area = MINE): Promise<void> {
   );
 }
 
-async function site(t: TestContext) {
+async function site(t: TestContext, more: Record<string, string> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'eisdrive-app-'));
   const db = join(dir, 'x.db');
   const person = cli(db, 'person', 'add', 'one', '--admin');
-  const env = { EISCLOUD_FREE_GB: '0' };
+  const env = { EISCLOUD_FREE_GB: '0', ...more };
   let { child, port } = await serve(db, 0, env);
   const programs: Program[] = [];
   t.after(async () => {
@@ -161,7 +161,7 @@ async function site(t: TestContext) {
         .all<{ scope: string }>("SELECT scope FROM groups WHERE service = 'drive' ORDER BY scope")
         .map((g) => g.scope),
     stop: (): Promise<void> => kill(child, 'SIGKILL'),
-    start: async (): Promise<void> => void ({ child } = await serve(db, port, env)),
+    start: async (change: Record<string, string> = {}): Promise<void> => void ({ child } = await serve(db, port, { ...env, ...change })),
   };
 }
 
@@ -535,4 +535,43 @@ test('通信のスレッドが止まっても作り直して続く。登録が�
   assert.equal(await one.history(), '');
   assert.equal((await one.state()).status, 'Stopped(Unregistered)');
   assert.deepEqual(one.files(), { ...before, c: createHash('sha256').update('c').digest('hex') });
+});
+
+test('サーバーの置き場がいっぱいなら、そう言う。空けば、何もしなくてもそろう', async (t) => {
+  // 全部で 1000 バイトまで預かるサーバー
+  const s = await site(t, { EISCLOUD_FILES_GB: '0.000001' });
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.begin(s.code());
+  await two.begin(s.code());
+  await synced([one, two]);
+
+  writeFileSync(one.path('big'), randomBytes(2000));
+  await one.shows('Stopped(ServerFull)');
+  // 入るものは、続けて送る。送れていないものがある間は、様子は変わらない
+  writeFileSync(one.path('small'), 's');
+  await until(
+    () => `届かない：${Object.keys(two.files()).join(',')}`,
+    () => Object.keys(two.files()).includes('small'),
+  );
+  await one.shows('Stopped(ServerFull)');
+  assert.deepEqual(Object.keys(two.files()), ['small']);
+
+  await s.stop();
+  await s.start({ EISCLOUD_FILES_GB: '1' });
+  // フォルダにも時計にも触らない
+  await until(
+    () => `そろわない：${one.last.status} ${two.last.status} ${Object.keys(two.files()).join(',')}`,
+    async () => (await one.state()).status === 'Synced' && (await two.state()).status === 'Synced' && Object.keys(two.files()).length === 2,
+  );
+  assert.deepEqual(two.files(), one.files());
+
+  // 送るのをやめたファイルの印は、数えない。いっぱいになったあと、本人が入る大きさに直した
+  await s.stop();
+  await s.start({ EISCLOUD_FILES_GB: '0.000004' });
+  writeFileSync(one.path('huge'), randomBytes(5000));
+  await one.shows('Stopped(ServerFull)');
+  writeFileSync(one.path('huge'), 'now small');
+  await synced([one, two]);
+  await one.ok('quit');
+  await two.ok('quit');
 });

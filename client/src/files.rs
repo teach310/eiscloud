@@ -439,6 +439,14 @@ impl Cloud {
         Ok(self.store.read(|tx| tx.get(sql, [group, id], |_| Ok(())))?.is_some())
     }
 
+    /// サーバーに置く場所がなくて、まだ送れていないファイルがあるか。数えも並べもしない。
+    /// 送らないもの（使う変更がなくなった、まとまりが見えないと断られた）に残った印は、数えない
+    pub fn any_full(&self) -> Result<bool> {
+        let sql =
+            format!("SELECT 1 FROM files WHERE state = 'unsent' AND error = 'full' AND denied = 0 AND (resend = 1 OR {WAITING}) LIMIT 1");
+        Ok(self.store.read(|tx| tx.get(&sql, [], |_| Ok(())))?.is_some())
+    }
+
     /// 送っているもの、受け取っているもの、端末にあるもの
     pub fn files(&self, group: Option<&str>) -> Result<Vec<FileView>> {
         let active = self.files.active.borrow().clone();

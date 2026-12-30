@@ -118,6 +118,11 @@ impl Link {
         self.ask(|work| async move { work.stuck() })
     }
 
+    /// サーバーに置く場所がなくて、まだ送れていないファイルがあるか
+    pub fn full(&self) -> io::Result<bool> {
+        self.ask(|work| async move { work.full() })
+    }
+
     fn ask<T: Send + 'static, F: Future<Output = io::Result<T>> + 'static>(
         &self,
         work: impl FnOnce(Rc<Work>) -> F + Send + 'static,
