@@ -125,7 +125,7 @@ impl Store {
         let db = Connection::open(path)?;
         // 使わないと決めるまで、閉じるときにも書かない
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-        db.execute_batch("PRAGMA cache_size = -1024; PRAGMA foreign_keys = ON;")?;
+        db.execute_batch("PRAGMA cache_size = -256; PRAGMA foreign_keys = ON;")?;
         db.set_prepared_statement_cache_capacity(48);
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > VERSION {
