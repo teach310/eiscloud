@@ -112,7 +112,7 @@ impl Remote for Shared {
     fn upload(&mut self, area: Area, copy: &Path, hash: Hash, size: u64) -> io::Result<String> {
         self.link.borrow_mut().upload(area, copy, hash, size)
     }
-    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&str>, ver: Option<&str>) -> io::Result<bool> {
+    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&Blob>, ver: Option<&str>) -> io::Result<bool> {
         let done = self.link.borrow_mut().put(area, id, data, file, ver)?;
         // ファイルの件だけ。空のフォルダだけで終わると、何も試せない
         if done && file.is_some() {

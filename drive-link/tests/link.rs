@@ -44,8 +44,9 @@ fn upload(link: &mut Link, bytes: &[u8]) -> (String, Hash, u64) {
 
 fn put_file(d: &mut Device, id: &str, name: &str, bytes: &[u8]) -> Blob {
     let (file, hash, size) = upload(&mut d.link, bytes);
-    assert!(d.link.put(MINE, id, &data(Kind::File, name), Some(&file), None).unwrap());
-    Blob { file, hash, size }
+    let blob = Blob { file, hash, size };
+    assert!(d.link.put(MINE, id, &data(Kind::File, name), Some(&blob), None).unwrap());
+    blob
 }
 
 fn server(d: &mut Device) -> Server {
@@ -177,11 +178,12 @@ fn まだ送っていないファイルを使う件は_送ってから1回だけ
     ready(&mut link);
     let syncs = || switches.syncs.load(Ordering::SeqCst);
     let before = syncs();
-    let (file, ..) = upload(&mut link, b"abc");
+    let (file, hash, size) = upload(&mut link, b"abc");
+    let blob = Blob { file, hash, size };
     // 断られたあとの書き直しと、同じファイルを使う2件目
-    assert!(!link.put(MINE, "f1", &data(Kind::File, "one"), Some(&file), Some("no-such-version")).unwrap());
-    assert!(link.put(MINE, "f1", &data(Kind::File, "one"), Some(&file), None).unwrap());
-    assert!(link.put(MINE, "f2", &data(Kind::File, "two"), Some(&file), None).unwrap());
+    assert!(!link.put(MINE, "f1", &data(Kind::File, "one"), Some(&blob), Some("no-such-version")).unwrap());
+    assert!(link.put(MINE, "f1", &data(Kind::File, "one"), Some(&blob), None).unwrap());
+    assert!(link.put(MINE, "f2", &data(Kind::File, "two"), Some(&blob), None).unwrap());
     wait(|| link.pending().unwrap() == 0);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(syncs() - before, 1);
@@ -205,8 +207,73 @@ fn つながらない間に_同じ中身を使い回しても_形が分かる() 
     let blob = put_file(&mut a, "f1", "one", b"same");
     delivered(&mut a);
     a.switches.offline.store(true, Ordering::SeqCst);
-    assert!(a.link.put(MINE, "f2", &data(Kind::File, "two"), Some(&blob.file), None).unwrap());
+    assert!(a.link.put(MINE, "f2", &data(Kind::File, "two"), Some(&blob), None).unwrap());
     assert_eq!(server(&mut a)["f2"].as_live().unwrap().blob, Some(blob));
+}
+
+/// ほかの端末が置いた f1 の版だけを受け取って（一覧は読まない）、消えるまで待つ
+fn gone_original(a: &mut Device, b: &mut Device) -> Blob {
+    let blob = put_file(b, "f1", "one", b"same");
+    delivered(b);
+    wait(|| a.link.version(MINE, "f1").unwrap().is_some());
+    let ver = b.link.version(MINE, "f1").unwrap().unwrap();
+    assert!(b.link.delete(MINE, "f1", &ver, "mark").unwrap());
+    delivered(b);
+    wait(|| matches!(a.link.version(MINE, "f1"), Ok(None)));
+    blob
+}
+
+#[test]
+fn 使い回す元が_一覧を読んだあと書くまでに消えても_形が分かる() {
+    let site = Site::new();
+    let mut a = site.device();
+    let mut b = site.device();
+    ready(&mut a.link);
+    ready(&mut b.link);
+    let blob = gone_original(&mut a, &mut b);
+    a.switches.offline.store(true, Ordering::SeqCst);
+    assert!(a.link.put(MINE, "f2", &data(Kind::File, "two"), Some(&blob), None).unwrap());
+    // 一覧を読み直しても、覚えたままにする
+    for _ in 0..2 {
+        assert_eq!(server(&mut a)["f2"].as_live().unwrap().blob, Some(blob.clone()));
+    }
+}
+
+#[test]
+fn ほかのまとまりの一覧を読んでも_使い回した件の形が分かる() {
+    let site = Site::new();
+    let (data_dir, group) = site.register();
+    let family = site.family(&data_dir);
+    let switches = Arc::new(common::Switches::default());
+    let groups = vec![(MINE, group.clone()), (Area::Family, family)];
+    let link = site.link_groups(&data_dir, groups, &switches, 100);
+    let mut a = Device { link, data: data_dir, group, switches };
+    let mut b = site.device();
+    ready(&mut a.link);
+    ready(&mut b.link);
+    let blob = gone_original(&mut a, &mut b);
+    a.switches.offline.store(true, Ordering::SeqCst);
+    assert!(a.link.put(MINE, "f2", &data(Kind::File, "two"), Some(&blob), None).unwrap());
+    wait(|| a.link.state(Area::Family).unwrap().is_some());
+    assert_eq!(server(&mut a)["f2"].as_live().unwrap().blob, Some(blob));
+}
+
+/// 開き直したあとは、ここから引く
+#[test]
+fn ほかの端末のファイルも_件の版があれば_記録からハッシュと大きさが引ける() {
+    let site = Site::new();
+    let mut a = site.device();
+    let mut b = site.device();
+    ready(&mut a.link);
+    ready(&mut b.link);
+    let blob = put_file(&mut b, "f1", "one", b"same");
+    delivered(&mut b);
+    wait(|| a.link.version(MINE, "f1").unwrap().is_some());
+    let Device { link, data: data_dir, group, .. } = a;
+    drop(link);
+    let hex: String = blob.hash.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(site.file_info(&data_dir, &group, &blob.file), Some((blob.size as i64, hex)));
+    assert_eq!(site.file_info(&data_dir, &group, "no-such-file"), None);
 }
 
 #[test]

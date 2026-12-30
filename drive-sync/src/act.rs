@@ -12,7 +12,7 @@ use eisdrive::gate::Health;
 use eisdrive::node::{self, Kind};
 use eisdrive::plan::{Act, Before, Body, Plan};
 use eisdrive::ports::{Ask, Bin, Disk};
-use eisdrive::state::{Row, Scan, Server, Sort, Spot, Stat, There};
+use eisdrive::state::{Blob, Row, Scan, Server, Sort, Spot, Stat, There};
 use eisdrive::{Hash, Id};
 use eisdrive_disk::local::digest;
 use eisdrive_disk::write::{Did, Moves, Outcome, Shift, Staged, Writer};
@@ -291,12 +291,16 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                         let Some(file) = self.send(i, &paths.of(*entry)?, view.scan[*entry].stat, blob.hash)? else {
                             return Ok(false);
                         };
-                        blob.file = file.clone();
-                        Some(file)
+                        blob.file = file;
+                        // 大きさは、送る写しで確かめた一覧のもの
+                        Some(Blob { size: view.scan[*entry].stat.size, ..blob.clone() })
                     }
-                    Body::Reuse(file) => Some(file.clone()),
+                    Body::Reuse(file) => {
+                        let Some(blob) = row.as_ref().and_then(|r| r.blob.as_ref()) else { return Ok(false) };
+                        Some(Blob { file: file.clone(), ..blob.clone() })
+                    }
                     Body::Keep => match server.get(id) {
-                        Some(There::Live(live)) => live.blob.as_ref().map(|b| b.file.clone()),
+                        Some(There::Live(live)) => live.blob.clone(),
                         _ => None,
                     },
                 };
@@ -307,7 +311,7 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 if let Some(row) = row {
                     self.apply(i, &Change { put: &[(id.clone(), row)], ..Change::default() })?;
                 }
-                Ok(self.remote.put(area, id, &node::write(node), file.as_deref(), ver.as_deref())?)
+                Ok(self.remote.put(area, id, &node::write(node), file.as_ref(), ver.as_deref())?)
             }
             Act::Agree { id, data } => Ok(self.remote.put(area, id, data, None, None)?),
             Act::Delete { id, ver, mark } => {

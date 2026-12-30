@@ -371,6 +371,13 @@ impl Cloud {
             Ok(())
         })
     }
+    /// ファイルの大きさとハッシュ。この端末のファイルか、どれかの件の版に、両方があるときだけ
+    pub fn file_info(&self, group: &str, id: &str) -> Result<Option<(i64, String)>> {
+        let sql = "SELECT size, hash FROM files WHERE group_id = ?1 AND id = ?2 AND hash IS NOT NULL
+                   UNION ALL SELECT size, hash FROM refs WHERE group_id = ?1 AND id = ?2 LIMIT 1";
+        self.store.read(|tx| tx.get(sql, [group, id], |r| Ok((r.get(0)?, r.get(1)?))))
+    }
+
     /// 1つの件。ないときは、消されたのか、分からないのかを分けて返す。分からないものを、消えたとみなさないこと
     pub fn item(&self, group: &str, id: &str) -> Result<Presence> {
         let person = self.person().unwrap_or_default();

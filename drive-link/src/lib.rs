@@ -171,9 +171,9 @@ impl Remote for Link {
         let copy = copy.to_owned();
         self.ask(move |work| async move { work.upload(area, &copy, hash, size).await })
     }
-    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&str>, ver: Option<&str>) -> io::Result<bool> {
+    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&Blob>, ver: Option<&str>) -> io::Result<bool> {
         let (id, data) = (id.to_owned(), data.to_owned());
-        let (file, ver) = (file.map(str::to_owned), ver.map(str::to_owned));
+        let (file, ver) = (file.cloned(), ver.map(str::to_owned));
         self.ask(move |work| async move { work.put(area, &id, &data, file, ver.as_deref()).await })
     }
     fn delete(&mut self, area: Area, id: &str, ver: &str, mark: &str) -> io::Result<bool> {

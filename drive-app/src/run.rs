@@ -168,7 +168,7 @@ impl Remote for Watched {
     fn upload(&mut self, area: Area, copy: &Path, hash: Hash, size: u64) -> io::Result<String> {
         self.link.borrow_mut().upload(area, copy, hash, size)
     }
-    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&str>, ver: Option<&str>) -> io::Result<bool> {
+    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&Blob>, ver: Option<&str>) -> io::Result<bool> {
         self.link.borrow_mut().put(area, id, data, file, ver)
     }
     fn delete(&mut self, area: Area, id: &str, ver: &str, mark: &str) -> io::Result<bool> {
