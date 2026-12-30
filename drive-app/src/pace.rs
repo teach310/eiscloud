@@ -10,10 +10,12 @@ pub struct Times {
     pub factor: i64,
     /// 空ける時間の上限
     pub spacing: i64,
+    /// 落ち着いてからこれだけ何もなければ、使い終わったメモリを返す
+    pub rest: i64,
 }
 impl Default for Times {
     fn default() -> Times {
-        Times { gather: 500, most: 5000, factor: 4, spacing: 30_000 }
+        Times { gather: 500, most: 5000, factor: 4, spacing: 30_000, rest: 10_000 }
     }
 }
 
@@ -40,6 +42,42 @@ pub fn wait(times: &Times, now: i64, waiting: &Waiting) -> Option<i64> {
     let due = [gathered, waiting.at].into_iter().flatten().min()?;
     let floor = ended.saturating_add(took.saturating_mul(times.factor).clamp(0, times.spacing));
     Some(due.max(floor).saturating_sub(now).max(0))
+}
+
+/// いつ、使い終わったメモリを返すか。何かあったあとに落ち着いたら、1回だけ
+#[derive(Debug)]
+pub struct Rest {
+    /// 前に返したあとで、何かあった。はじめは、開くのに使った分がある
+    stirred: bool,
+    /// 返す時刻。落ち着いていない間は、ない
+    at: Option<i64>,
+}
+impl Default for Rest {
+    fn default() -> Rest {
+        Rest { stirred: true, at: None }
+    }
+}
+impl Rest {
+    /// 合図が届いたか、見直しで何かした。落ち着くのを待ち直す
+    pub fn stirred(&mut self) {
+        (self.stirred, self.at) = (true, None);
+    }
+    /// 見直しの回のあとに呼ぶ。`calm` は、この回は何もせず、送っている途中でも、確認の途中でもない。
+    /// 何もない回がくり返しても、返す時刻は延ばさない
+    pub fn looked(&mut self, times: &Times, now: i64, calm: bool) {
+        if !calm {
+            self.at = None;
+        } else if self.stirred && self.at.is_none() {
+            self.at = Some(now.saturating_add(times.rest));
+        }
+    }
+    /// 返すまで眠る時間。0 なら、いま返して [`Rest::released`] を呼ぶ。返すものがなければ None
+    pub fn wait(&self, now: i64) -> Option<i64> {
+        self.at.map(|at| at.saturating_sub(now).max(0))
+    }
+    pub fn released(&mut self) {
+        (self.stirred, self.at) = (false, None);
+    }
 }
 
 #[cfg(test)]
@@ -88,5 +126,39 @@ mod tests {
         // 1回見たあとは、また先の時刻まで眠る
         let next = Waiting { last: Some((10, 0)), at: Some(60_010), ..Waiting::default() };
         assert_eq!(wait(&t, 10, &next), Some(60_000));
+    }
+
+    #[test]
+    fn 返すのは_何かあって落ち着いたあとの1回だけ() {
+        let t = Times::default();
+        let mut rest = Rest::default();
+        assert_eq!(rest.wait(0), None, "見直すまでは返さない");
+        // 開いたあと、確認の途中は返さない
+        rest.looked(&t, 100, false);
+        assert_eq!(rest.wait(100), None);
+        rest.looked(&t, 35_000, true);
+        assert_eq!(rest.wait(35_000), Some(t.rest));
+        // 何もない見直しがはさまっても、時刻は延びない
+        rest.looked(&t, 40_000, true);
+        assert_eq!(rest.wait(40_000), Some(t.rest - 5000));
+        assert_eq!(rest.wait(45_000), Some(0));
+        rest.released();
+        // 静かな間は、何回見直しても返さない
+        for now in (60_000..3_600_000).step_by(60_000) {
+            rest.looked(&t, now, true);
+            assert_eq!(rest.wait(now), None);
+        }
+        // 合図が届いたら、落ち着いたあとにもう1回
+        rest.stirred();
+        assert_eq!(rest.wait(4_000_000), None);
+        rest.looked(&t, 4_000_000, true);
+        // 待っている間にまた何かあれば、待ち直す
+        rest.stirred();
+        assert_eq!(rest.wait(4_010_000), None);
+        rest.looked(&t, 4_020_000, true);
+        rest.looked(&t, 4_021_000, false);
+        assert_eq!(rest.wait(4_031_000), None, "落ち着いていない");
+        rest.looked(&t, 4_050_000, true);
+        assert_eq!(rest.wait(4_060_000), Some(0));
     }
 }

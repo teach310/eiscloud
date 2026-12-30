@@ -23,7 +23,7 @@ use eisdrive_store::Store;
 use eisdrive_sync::{Engine, Note, State, Why};
 
 use crate::Connector;
-use crate::pace::{self, Times, Waiting};
+use crate::pace::{self, Rest, Times, Waiting};
 use crate::setup::{self, Config, registered_to_other};
 use crate::status::{Facts, status};
 
@@ -49,6 +49,9 @@ pub struct Options {
     /// 通信が止まったときに、作り直すまでの間。はじめと上限
     pub retry: (i64, i64),
     pub times: Times,
+    /// 落ち着いたときに、手元の記録の控えを捨てたあとで呼ぶ。解放した分を OS に返すのは、OS ごと。
+    /// `run` のスレッドから呼ぶ
+    pub release: Arc<dyn Fn() + Send + Sync>,
 }
 impl Options {
     pub fn new(data: PathBuf) -> Options {
@@ -63,6 +66,7 @@ impl Options {
             offline_after: 30_000,
             retry: (60_000, 3_600_000),
             times: Times::default(),
+            release: Arc::new(|| {}),
         }
     }
 }
@@ -305,6 +309,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
     // 書き終えたとみなせる時刻と、もう一度確認する時刻
     let (mut quiet_at, mut confirm_at): (Option<i64>, Option<i64>) = (None, None);
     let mut failing: Option<i64> = None;
+    let mut rest = Rest::default();
     // はじめの回も、確認し終えるまでは「そろっています」にしない
     let mut changed = true;
     loop {
@@ -328,6 +333,14 @@ fn serve<B: Bin, A: Ask, F: Front>(
         let at = [waiting.at, quiet_at, confirm_at, offline_at].into_iter().flatten().min();
         let wait = pace::wait(&options.times, now, &Waiting { at, ..waiting });
         if wait != Some(0) {
+            let resting = rest.wait(now);
+            if resting == Some(0) {
+                release(&mut session, options);
+                rest.released();
+                continue;
+            }
+            // 返すために起きるだけで、見直しは増やさない
+            let wait = [wait, resting].into_iter().flatten().min();
             let link = session.link.borrow();
             let rang = match wait {
                 Some(ms) => link.changes().recv_timeout(Duration::from_millis(ms.unsigned_abs())),
@@ -337,6 +350,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
                 // 通信の合図でも、見直すまで「そろっています」のままにしない
                 Ok(()) => {
                     changed |= heard(signals, mono(), &mut waiting);
+                    rest.stirred();
                     if *shown == Some(Status::Synced) {
                         show(shown, front, Status::Checking);
                     }
@@ -373,6 +387,10 @@ fn serve<B: Bin, A: Ask, F: Front>(
             confirm_at = confirm_at.map(|at| at.max(ended + options.times.gather));
         }
 
+        if seen.done > 0 {
+            rest.stirred();
+        }
+
         let link = session.link.borrow();
         let (Ok(outcome), pending, held, full) = (link.outcome(), link.pending(), link.held(), link.full()) else {
             return Some(Reason::Restarting);
@@ -396,10 +414,15 @@ fn serve<B: Bin, A: Ask, F: Front>(
         } else {
             status(&facts)
         };
+        // 止まっている様子でも、することがなければ返す。失敗のやり直しなど、先の予定を待っている分は数えない
+        // （いつまでも待つことがある）
+        let calm = seen.done == 0 && !facts.settling && !matches!(now, Status::Sending { .. });
+        rest.looked(&options.times, mono(), calm);
         // 見ている間に合図が届いていれば、まだ確認していないことがある。合図の分は、次の回で見る
         match link.changes().try_recv() {
             Ok(()) => {
                 changed |= heard(signals, mono(), &mut waiting);
+                rest.stirred();
                 if now == Status::Synced {
                     now = Status::Checking;
                 }
@@ -409,6 +432,16 @@ fn serve<B: Bin, A: Ask, F: Front>(
         }
         show(shown, front, now);
     }
+}
+
+/// 使い終わったメモリを返す。できなくても、同期には関わりがないので、何もしない
+fn release<B: Bin, A: Ask>(session: &mut Session<B, A>, options: &Options) {
+    if let Some(engine) = &session.engine {
+        engine.release_memory();
+    }
+    // 通信用のスレッドが止まっていれば、ほかの口で分かる
+    let _ = session.link.borrow().release_memory();
+    (options.release)();
 }
 
 /// 見直しの回の結果を取り込んで、次の待ち方を決める。`looked` は、結果と次に見るまでの間。

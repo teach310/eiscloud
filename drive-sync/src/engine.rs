@@ -239,6 +239,11 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
         }
     }
 
+    /// 手元の記録がためた控えを捨てる。中身は変わらない
+    pub fn release_memory(&self) {
+        self.store.release_memory();
+    }
+
     /// 見直し1回
     pub fn look(&mut self, now: i64) -> Report {
         let mut report = Report { next: IDLE, ..Report::default() };

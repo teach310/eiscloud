@@ -123,6 +123,14 @@ impl Link {
         self.ask(|work| async move { work.full() })
     }
 
+    /// 通信の部品の記録がためた控えを捨てる
+    pub fn release_memory(&self) -> io::Result<()> {
+        self.ask(|work| async move {
+            work.cloud.release_memory();
+            Ok(())
+        })
+    }
+
     fn ask<T: Send + 'static, F: Future<Output = io::Result<T>> + 'static>(
         &self,
         work: impl FnOnce(Rc<Work>) -> F + Send + 'static,

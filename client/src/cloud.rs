@@ -483,6 +483,11 @@ impl Cloud {
         self.store.read(|tx| Ok(tx.get("SELECT count(*) FROM outbox", [], |r| r.get(0))?.unwrap_or(0)))
     }
 
+    /// 手元の記録がためた控えを捨てる。メモリのためだけで、することは何も変わらない
+    pub fn release_memory(&self) {
+        self.store.release_memory();
+    }
+
     /// 変わったら呼ぶ。同じ記録を使う別の [`Cloud`] が変えた分は、伝わらない
     pub fn on_change(&self, listener: impl Fn() + 'static) {
         *self.listener.borrow_mut() = Some(Rc::new(listener));
