@@ -32,10 +32,4 @@
 - IndexedDB のトランザクションの中で、ほかのもの（fetch など）を await しない
 - `deploy/` の見本に、家の情報（アドレス、機器名、起こし方、通知の送り先）を書かない。手順を変えたら、`test/install.sh`（CI だけで動く）も合わせる
 - 出す前に `npm run typecheck`、`npm run check`、変えた所の試験。`npm test` は CI に任せる。ビルドとテストの並列は2まで
-- 長い試験は、変えた所の分だけ、マージの前に1回
-  - 同期、共有：`npm run test:long`
-  - 控えから戻したあとの決まり（`docs/design.md` の表）：`npm run test:long -- --small 4` と `--small 3 --rebuild`
-  - `server/src/backup.rs`：`npm run test:long -- --backup`
-  - `drive/` の決め方：`DRIVE_SEEDS=20000 cargo test -p eisdrive --test random`
-  - `drive-sync/`：`SYNC_SEEDS=2000 cargo test -p eisdrive-sync --test random`
-  - `drive-link/`：`LINK_SEEDS=150 cargo test -p eisdrive-link --test random`
+- マージの前に、長い試験を1回（`docs/testing.md`）
