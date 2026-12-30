@@ -195,6 +195,19 @@ fn without_a_record_nothing_is_removed() {
     assert_eq!(s.words(), "知る");
 }
 
+/// 引き継ぐのは1件につき1つだけ。同じ名前の2つ目は、新しい件
+#[test]
+fn an_item_is_taken_over_once() {
+    let mut s = Set::new();
+    s.server.insert("x".into(), There::Live(Box::new(live(node(Kind::File, "a.txt", None), blob(11)))));
+    for name in ["a.txt", "A.txt"] {
+        let e = s.entry(None, name, Sort::File, 11);
+        s.scan[e].hash = Some(hash(11));
+    }
+    let plan = s.plan();
+    assert!(matches!(&plan.acts[..], [Act::Know { id: a, .. }, Act::Put { id: b, .. }] if a == "x" && b == "new1"), "{plan:?}");
+}
+
 /// 直した中身が、知らない端末の名前の変更で戻らない。名前は変わったほう、中身は新しいほう
 #[test]
 fn a_rename_does_not_bring_back_old_content() {

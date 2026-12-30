@@ -9,6 +9,7 @@ use crate::seen::{Here, Look, Seen, find, too_close};
 use crate::state::{Blob, Live, Row, Rows, Scan, Server, Sort, Spot, Stat, There};
 use crate::tree::{LOST, LOST_NAME, Place, Tree, Why, resolve};
 use crate::{Hash, Id};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Debug)]
@@ -348,11 +349,11 @@ impl<'a> Maker<'a, '_> {
 
     /// 控えにないもの
     fn fresh_entries(&mut self) {
-        // まだ置いていない件の、置く場所
-        let mut slots: HashMap<(Option<&str>, String), &str> = HashMap::new();
+        // まだ置いていない件の、置く場所。引き継いだ件は `None` にする（1件を2つに引き継がない）
+        let mut slots: HashMap<(Option<&str>, String), Cell<Option<&str>>> = HashMap::new();
         for (id, want) in &self.tree.want {
             if !self.i.rows.contains_key(*id) && !matches!(want.not, Some(Why::Wait | Why::Ignored)) {
-                slots.insert((want.parent, key(&want.name)), id);
+                slots.insert((want.parent, key(&want.name)), Cell::new(Some(*id)));
             }
         }
         let mut count = self.i.server.values().filter(|t| !matches!(t, There::Gone(_) | There::Consent(..))).count();
@@ -379,14 +380,15 @@ impl<'a> Maker<'a, '_> {
             }
             let kind = if entry.sort == Sort::Dir { Kind::Dir } else { Kind::File };
             let hash = entry.hash.filter(|_| entry.calm);
-            let slot = (!slots.is_empty()).then(|| slots.get(&(parent.as_deref(), key(name)))).flatten().copied();
-            if let Some(id) = slot.filter(|&id| !self.item.iter().any(|x| x.as_deref() == Some(id))) {
+            let slot = (!slots.is_empty()).then(|| slots.get(&(parent.as_deref(), key(name)))).flatten();
+            if let Some((slot, id)) = slot.and_then(|s| Some((s, s.get()?))) {
                 let live = self.live(id).expect("want にあるのは、生きている件だけ");
                 let same = match &live.blob {
                     None => kind == Kind::Dir,
                     Some(blob) => kind == Kind::File && hash == Some(blob.hash),
                 };
                 if same {
+                    slot.set(None);
                     let (id, spot) = (Id::from(id), self.spot(e, parent));
                     // 控えをなくす前に、自分が直したものかもしれない
                     let row = Row { spot, mine: true, ..placed(live) };
