@@ -45,6 +45,8 @@ pub(crate) struct Work {
     pub wake: Notify,
     send: Notify,
     spool: RefCell<Option<PathBuf>>,
+    /// [`Work::upload`] で足して、まだ件を書いていないファイル
+    fresh: RefCell<HashSet<String>>,
     /// ファイルの ID ごとの、ハッシュと大きさ。同じ中身を使い回した、まだ送っていない件は、通信の部品では分からないことがある
     files: RefCell<HashMap<String, (Hash, u64)>>,
     pub fetches: Fetches,
@@ -129,6 +131,7 @@ async fn open(config: Config, connect: Connect, changed: SyncSender<()>) -> io::
         wake: Notify::new(),
         send: Notify::new(),
         spool: RefCell::new(None),
+        fresh: RefCell::default(),
         files: RefCell::default(),
         fetches,
         waits: Waits::default(),
@@ -283,8 +286,10 @@ impl Work {
             return Ok(false);
         }
         let files: Vec<String> = file.into_iter().collect();
-        // ファイルを使う件は、送り終えるまで同期に載らないので、送る側に頼む。そちらが、送ったあとに同期する
-        let next = if files.is_empty() { &self.wake } else { &self.send };
+        // 足したばかりのファイルを使う件は、送り終えるまで同期に載らないので、送る側に頼む。そちらが、送ったあとに同期する。
+        // 名前の変更などは、大きいファイルを送っている間も待たせないように、すぐ同期する
+        let fresh = files.iter().any(|f| self.fresh.borrow_mut().remove(f));
+        let next = if fresh { &self.send } else { &self.wake };
         let wrote = self.cloud.write(|w| drop(w.put_if(group, id, data, &files, ver))).await;
         self.wrote(wrote, next)
     }
@@ -341,6 +346,7 @@ impl Work {
             return Err(failed(Code::Changed));
         }
         self.files.borrow_mut().insert(added.id.clone(), (hash, size));
+        self.fresh.borrow_mut().insert(added.id.clone());
         Ok(added.id)
     }
 }
