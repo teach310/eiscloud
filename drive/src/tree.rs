@@ -7,6 +7,7 @@ use crate::Id;
 use crate::name::{Os, ignored, key, numbered_from, on_disk};
 use crate::node::Kind;
 use crate::state::{Live, Server, There};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// 親がどこにもないものを入れるフォルダ。どの端末が作っても1つになるように、ID を決めておく
@@ -25,10 +26,10 @@ pub enum Why {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Want {
-    pub parent: Option<Id>,
-    /// ディスクでの名前
-    pub name: String,
+pub struct Want<'a> {
+    pub parent: Option<&'a str>,
+    /// ディスクでの名前。件の数だけあるので、サーバーの名前と同じなら借りる
+    pub name: Cow<'a, str>,
     pub depth: usize,
     pub not: Option<Why>,
 }
@@ -43,8 +44,8 @@ pub struct Place {
 }
 
 #[derive(Default)]
-pub struct Tree {
-    pub want: HashMap<Id, Want>,
+pub struct Tree<'a> {
+    pub want: HashMap<&'a str, Want<'a>>,
     /// 同じ名前になったので、名前を変えて書くもの
     pub rename: BTreeMap<Id, String>,
     /// 作り直すフォルダ
@@ -58,7 +59,7 @@ enum Up<'a> {
 }
 
 /// `known`：消えていても、この端末が控えに持っているフォルダか
-pub fn resolve(server: &Server, known: impl Fn(&Id) -> bool, place: Place) -> Tree {
+pub fn resolve<'a>(server: &'a Server, known: impl Fn(&Id) -> bool, place: Place) -> Tree<'a> {
     let mut tree = Tree::default();
     let live: BTreeMap<&str, &Live> = server.iter().filter_map(|(id, t)| Some((id.as_str(), t.as_live()?))).collect();
     let lost = live.get(LOST).is_some_and(|l| l.node.kind == Kind::Dir);
@@ -113,7 +114,7 @@ pub fn resolve(server: &Server, known: impl Fn(&Id) -> bool, place: Place) -> Tr
     for (&id, at) in &up {
         match at {
             Up::In(parent) => inside.entry(*parent).or_default().push(id),
-            Up::Wait => drop(tree.want.insert(id.into(), Want { parent: None, name: String::new(), depth: 0, not: Some(Why::Wait) })),
+            Up::Wait => drop(tree.want.insert(id, Want { parent: None, name: Cow::Borrowed(""), depth: 0, not: Some(Why::Wait) })),
         }
     }
     // 上から順に、名前と道の長さを決める
@@ -144,7 +145,8 @@ pub fn resolve(server: &Server, known: impl Fn(&Id) -> bool, place: Place) -> Tr
             } else {
                 not
             };
-            tree.want.insert(id.into(), Want { parent: dir.map(Into::into), name, depth, not });
+            let name = if name == node.name { Cow::Borrowed(node.name.as_str()) } else { Cow::Owned(name) };
+            tree.want.insert(id, Want { parent: dir, name, depth, not });
             dirs.push((Some(id), length, depth + 1, not));
         }
     }

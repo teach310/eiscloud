@@ -700,22 +700,26 @@ fn every_device_sees_the_same_shape() {
         for round in 0.. {
             assert!(round < 10, "落ち着かない: {seed}");
             let all = [Os::Mac, Os::Windows, Os::Linux].map(|os| tree::resolve(&s, |_| false, Place { os, root: 0, path: 4000 }));
-            let shape = |t: &tree::Tree| t.want.iter().map(|(id, w)| (id.clone(), (w.parent.clone(), w.not))).collect::<BTreeMap<_, _>>();
+            fn shape<'a>(t: &tree::Tree<'a>) -> BTreeMap<&'a str, (Option<&'a str>, Option<Why>)> {
+                t.want.iter().map(|(&id, w)| (id, (w.parent, w.not))).collect()
+            }
             assert!(all.iter().all(|t| shape(t) == shape(&all[0]) && t.rename == all[0].rename && t.revive == all[0].revive), "{seed}");
             if all[0].rename.is_empty() && all[0].revive.is_empty() {
                 // どの OS でも、同じ場所に同じ名前がない。どれも上までたどれる
                 for t in &all {
                     let mut seen = std::collections::HashSet::new();
-                    assert!(t.want.values().all(|w| seen.insert((w.parent.clone(), key(&w.name)))));
+                    assert!(t.want.values().all(|w| seen.insert((w.parent, key(&w.name)))));
                 }
                 break;
             }
-            for (id, name) in &all[0].rename {
+            // 木はサーバーの姿を借りているので、書き換える前に写す
+            let (rename, revive) = (all[0].rename.clone(), all[0].revive.clone());
+            for (id, name) in &rename {
                 if let Some(There::Live(l)) = s.get_mut(id) {
                     l.node.name = name.clone();
                 }
             }
-            if all[0].revive.contains(LOST) {
+            if revive.contains(LOST) {
                 s.insert(LOST.into(), There::Live(Box::new(live(node(Kind::Dir, "戻したもの", None), None))));
             }
         }
