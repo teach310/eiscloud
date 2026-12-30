@@ -145,6 +145,11 @@ fn button(text: &str, enabled: bool, action: Action) -> Row {
 /// `sent` は、答えを送った質問の番号。`folder` は、そろえるフォルダを開けるか
 pub fn view(status: Status, questions: &[Question], sent: &BTreeSet<u64>, folder: bool) -> View {
     let asking = questions.iter().any(|q| !sent.contains(&q.no));
+    // 答えを送った質問が残っている間は、次の見直しが終わっていない。前の様子が Synced でも、そろったとは言わない
+    let status = match status {
+        Status::Synced if !asking && !questions.is_empty() => Status::Checking,
+        other => other,
+    };
     let now = match status {
         Status::Stopped(reason) => format!("止まっています：{}", reason.text()),
         Status::Sending { left } => format!("送っています（残り {} 件）", grouped(left)),

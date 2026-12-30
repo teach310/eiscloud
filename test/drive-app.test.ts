@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
@@ -121,7 +122,8 @@ async function site(t: TestContext) {
   const programs: Program[] = [];
   t.after(async () => {
     for (const p of programs) await p.kill();
-    await kill(child, 'SIGKILL');
+    // 止めたままの試験がある。終わったものを kill すると、終わりを待ち続ける
+    if (child.exitCode === null && child.signalCode === null) await kill(child, 'SIGKILL');
     rmSync(dir, { recursive: true, force: true });
   });
   return {
@@ -450,6 +452,42 @@ test('送れていない変更があるときに違う人の番号を入れて�
   await two.begin(s.code());
   await synced([one, two]);
   assert.deepEqual(two.files(), changed);
+});
+
+test('違う人の登録が残っていたら、setup も run も何も通信しない', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.begin(s.code());
+  writeFileSync(one.path('a'), 'a');
+  await synced([one]);
+  await one.ok('quit');
+  await two.begin(cli(s.db, 'code', cli(s.db, 'person', 'add', 'two')));
+  await synced([two]);
+  await two.ok('quit');
+  // 外せなかった登録が残った形にする
+  const records = (pc: Pc): string => join(pc.base, 'data', 'cloud');
+  rmSync(records(one), { recursive: true });
+  cpSync(records(two), records(one), { recursive: true });
+
+  // サーバーの代わりに、つなぎに来た数だけを数える
+  const port = Number(new URL(s.url).port);
+  await s.stop();
+  let connections = 0;
+  const listener = createServer((socket) => {
+    connections++;
+    socket.destroy();
+  });
+  await once(listener.listen(port, '127.0.0.1'), 'listening');
+  t.after(() => void listener.close());
+
+  assert.match(await one.program.ask('setup', 'used'), /^error 別の人/);
+  assert.equal(connections, 0);
+  writeFileSync(one.path('b'), 'b');
+  await one.ok('run');
+  await one.shows('Stopped(Unregistered)');
+  await sleep(2000);
+  assert.equal(connections, 0);
+  await one.ok('quit');
 });
 
 test('通信の合図だけで、見直す前に「そろっています」を下げる', async (t) => {

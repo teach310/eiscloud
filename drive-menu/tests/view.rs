@@ -118,6 +118,18 @@ fn 答えを待つほうを優先し理由は行に出す() {
 }
 
 #[test]
+fn 答えを送った質問が残る間は_そろっていますと出さない() {
+    let q = question(1, Topic::DeletedHere, 12, 12, 10);
+    let v = view(Status::Synced, std::slice::from_ref(&q), &BTreeSet::from([1]), true);
+    assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Sending, "eisdrive：そろえています"));
+    assert_eq!(parts(&v.rows[0]).0, "そろえています");
+    // ほかに答えていない質問があれば、待っている
+    let other = question(2, Topic::DeletedThere, 3, 3, 3);
+    let v = view(Status::Synced, &[q, other], &BTreeSet::from([1]), true);
+    assert_eq!((v.picture, parts(&v.rows[0]).0), (Picture::Asking, "答えを待っています"));
+}
+
+#[test]
 fn 例がないとき_10より多いとき() {
     let none = asked(&Question { folder: None, ..question(1, Topic::DeletedHere, 3, 0, 0) });
     assert_eq!(texts(parts(&none.rows[1]).3), ["なくなった 3 件のうち、ファイルは 0 件", "-", "ほかの端末でも消す", "このパソコンに戻す"]);
@@ -184,13 +196,16 @@ fn 答えは1回だけ() {
     board.press(1, Answer::Restore);
     assert_eq!(board.answers(), []);
     board.press(2, Answer::Restore);
-    assert_eq!(board.view(true).picture, Picture::Synced);
+    assert_eq!(board.view(true).picture, Picture::Sending, "次の見直しまでは、そろったと言わない");
     assert_eq!(board.answers(), [(2, Answer::Restore)]);
     // 出し直しても、同じ番号は、答えを送ったまま
     board.show(&[&b]);
-    assert_eq!(board.view(true).picture, Picture::Synced);
+    assert_eq!(board.view(true).picture, Picture::Sending);
     board.press(2, Answer::Allow);
     assert_eq!(board.answers(), []);
+    // 見直しで質問が消えたら、そろっている
+    board.show(&[]);
+    assert_eq!(board.view(true).picture, Picture::Synced);
 }
 
 #[test]

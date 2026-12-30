@@ -56,6 +56,10 @@ impl Config {
         let mine = self.mine.iter().map(|g| (Area::Mine, g.clone()));
         mine.chain(self.family.iter().map(|g| (Area::Family, g.clone()))).collect()
     }
+    /// `person` の登録が、使い始めた人と違う。使い始める前と、登録がないときは false
+    fn other_person(&self, person: Option<&str>) -> bool {
+        person.is_some_and(|p| self.mine.as_deref().is_some_and(|mine| owner(mine) != p))
+    }
     /// そろえるフォルダ。見張る側も使う
     pub fn folders(&self) -> Vec<(Area, PathBuf)> {
         self.groups().iter().map(|&(area, _)| (area, self.folder.join(name(area)))).collect()
@@ -304,13 +308,17 @@ pub fn setup(request: &Request<'_>, connect: &Connector) -> Result<Config, Error
             write(&data, &config)?;
         }
         let fresh = cloud.person().is_none();
+        // 違う人の登録が残っていたら（外せなかった分）、何も通信しない
+        if config.other_person(cloud.person().as_deref()) {
+            return Err(Error::OtherPerson);
+        }
         if fresh || cloud.sync().await == Outcome::Unregistered {
             cloud.register(request.code, request.name).await?;
         }
         // 登録がなければ、番号の人で登録される。使い始めた人かは、毎回確認する
         if done.is_some() {
             // 同期の前に見る。違う人の登録では、何も送らず、受け取らない
-            if config.mine.as_deref().is_some_and(|mine| cloud.person().as_deref() != Some(owner(mine))) {
+            if config.other_person(cloud.person().as_deref()) {
                 if fresh {
                     withdraw(&cloud).await?;
                 }
@@ -335,6 +343,18 @@ pub fn setup(request: &Request<'_>, connect: &Connector) -> Result<Config, Error
     adopt(store, &config, done)?;
     write(&data, &config)?;
     Ok(config)
+}
+
+/// 通信の記録の登録が、使い始めた人と違うか。何も通信しない。同期を始める前に見る
+pub(crate) fn registered_to_other(config: &Config, data: &Path, connect: &Connector) -> Result<bool, Error> {
+    let (net, outside) = connect(&config.url)?;
+    let records = Rc::new(Records::open(&data.join("cloud"))?);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    LocalSet::new().block_on(&runtime, async {
+        let options = Options { keep_files: false, ..Options::default() };
+        let cloud = Cloud::open(records, net, outside, options).await?;
+        Ok(config.other_person(cloud.person().as_deref()))
+    })
 }
 
 /// いま作ったばかりの登録を外して、次の番号を使えるようにする。同期していないので、手元の記録には、登録のほかに何もない。
