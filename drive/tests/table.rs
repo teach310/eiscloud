@@ -195,6 +195,45 @@ fn without_a_record_nothing_is_removed() {
     assert_eq!(s.words(), "知る");
 }
 
+/// 引き継ぐのは1件につき1つだけ。同じ名前の2つ目は、新しい件
+#[test]
+fn an_item_is_taken_over_once() {
+    let mut s = Set::new();
+    s.server.insert("x".into(), There::Live(Box::new(live(node(Kind::File, "a.txt", None), blob(11)))));
+    for name in ["a.txt", "A.txt"] {
+        let e = s.entry(None, name, Sort::File, 11);
+        s.scan[e].hash = Some(hash(11));
+    }
+    let plan = s.plan();
+    assert!(matches!(&plan.acts[..], [Act::Know { id: a, .. }, Act::Put { id: b, .. }] if a == "x" && b == "new1"), "{plan:?}");
+}
+
+/// 3つがほとんど同じでも、することがある件
+#[test]
+fn small_differences_are_not_skipped() {
+    // 時刻も大きさも同じまま、中身だけが違う
+    let mut s = Set::new();
+    let e = s.synced("x", Kind::File, None, "a.txt", 11);
+    s.scan[e].hash = Some(hash(12));
+    assert_eq!(s.words(), "書く");
+
+    // 名前の字の組み立て方（NFC と NFD）だけが違う。控えの名前を直す
+    let mut s = Set::new();
+    let e = s.synced("x", Kind::File, None, "\u{304c}.txt", 11);
+    s.scan[e].name = Some("\u{304b}\u{3099}.txt".into());
+    let plan = s.plan();
+    assert!(matches!(&plan.acts[..], [Act::Know { row, .. }] if Some(&row.spot.name) == s.scan[e].name.as_ref()), "{plan:?}");
+
+    // 見た時刻が、ファイルの時刻に近すぎた。見た時刻を書き直す
+    let mut s = Set::new();
+    let e = s.synced("x", Kind::File, None, "a.txt", 11);
+    (s.scan[e].stat.ctime, s.scan[e].hash) = (NOW - 1000, Some(hash(11)));
+    let row = s.rows.get_mut("x").unwrap();
+    (row.spot.stat, row.spot.seen) = (s.scan[e].stat, NOW - 500);
+    let plan = s.plan();
+    assert!(matches!(&plan.acts[..], [Act::Know { row, .. }] if row.spot.seen == NOW), "{plan:?}");
+}
+
 /// 直した中身が、知らない端末の名前の変更で戻らない。名前は変わったほう、中身は新しいほう
 #[test]
 fn a_rename_does_not_bring_back_old_content() {
@@ -700,22 +739,26 @@ fn every_device_sees_the_same_shape() {
         for round in 0.. {
             assert!(round < 10, "落ち着かない: {seed}");
             let all = [Os::Mac, Os::Windows, Os::Linux].map(|os| tree::resolve(&s, |_| false, Place { os, root: 0, path: 4000 }));
-            let shape = |t: &tree::Tree| t.want.iter().map(|(id, w)| (id.clone(), (w.parent.clone(), w.not))).collect::<BTreeMap<_, _>>();
+            fn shape<'a>(t: &tree::Tree<'a>) -> BTreeMap<&'a str, (Option<&'a str>, Option<Why>)> {
+                t.want.iter().map(|(&id, w)| (id, (w.parent, w.not))).collect()
+            }
             assert!(all.iter().all(|t| shape(t) == shape(&all[0]) && t.rename == all[0].rename && t.revive == all[0].revive), "{seed}");
             if all[0].rename.is_empty() && all[0].revive.is_empty() {
                 // どの OS でも、同じ場所に同じ名前がない。どれも上までたどれる
                 for t in &all {
                     let mut seen = std::collections::HashSet::new();
-                    assert!(t.want.values().all(|w| seen.insert((w.parent.clone(), key(&w.name)))));
+                    assert!(t.want.values().all(|w| seen.insert((w.parent, key(&w.name)))));
                 }
                 break;
             }
-            for (id, name) in &all[0].rename {
+            // 木はサーバーの姿を借りているので、書き換える前に写す
+            let (rename, revive) = (all[0].rename.clone(), all[0].revive.clone());
+            for (id, name) in &rename {
                 if let Some(There::Live(l)) = s.get_mut(id) {
                     l.node.name = name.clone();
                 }
             }
-            if all[0].revive.contains(LOST) {
+            if revive.contains(LOST) {
                 s.insert(LOST.into(), There::Live(Box::new(live(node(Kind::Dir, "戻したもの", None), None))));
             }
         }
