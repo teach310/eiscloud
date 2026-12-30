@@ -31,5 +31,6 @@
 - `drive-desktop/` を変える前に、`docs/eisdrive.md` の「アプリ（Mac）」を読む。変えたら、Mac で `cargo clippy` と `cargo test -p eisdrive-desktop` を回す（Mac の部分は CI ではビルドされない）
 - IndexedDB のトランザクションの中で、ほかのもの（fetch など）を await しない
 - `deploy/` の見本に、家の情報（アドレス、機器名、起こし方、通知の送り先）を書かない。手順を変えたら、`test/install.sh`（CI だけで動く）も合わせる
-- 出す前に `npm run typecheck`、`npm run check`、変えた所の試験。`npm test` は CI に任せる。ビルドとテストの並列は2まで
-- マージの前に、長い試験を1回（`docs/testing.md`）
+- 出す前に `npm run typecheck`、`npm run check`、変えた所の試験。`npm test` は PR の CI に任せ、通ってからマージする
+- マージする版で、長い試験を1回（`docs/testing.md`）
+- ビルドとテストの並列は2まで（長い試験も同じ）
