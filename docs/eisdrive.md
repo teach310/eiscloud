@@ -529,7 +529,7 @@ cargo run -p eisdrive-menu --example show -- two --seconds 30   # synced、sendi
 
 **手元の記録の控え**（`pace::Rest`）
 
-何もしていない間のメモリのために、見直しのあと 10 秒何もなければ、手元の記録の2つの接続（`drive-store/` と `client/`）の SQLite のページの控え（`PRAGMA shrink_memory`）と、準備した SQL 文（`flush_prepared_statement_cache`）を捨てる。控えの上限は変えない。準備した SQL 文は、次に使うときに準備し直す。使っている途中の文は控えに入っていないので、捨てる対象にならない。
+何もしていない間のメモリのために、見直しのあと 10 秒何もなければ、手元の記録の2つの接続（`drive-store/` と `client/`）の SQLite のページの控え（`PRAGMA shrink_memory`）と、準備した SQL 文（`flush_prepared_statement_cache`）を捨てる。控えの上限は変えない（`drive-store/` は 256KB、`client/` は 2MB）。準備した SQL 文は、次に使うときに準備し直す。使っている途中の文は控えに入っていないので、捨てる対象にならない。
 
 - 捨てるのは、何もしなかった見直しのあとで、送っている途中でも、確認の途中でもないとき。「つながりません」などで止まっていても捨てる
 - 送っている途中かは、見せる様子ではなく材料で決める（`status::sending`）。送れていない変更があり、登録が外れておらず、つながらなくもなく、置き場がいっぱいでもないとき。片方のフォルダが止まっていても、もう片方の変更を送っている間は捨てない

@@ -181,6 +181,27 @@ fn scan_lists_without_following_links() {
     assert_eq!(disk.hash(path("d/a.txt")).unwrap(), Some((hash("a"), a.stat)));
 }
 
+/// 鍵のファイルは一覧の並びから探すので、多くのファイルが混じっても、全部見つかる
+#[test]
+fn scan_finds_every_lock_file() {
+    let world = World::new();
+    for i in 0..40 {
+        world.put(&format!("d/{i}.txt"), "a");
+        world.put(&format!("d/資料{i}.txt"), "a");
+    }
+    for i in (0..40).step_by(2) {
+        world.put(&format!("d/~${i}.txt"), "lock");
+        world.put(&format!("d/.~lock.資料{i}.txt#"), "lock");
+    }
+    let scan = world.disk().scan().unwrap();
+    for i in 0..40 {
+        for name in [format!("{i}.txt"), format!("資料{i}.txt")] {
+            let entry = scan.iter().find(|e| e.name.as_deref() == Some(&name)).unwrap();
+            assert_eq!(entry.locked, i % 2 == 0, "{name}");
+        }
+    }
+}
+
 #[test]
 fn a_folder_that_cannot_be_read_is_not_trashed() {
     let world = World::new();
