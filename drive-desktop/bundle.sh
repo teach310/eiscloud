@@ -29,6 +29,24 @@ new=$target/Eisdrive.app.new
 rm -rf "$new"
 mkdir -p "$new/Contents/MacOS"
 cp "$binary" "$new/Contents/MacOS/eisdrive"
+
+# アイコン。元の絵（drive-desktop/icon.png）を、大きさごとに縮めて1つにまとめる
+mkdir "$new/Contents/Resources"
+iconset=$target/Eisdrive.iconset
+rm -rf "$iconset"
+mkdir "$iconset"
+for size in 16 32 128 256 512; do
+	for scale in 1 2; do
+		suffix=
+		[ $scale = 1 ] || suffix=@2x
+		out=$iconset/icon_${size}x$size$suffix.png
+		sips -z $((size * scale)) $((size * scale)) drive-desktop/icon.png --out "$out" >/dev/null
+		# sips は、失敗しても 0 で終わることがある
+		[ -s "$out" ] || { echo "アイコンを作れません: $out" >&2; exit 1; }
+	done
+done
+iconutil -c icns -o "$new/Contents/Resources/Eisdrive.icns" "$iconset"
+rm -rf "$iconset"
 # バンドル ID は、drive-desktop/src/login.rs の LABEL と同じ
 cat >"$new/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -43,6 +61,8 @@ cat >"$new/Contents/Info.plist" <<PLIST
 	<string>Eisdrive</string>
 	<key>CFBundleExecutable</key>
 	<string>eisdrive</string>
+	<key>CFBundleIconFile</key>
+	<string>Eisdrive</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

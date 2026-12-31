@@ -593,7 +593,9 @@ cargo run -p eisdrive-menu --example show -- two --seconds 30   # synced、sendi
 
 ## アプリ（Mac）
 
-`drive-desktop/`。アプリの名前は Eisdrive。実行ファイルとコマンド、crate、バンドル ID、データのフォルダは、小文字の `eisdrive`。Mac だけの所は `mac.rs` に分ける。Linux でもビルドできるが、`run` は「Mac だけ」と返す。設定の窓、アイコンの絵、公証と配布は **まだ**（使い始めは、ターミナルで `setup`）。
+`drive-desktop/`。アプリの名前は Eisdrive。実行ファイルとコマンド、crate、バンドル ID、データのフォルダは、小文字の `eisdrive`。Mac だけの所は `mac.rs` に分ける。Linux でもビルドできるが、`run` は「Mac だけ」と返す。設定の窓、公証と配布は **まだ**（使い始めは、ターミナルで `setup`）。
+
+`.app` のアイコンの元の絵は `drive-desktop/icon.png`（1024×1024。`bundle.sh` が、各サイズの `.icns` を作る）。メニューバーの小さい絵は、これとは別。
 
 ```sh
 drive-desktop/bundle.sh   # target/Eisdrive.app を作る
