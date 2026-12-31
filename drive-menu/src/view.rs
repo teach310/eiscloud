@@ -183,13 +183,13 @@ pub fn view(status: Status, questions: &[Question], sent: &BTreeSet<u64>, folder
         Status::Sending { .. } | Status::Checking => Picture::Sending,
         Status::Unsent { .. } | Status::Stopped(_) => Picture::Stopped,
     };
-    let tooltip = if asking { "eisdrive：答えを待っています".into() } else { format!("eisdrive：{now}") };
+    let tooltip = if asking { "Eisdrive：答えを待っています".into() } else { format!("Eisdrive：{now}") };
 
     let mut rows = vec![note(now)];
     rows.extend(questions.iter().map(|q| question(q, sent.contains(&q.no))));
     rows.push(Row::Separator);
     rows.push(button("フォルダを開く", folder, Action::OpenFolder));
-    rows.push(button("eisdrive を終了", true, Action::Quit));
+    rows.push(button("Eisdrive を終了", true, Action::Quit));
     View { rows, picture, tooltip }
 }
 

@@ -28,7 +28,7 @@ const NOT_SET_UP: &str = "使い始めていません。先に `eisdrive setup` 
 /// 動かせなかった理由
 enum Failed {
     NotSetUp,
-    /// ほかの eisdrive が、このデータのフォルダを使っている
+    /// ほかの Eisdrive が、このデータのフォルダを使っている
     Busy,
     Other(String),
 }
@@ -37,7 +37,7 @@ impl Failed {
     fn message(self) -> String {
         match self {
             Failed::NotSetUp => NOT_SET_UP.into(),
-            Failed::Busy => "このデータのフォルダを、ほかの eisdrive が使っています。そちらを終えてから、呼んでください".into(),
+            Failed::Busy => "このデータのフォルダを、ほかの Eisdrive が使っています。そちらを終えてから、呼んでください".into(),
             Failed::Other(message) => message,
         }
     }
@@ -205,7 +205,7 @@ pub fn open(home: Option<&Path>) -> Result<(), String> {
         Err(e @ Failed::Busy) => Err(e.message()),
         Err(Failed::NotSetUp) => {
             tell(
-                "まだ使い始めていません。ターミナルで、下のコマンドの < > を書き換えて実行してから、もう一度 eisdrive を開いてください。登録番号は、実行したあとに聞かれます。",
+                "まだ使い始めていません。ターミナルで、下のコマンドの < > を書き換えて実行してから、もう一度 Eisdrive を開いてください。登録番号は、実行したあとに聞かれます。",
                 Some(&setup_command(std::env::current_exe().ok().as_deref())),
             );
             Err(NOT_SET_UP.into())
@@ -228,9 +228,9 @@ fn setup_command(exe: Option<&Path>) -> String {
 fn tell(message: &str, copy: Option<&str>) {
     let dialog = match copy {
         Some(_) => {
-            r#"display dialog (item 1 of argv) default answer (item 2 of argv) with title "eisdrive" buttons {"OK"} default button 1"#
+            r#"display dialog (item 1 of argv) default answer (item 2 of argv) with title "Eisdrive" buttons {"OK"} default button 1"#
         }
-        None => r#"display dialog (item 1 of argv) with title "eisdrive" buttons {"OK"} default button 1"#,
+        None => r#"display dialog (item 1 of argv) with title "Eisdrive" buttons {"OK"} default button 1"#,
     };
     let mut command = Command::new("/usr/bin/osascript");
     command.args(["-e", "on run argv", "-e", "activate", "-e", dialog, "-e", "end run", message]);
@@ -250,7 +250,7 @@ fn serve(data: PathBuf, home: Option<&Path>) -> Result<(), Failed> {
     // 終わるまで持つ
     let _lock = lock(&data).map_err(unreadable)?.ok_or(Failed::Busy)?;
     let config = Config::load(&data)
-        .map_err(|e| Failed::Other(format!("設定を読めません（{e}）。新しい版の eisdrive か確認してください")))?
+        .map_err(|e| Failed::Other(format!("設定を読めません（{e}）。新しい版の Eisdrive か確認してください")))?
         .ok_or(Failed::NotSetUp)?;
     start(&config, &data, login(&data, home)).map_err(|e| Failed::Other(format!("始められません（{e}）")))
 }

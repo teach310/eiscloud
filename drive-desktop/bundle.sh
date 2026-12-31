@@ -1,6 +1,6 @@
 #!/bin/sh
-# eisdrive.app を作る。作った Mac だけで使う形（ad-hoc の署名）。公証も配布もしない。
-# できる場所は target/eisdrive.app（CARGO_TARGET_DIR があれば、その中）。
+# Eisdrive.app を作る。作った Mac だけで使う形（ad-hoc の署名）。公証も配布もしない。
+# できる場所は target/Eisdrive.app（CARGO_TARGET_DIR があれば、その中）。
 set -eu
 
 [ "$(uname)" = Darwin ] || { echo "Mac で実行してください" >&2; exit 1; }
@@ -17,7 +17,7 @@ if strings "$binary" | grep -qF "$HOME/"; then
 	exit 1
 fi
 
-new=$target/eisdrive.app.new
+new=$target/Eisdrive.app.new
 rm -rf "$new"
 mkdir -p "$new/Contents/MacOS"
 cp "$binary" "$new/Contents/MacOS/eisdrive"
@@ -30,7 +30,9 @@ cat >"$new/Contents/Info.plist" <<PLIST
 	<key>CFBundleIdentifier</key>
 	<string>local.eisdrive</string>
 	<key>CFBundleName</key>
-	<string>eisdrive</string>
+	<string>Eisdrive</string>
+	<key>CFBundleDisplayName</key>
+	<string>Eisdrive</string>
 	<key>CFBundleExecutable</key>
 	<string>eisdrive</string>
 	<key>CFBundlePackageType</key>
@@ -48,6 +50,6 @@ plutil -lint -s "$new/Contents/Info.plist"
 codesign --force --sign - "$new"
 codesign --verify --strict "$new"
 
-rm -rf "$target/eisdrive.app"
-mv "$new" "$target/eisdrive.app"
-echo "作りました: $target/eisdrive.app"
+rm -rf "$target/Eisdrive.app"
+mv "$new" "$target/Eisdrive.app"
+echo "作りました: $target/Eisdrive.app"
