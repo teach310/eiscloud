@@ -346,11 +346,8 @@ fn near_names_reach_only_live_items_in_the_same_folder() {
         let mut s = Set::new();
         for (id, name) in [("x", "A.txt"), ("y", "a (2).txt")] {
             let item = node(Kind::File, name, None);
-            let there = if id == gone {
-                There::Gone(None)
-            } else {
-                There::Live(Box::new(live(item, blob(if id == "x" { 12 } else { 11 }))))
-            };
+            let there =
+                if id == gone { There::Gone(None) } else { There::Live(Box::new(live(item, blob(if id == "x" { 12 } else { 11 })))) };
             s.server.insert(id.into(), there);
         }
         let e = s.entry(None, "a.txt", Sort::File, 11);

@@ -525,10 +525,11 @@ impl<'a> Maker<'a, '_> {
                     let others = |other: &str| other != normal(name) && mine.contains(other);
                     let kept = !matches!(near, Near::Name)
                         && (others(&normal(&self.tree.want[id].name)) || self.live(id).is_some_and(|l| others(&l.node.name)));
-                    !kept && self.live(id).is_some_and(|l| match &l.blob {
-                        None => dir && l.node.kind == Kind::Dir,
-                        Some(blob) => !dir && hash == Some(blob.hash),
-                    })
+                    !kept
+                        && self.live(id).is_some_and(|l| match &l.blob {
+                            None => dir && l.node.kind == Kind::Dir,
+                            Some(blob) => !dir && hash == Some(blob.hash),
+                        })
                 });
                 let Some(id) = found else { continue };
                 open.taken.insert(id);
