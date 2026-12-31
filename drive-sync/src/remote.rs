@@ -35,8 +35,9 @@ pub trait Remote {
     /// 書き切った写しを渡して、ファイルの ID をもらう。渡すと、写しは相手のものになる
     fn upload(&mut self, area: Area, copy: &Path, hash: Hash, size: u64) -> io::Result<String>;
     /// いまの版が `ver` と同じときだけ、送信待ちに入れる（None は、件がないか、消えているとき）。違えば false。
-    /// `file` は、この版が使うファイルの ID
-    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&str>, ver: Option<&str>) -> io::Result<bool>;
+    /// `file` は、この版が使うファイル。ハッシュと大きさも、呼ぶ側が知っている正しいものを渡す
+    /// （相手は、手元の記録から引けないことがある）
+    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&Blob>, ver: Option<&str>) -> io::Result<bool>;
     /// いまの版が `ver` と同じときだけ、削除を送信待ちに入れる。`mark` は、削除の番号にする。違えば false
     fn delete(&mut self, area: Area, id: &str, ver: &str, mark: &str) -> io::Result<bool>;
     /// 中身を手元の一時ファイルにする。待たない

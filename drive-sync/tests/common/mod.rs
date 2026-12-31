@@ -359,7 +359,7 @@ impl Remote for Port {
             Ok(id)
         })
     }
-    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&str>, ver: Option<&str>) -> io::Result<bool> {
+    fn put(&mut self, area: Area, id: &str, data: &str, file: Option<&Blob>, ver: Option<&str>) -> io::Result<bool> {
         step(&self.control, "put", None, false, || {
             let mut nets = self.nets.borrow_mut();
             let net = &mut nets[index(area)];
@@ -368,9 +368,10 @@ impl Remote for Port {
                 return Ok(false);
             }
             let cloud = &mut self.cloud.borrow_mut()[index(area)];
-            let blob = file.map(|file| {
-                let bytes = &cloud.files[file];
-                Blob { file: file.into(), hash: hash(bytes), size: bytes.len() as u64 }
+            let blob = file.map(|blob| {
+                let bytes = &cloud.files[&blob.file];
+                assert_eq!((blob.hash, blob.size), (hash(bytes), bytes.len() as u64), "渡されたハッシュや大きさが違う");
+                blob.clone()
             });
             cloud.uid += 1;
             let stamp = real_now().max(current.as_ref().map_or(0, |v| v.stamp + 1));

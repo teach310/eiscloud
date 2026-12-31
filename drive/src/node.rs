@@ -37,7 +37,15 @@ pub struct Node {
 
 /// 中身の印。ハッシュの先頭
 pub fn mark(hash: &Hash) -> String {
-    hash[..4].iter().map(|b| format!("{b:02x}")).collect()
+    hex(&hash[..4])
+}
+
+/// 2桁ずつの16進数
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let digit = |n: u8| char::from(b"0123456789abcdef"[usize::from(n)]);
+    let mut out = String::with_capacity(bytes.len() * 2);
+    out.extend(bytes.iter().flat_map(|&b| [digit(b >> 4), digit(b & 15)]));
+    out
 }
 
 /// 知らない版か、壊れていれば None
@@ -47,7 +55,7 @@ pub fn read(data: &str) -> Option<Node> {
         return None;
     }
     let text = |key| Some(o.get(key)?.string()?.into_owned());
-    let kind = match text("k")?.as_str() {
+    let kind = match o.get("k")?.string()?.as_ref() {
         "d" => Kind::Dir,
         "f" => Kind::File,
         _ => return None,

@@ -25,6 +25,13 @@ use crate::fetch::Fetches;
 use crate::held::Waits;
 use crate::{Config, Connect};
 
+/// ファイルの ID ごとの、ハッシュと大きさ
+type Known = HashMap<String, (Hash, u64)>;
+
+fn slot(area: Area) -> usize {
+    usize::from(area == Area::Family)
+}
+
 pub(crate) type Job = Box<dyn FnOnce(Rc<Work>) -> Pin<Box<dyn Future<Output = ()>>> + Send>;
 
 /// 送るものを足している間は、この間だけ静かになるまで待ってから送る。長くても [`GATHER_MOST_MS`]
@@ -45,8 +52,9 @@ pub(crate) struct Work {
     pub wake: Notify,
     send: Notify,
     spool: RefCell<Option<PathBuf>>,
-    /// ファイルの ID ごとの、ハッシュと大きさ。同じ中身を使い回した、まだ送っていない件は、通信の部品では分からないことがある
-    files: RefCell<HashMap<String, (Hash, u64)>>,
+    /// まだ送っていない件が使うファイルの、ハッシュと大きさ。同じ中身を使い回した件は、元の件が変わると、
+    /// 通信の部品では分からなくなる。まとまりごとに分ける（[`slot`]）
+    files: RefCell<[Known; 2]>,
     pub fetches: Fetches,
     pub waits: Waits,
 }
@@ -227,17 +235,30 @@ impl Work {
         let mut server = Server::new();
         // ハッシュがまだ分からない件は、全部を読んでから決める
         let mut later = Vec::new();
+        // まだ送っていない件が使うファイル。覚えたままにする
+        let mut keep = HashSet::new();
         self.cloud
-            .each_item(group, |item| match self.blob(&item) {
-                Ok(blob) => drop(server.insert(item.id.clone(), there(item, blob))),
-                Err(()) => later.push(item),
+            .each_item(group, |item| {
+                if item.pending {
+                    keep.extend(item.files.iter().map(|f| f.id.clone()));
+                }
+                match self.blob(area, &item) {
+                    Ok(blob) => {
+                        let (id, there) = there(item, blob);
+                        server.insert(id, there);
+                    }
+                    Err(()) => later.push(item),
+                }
             })
             .map_err(|e| failed(e.0))?;
         for item in later {
-            let id = item.id.clone();
-            let there = match self.blob(&item) {
+            // 一覧を読んでいる間は、ほかの読み出しができないので、ここで引く
+            if let [file] = item.files.as_slice() {
+                self.recall(area, group, &file.id)?;
+            }
+            let (id, there) = match self.blob(area, &item) {
                 Ok(blob) => there(item, blob),
-                Err(()) => There::Strange,
+                Err(()) => (item.id, There::Strange),
             };
             server.insert(id, there);
         }
@@ -249,11 +270,20 @@ impl Work {
         for id in self.held_ids(group)? {
             server.insert(id, There::Strange);
         }
-        Ok(whole.then_some(server))
+        // 途中までの一覧にないものは、送り終えたとは限らない
+        if whole {
+            let files = &mut self.files.borrow_mut()[slot(area)];
+            files.retain(|id, _| keep.contains(id));
+            if files.capacity() > files.len() * 4 + 64 {
+                files.shrink_to_fit();
+            }
+        }
+        // 1件ずつ順に足すと節が半分しか埋まらないので、まとめて作り直す
+        Ok(whole.then(|| server.into_iter().collect()))
     }
 
     /// Err は、形が分からない
-    fn blob(&self, item: &ItemView) -> Result<Option<Blob>, ()> {
+    fn blob(&self, area: Area, item: &ItemView) -> Result<Option<Blob>, ()> {
         let file = match item.files.as_slice() {
             [] => return Ok(None),
             [file] => file,
@@ -262,12 +292,31 @@ impl Work {
         let known = file.hash.as_deref().and_then(parse).zip(file.size.and_then(|s| u64::try_from(s).ok()));
         let (hash, size) = match known {
             Some(known) => {
-                self.files.borrow_mut().insert(file.id.clone(), known);
+                if item.pending {
+                    self.remember(area, &file.id, known);
+                }
                 known
             }
-            None => *self.files.borrow().get(&file.id).ok_or(())?,
+            None => *self.files.borrow()[slot(area)].get(&file.id).ok_or(())?,
         };
         Ok(Some(Blob { file: file.id.clone(), hash, size }))
+    }
+
+    fn remember(&self, area: Area, file: &str, known: (Hash, u64)) {
+        let files = &mut self.files.borrow_mut()[slot(area)];
+        // 見直しのたびにほぼ同じなので、変わったときだけ ID を写す
+        if files.get(file) != Some(&known) {
+            files.insert(file.into(), known);
+        }
+    }
+
+    /// 手元の記録にハッシュがあれば、覚える
+    fn recall(&self, area: Area, group: &str, file: &str) -> io::Result<()> {
+        let found = self.cloud.file_info(group, file).map_err(|e| failed(e.0))?;
+        if let Some(known) = found.and_then(|(size, hash)| parse(&hash).zip(u64::try_from(size).ok())) {
+            self.remember(area, file, known);
+        }
+        Ok(())
     }
 
     pub fn version(&self, area: Area, id: &str) -> io::Result<Option<String>> {
@@ -281,12 +330,12 @@ impl Work {
         })
     }
 
-    pub async fn put(&self, area: Area, id: &str, data: &str, file: Option<String>, ver: Option<&str>) -> io::Result<bool> {
+    pub async fn put(&self, area: Area, id: &str, data: &str, file: Option<Blob>, ver: Option<&str>) -> io::Result<bool> {
         let group = self.group(area)?;
         if !self.ready(group)? || self.held_ids(group)?.contains(id) {
             return Ok(false);
         }
-        let files: Vec<String> = file.into_iter().collect();
+        let files: Vec<String> = file.iter().map(|b| b.file.clone()).collect();
         // まだ送っていないファイルを使う件は、送り終えるまで同期に載らないので、送る側に頼む。そちらが、送ったあとに同期する。
         // 名前の変更などは、大きいファイルを送っている間も待たせないように、すぐ同期する
         let mut unsent = false;
@@ -295,7 +344,12 @@ impl Work {
         }
         let next = if unsent { &self.send } else { &self.wake };
         let wrote = self.cloud.write(|w| drop(w.put_if(group, id, data, &files, ver))).await;
-        self.wrote(wrote, next)
+        let done = self.wrote(wrote, next)?;
+        // この件は、次に一覧を読むまでに、同じファイルの元の件がなくなっていることがある
+        if let Some(b) = file.filter(|_| done) {
+            self.remember(area, &b.file, (b.hash, b.size));
+        }
+        Ok(done)
     }
 
     pub async fn delete(&self, area: Area, id: &str, ver: &str, mark: &str) -> io::Result<bool> {
@@ -349,14 +403,13 @@ impl Work {
         if added.hash != hex(&hash) || added.size != size {
             return Err(failed(Code::Changed));
         }
-        self.files.borrow_mut().insert(added.id.clone(), (hash, size));
         Ok(added.id)
     }
 }
 
-fn there(item: ItemView, blob: Option<Blob>) -> There {
+fn there(item: ItemView, blob: Option<Blob>) -> (String, There) {
     let missing = item.files.iter().any(|f| f.missing);
-    There::live(&item.data, blob, missing, item.ver, item.pending)
+    (item.id, There::live(&item.data, blob, missing, item.ver, item.pending))
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {

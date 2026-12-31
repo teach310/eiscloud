@@ -7,6 +7,7 @@ use std::path::Path;
 use eisdrive::gate::{self, Gate, Health, Question};
 use eisdrive::plan::{self, Act, Input, Moving, Plan, Settings};
 use eisdrive::ports::{Ask, Bin, Disk};
+use eisdrive::seen::find;
 use eisdrive::state::{Rows, Scan, Server, Sort, Stat};
 use eisdrive::{Hash, Id};
 use eisdrive_disk::local::OWN;
@@ -296,12 +297,22 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 Err(Halt::Round(stop)) => return Err(stop),
             });
         }
-        let moving: Vec<Option<Moving>> = views.iter().map(|v| v.as_ref().map(|v| Moving::of(&v.rows, &v.scan))).collect();
+        // 見分けは、まとまりごとに1回だけ。`Moving` と計画の両方で使う
+        let mut seens: Vec<_> = views.iter().map(|v| v.as_ref().map(|v| find(&v.rows, &v.scan))).collect();
+        // `Moving` は、もう片方の計画が使う。まとまりが1つなら作らない
+        let moving: Vec<Option<Moving>> = views
+            .iter()
+            .zip(&seens)
+            .map(|(v, seen)| match (v, seen) {
+                (Some(v), Some(seen)) if count > 1 => Some(Moving::from_seen(seen, &v.rows, &v.scan)),
+                _ => None,
+            })
+            .collect();
         let empty = Moving::default();
 
         let mut plans: Vec<Option<(Plan, Server)>> = Vec::new();
         for i in 0..count {
-            let Some(view) = &views[i] else {
+            let (Some(view), Some(seen)) = (&views[i], seens[i].take()) else {
                 plans.push(None);
                 continue;
             };
@@ -325,7 +336,7 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
             let input =
                 Input { now, settings: &self.folders[i].settings, rows: &view.rows, scan: &view.scan, server: &server, moving: other };
             let random = &mut self.random;
-            let mut plan = plan::plan(&input, &mut gate, &mut || hex(random()));
+            let mut plan = plan::plan_seen(&input, seen, &mut gate, &mut || hex(random()));
             space.apply(&Change { gate: Some(&gate), ..Change::default() }).map_err(|_| Stop::Records)?;
             // 移した先が分からないので、消さない
             if blind {
