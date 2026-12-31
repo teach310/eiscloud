@@ -198,3 +198,23 @@ fn month_day(days: i64) -> (i64, i64) {
     let shifted = (5 * of_year + 2) / 153;
     (if shifted < 10 { shifted + 3 } else { shifted - 9 }, of_year - (153 * shifted + 2) / 5 + 1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::FOLD;
+
+    /// `build.rs` が作った表は、`names/fold.txt` の行と、数も中身も同じ
+    #[test]
+    fn fold_table_matches_the_file() {
+        let hex = |s: &str| char::from_u32(u32::from_str_radix(s, 16).unwrap()).unwrap();
+        let lines: Vec<&str> = include_str!("../names/fold.txt").lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        assert_eq!(FOLD.len(), lines.len());
+        for line in lines {
+            let mut all = line.split(' ').map(hex);
+            let from = all.next().unwrap();
+            let at = FOLD.binary_search_by_key(&from, |row| row.0).unwrap_or_else(|_| panic!("表にない行：{line}"));
+            let to: Vec<char> = FOLD[at].1.iter().copied().take_while(|&c| c != '\0').collect();
+            assert_eq!(to, all.collect::<Vec<_>>(), "{line}");
+        }
+    }
+}

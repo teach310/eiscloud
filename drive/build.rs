@@ -5,20 +5,27 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=names/fold.txt");
     let text = std::fs::read_to_string("names/fold.txt").expect("names/fold.txt が読めない");
-    let hex = |s: &str| char::from_u32(u32::from_str_radix(s, 16).expect("16進でない")).expect("文字でない");
     let mut rows: Vec<(char, [char; 3])> = text
         .lines()
-        .filter(|l| !l.starts_with('#'))
-        .map(|line| {
+        .enumerate()
+        .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
+        .map(|(at, line)| {
+            let no = at + 1;
+            let hex = |s: &str| {
+                u32::from_str_radix(s, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .unwrap_or_else(|| panic!("names/fold.txt の {no} 行目：文字の番号（16進）でない"))
+            };
             let mut all = line.split(' ').map(hex);
-            let from = all.next().expect("左の文字がない");
+            let from = all.next().expect("split は1つ以上返す");
             let mut to = ['\0'; 3];
-            // 3字を超える行は、ここで止まる
             for (i, c) in all.enumerate() {
-                assert!(c != '\0', "右に NUL は置けない（余りの印）");
+                assert!(i < to.len(), "names/fold.txt の {no} 行目：右の文字が多すぎる");
+                assert!(c != '\0', "names/fold.txt の {no} 行目：右に NUL は置けない（余りの印）");
                 to[i] = c;
             }
-            assert!(to[0] != '\0', "右の文字がない");
+            assert!(to[0] != '\0', "names/fold.txt の {no} 行目：右の文字がない");
             (from, to)
         })
         .collect();
