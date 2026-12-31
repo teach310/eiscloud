@@ -1,6 +1,6 @@
 //! Mac のメニューバー。画面を変えるのは、主スレッドだけ。ほかのスレッドは [`Handle`] で様子と質問を渡す。
 
-use crate::{Action, Board, Picture, Row, Status, View, icon};
+use crate::{Action, Board, Picture, Row, Status, View, icon, same_items};
 use eisdrive::gate::{Answer, Question};
 use eisdrive::ports::Ask;
 use std::error::Error;
@@ -154,6 +154,8 @@ impl App {
         TrayIconEvent::set_event_handler(Some(move |event| {
             if let TrayIconEvent::Click { button_state: MouseButtonState::Down, .. } = event {
                 shared.clicked.store(true, SeqCst);
+                // 印は外で替わることがあるので、開くたびに読み直す
+                shared.wake();
             }
         }));
         let mut resident = Resident { shared: self.shared, folder: self.folder, screen: None, failed: None };
@@ -278,14 +280,16 @@ impl Screen {
             self.tray.set_tooltip(Some(&view.tooltip))?;
         }
         if view.rows != self.view.rows {
-            match (&view.rows[..], &self.view.rows[..]) {
-                // 残りの数のように、様子の行だけが替わったときは、作り直さない。開いているメニューの中でも替わる
-                ([Row::Line { text, .. }, rest @ ..], [_, old @ ..]) if rest == old => self.first.set_text(plain(text)),
-                _ => {
-                    let Built { menu, first, check } = build(&view.rows)?;
-                    self.tray.set_menu(Some(Box::new(menu.clone())));
-                    (self.menu, self.first, self.check) = (menu, first, check);
+            // 残りの数やチェックの印だけが替わったときは、作り直さない。開いているメニューの中でも替わる
+            if same_items(&self.view.rows, &view.rows) {
+                if let Some(Row::Line { text, .. }) = view.rows.first() {
+                    self.first.set_text(plain(text));
                 }
+                // 印は、呼んだ側が合わせる
+            } else {
+                let Built { menu, first, check } = build(&view.rows)?;
+                self.tray.set_menu(Some(Box::new(menu.clone())));
+                (self.menu, self.first, self.check) = (menu, first, check);
             }
         }
         self.view = view;

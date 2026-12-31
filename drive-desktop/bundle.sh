@@ -8,14 +8,22 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 target=${CARGO_TARGET_DIR:-target}
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' drive-desktop/Cargo.toml)
+[ -n "$version" ] || { echo "drive-desktop/Cargo.toml から版が読めません" >&2; exit 1; }
 
 # 実行ファイルに、本人のホームの道を残さない
 CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~" cargo build --release --locked -p eisdrive-desktop
 binary=$target/release/eisdrive
-if strings "$binary" | grep -qF "$HOME/"; then
-	echo "実行ファイルに、ホームの道が残っています" >&2
-	exit 1
-fi
+# パイプでつなぐと strings の失敗が隠れるので、いったん書き出す
+list=$target/eisdrive.strings
+strings "$binary" >"$list" || { rm -f "$list"; echo "strings が失敗したので、ホームの道を確認できません" >&2; exit 1; }
+found=0
+grep -qF "$HOME/" "$list" || found=$?
+rm -f "$list"
+case $found in
+0) echo "実行ファイルに、ホームの道が残っています" >&2; exit 1 ;;
+1) ;;
+*) echo "ホームの道を確認できません" >&2; exit 1 ;;
+esac
 
 new=$target/Eisdrive.app.new
 rm -rf "$new"

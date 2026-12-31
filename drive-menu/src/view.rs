@@ -153,6 +153,19 @@ impl View {
     }
 }
 
+/// メニューを作り直さず、いまの項目のまま直せるか。違ってよいのは、いちばん上の行の文字と、チェックの印だけ。
+/// 作り直すと、開いているメニューには届かない
+pub fn same_items(old: &[Row], new: &[Row]) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new).enumerate().all(|(i, pair)| match pair {
+            (Row::Line { enabled, action, children, .. }, Row::Line { enabled: e, action: a, children: c, .. }) if i == 0 => {
+                (enabled, action, children) == (e, a, c)
+            }
+            (Row::Check { text, action, .. }, Row::Check { text: t, action: a, .. }) => (text, action) == (t, a),
+            (old, new) => old == new,
+        })
+}
+
 fn note(text: impl Into<String>) -> Row {
     Row::Line { text: text.into(), enabled: false, action: None, children: Vec::new() }
 }

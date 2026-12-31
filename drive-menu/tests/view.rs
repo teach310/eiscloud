@@ -1,5 +1,5 @@
 use eisdrive::gate::{Answer, Health, Question, Topic};
-use eisdrive_menu::{Action, Board, Picture, Reason, Row, Status, View, icon, view};
+use eisdrive_menu::{Action, Board, Picture, Reason, Row, Status, View, icon, same_items, view};
 use std::collections::BTreeSet;
 
 const REASONS: [(Reason, &str); 7] = [
@@ -287,4 +287,20 @@ fn ログイン時に開くは_終了の前に足す() {
         assert_eq!(v.rows[3], Row::Check { text: "ログイン時に開く".into(), checked: on, action: Action::ToggleLogin });
     }
     assert_eq!(Action::parse(&Action::ToggleLogin.id()), Some(Action::ToggleLogin));
+}
+
+#[test]
+fn 様子の行と印だけなら_作り直さない() {
+    let rows = |status, on| plain(status).with_login(on).rows;
+    let synced = rows(Status::Synced, false);
+    for other in [rows(Status::Synced, true), rows(Status::Checking, false), rows(Status::Checking, true)] {
+        assert!(same_items(&synced, &other), "{other:?}");
+    }
+    // 項目の数、質問、押せるかが替われば、作り直す
+    let asking = asked(&question(1, Topic::DeletedHere, 2, 2, 2)).with_login(false).rows;
+    for other in [plain(Status::Synced).rows, asking.clone(), view(Status::Synced, &[], &BTreeSet::new(), false).with_login(false).rows] {
+        assert!(!same_items(&synced, &other), "{other:?}");
+    }
+    let answered = view(Status::Synced, &[question(1, Topic::DeletedHere, 2, 2, 2)], &BTreeSet::from([1]), true);
+    assert!(!same_items(&asking, &answered.with_login(false).rows));
 }

@@ -43,6 +43,8 @@ impl Login {
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
+	<key>AssociatedBundleIdentifiers</key>
+	<string>{LABEL}</string>
 </dict>
 </plist>
 "#
@@ -62,7 +64,7 @@ impl Login {
             && fs::read(plist).is_ok_and(|read| read == self.text.as_bytes())
     }
 
-    /// 触るのは、自分の名前のファイルだけ
+    /// 触るのは、自分の名前のファイルだけ。エラーを返したときは、plist の有り無しも中身も変わっていない
     pub fn set(&self, on: bool) -> io::Result<()> {
         if !on {
             return match fs::remove_file(self.plist()) {
@@ -79,11 +81,12 @@ impl Login {
             let mut file = OpenOptions::new().write(true).create_new(true).mode(0o644).open(&new)?;
             file.write_all(self.text.as_bytes())?;
             file.sync_all()?;
-            fs::rename(&new, self.plist())?;
-            File::open(&self.agents)?.sync_all()
+            fs::rename(&new, self.plist())
         })();
-        if written.is_err() {
-            let _ = fs::remove_file(&new);
+        match &written {
+            // もう置けているので、ここで失敗しても、失敗にしない
+            Ok(()) => drop(File::open(&self.agents).and_then(|dir| dir.sync_all())),
+            Err(_) => drop(fs::remove_file(&new)),
         }
         written
     }
@@ -92,6 +95,7 @@ impl Login {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     struct Dir(PathBuf);
 
@@ -147,6 +151,27 @@ mod tests {
         let login = Login::new(&home.0, Path::new("/x.app/Contents/MacOS/eisdrive")).unwrap();
         assert!(login.set(true).is_err());
         assert!(!login.is_on());
+    }
+
+    #[test]
+    fn 付け替えたあとの失敗は_失敗にしない() {
+        let home = Dir::new("sync");
+        let login = Login::new(&home.0, Path::new("/x.app/Contents/MacOS/eisdrive")).unwrap();
+        let agents = home.0.join("Library/LaunchAgents");
+        fs::create_dir_all(&agents).unwrap();
+        // 書けるが開けないので、付け替えはできて、フォルダの同期だけが失敗する（root では、失敗しない）
+        fs::set_permissions(&agents, fs::Permissions::from_mode(0o300)).unwrap();
+        let written = login.set(true);
+        let on = login.is_on();
+        fs::set_permissions(&agents, fs::Permissions::from_mode(0o700)).unwrap();
+        written.unwrap();
+        assert!(on);
+    }
+
+    #[test]
+    fn システム設定で_app_と結びつける() {
+        let login = Login::new(Path::new("/h"), Path::new("/x.app/Contents/MacOS/eisdrive")).unwrap();
+        assert!(login.text.contains("<key>AssociatedBundleIdentifiers</key>\n\t<string>local.eisdrive</string>"));
     }
 
     #[test]
