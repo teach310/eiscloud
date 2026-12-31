@@ -3,7 +3,7 @@
 //! 1つの件には、1回に1つのことだけをする。残りは、次に見たときに決まる。
 
 use crate::gate::{Answer, Gate, Limits, Subject, Topic};
-use crate::name::{conflict, ignored, key, normal, numbered};
+use crate::name::{conflict, ignored, key, normal, numbered, unnumbered};
 use crate::node::{Kind, Node, Order, hex, next_past, order};
 use crate::seen::{Here, Look, Seen, find, too_close};
 use crate::state::{Blob, Live, Row, Rows, Scan, Server, Sort, Spot, Stat, There};
@@ -242,6 +242,34 @@ pub fn plan_seen<'a>(input: &'a Input<'a>, seen: Seen<'a>, gate: &'a mut Gate, f
     Plan { acts: m.acts, item: m.item, notes: m.notes, waiting }
 }
 
+/// まだ控えにない件。キーは、入っているフォルダの件と、名前の [`key`]
+#[derive(Default)]
+struct Open<'a> {
+    /// 置く場所。引き継いだ件は `None` にする（1件を2つに引き継がない）
+    slots: HashMap<(Option<&'a str>, String), Cell<Option<&'a str>>>,
+    /// 名前や親が決まるのを待っていて、置く場所がまだないもの。サーバーの名前で引く
+    waiting: HashMap<(Option<&'a str>, String), Vec<&'a str>>,
+    /// 「名前 (2)」の形のもの。元の名前で引く
+    numbered: HashMap<(Option<&'a str>, String), Vec<&'a str>>,
+    taken: HashSet<&'a str>,
+}
+impl Open<'_> {
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty() && self.waiting.is_empty()
+    }
+}
+
+/// 引き継ぐときの、名前の近さ
+#[derive(Clone, Copy)]
+enum Near {
+    /// 同じ字
+    Name,
+    /// 大文字小文字などの違いだけ
+    Key,
+    /// 重なって、「名前 (2)」にどけられた
+    Numbered,
+}
+
 fn boxed(row: Row) -> Box<Row> {
     Box::new(row)
 }
@@ -349,19 +377,34 @@ impl<'a> Maker<'a, '_> {
 
     /// 控えにないもの
     fn fresh_entries(&mut self) {
-        // まだ置いていない件の、置く場所。引き継いだ件は `None` にする（1件を2つに引き継がない）
-        let mut slots: HashMap<(Option<&str>, String), Cell<Option<&str>>> = HashMap::new();
+        let mut open = Open::default();
         for (id, want) in &self.tree.want {
-            if !self.i.rows.contains_key(*id) && !matches!(want.not, Some(Why::Wait | Why::Ignored)) {
-                slots.insert((want.parent, key(&want.name)), Cell::new(Some(*id)));
+            if self.i.rows.contains_key(*id) || want.not == Some(Why::Ignored) {
+                continue;
+            }
+            let live = self.live(id).expect("want にあるのは、生きている件だけ");
+            if let Some(name) = unnumbered(&live.node.name) {
+                open.numbered.entry((want.parent, key(&name))).or_default().push(id);
+            }
+            if want.not == Some(Why::Wait) {
+                open.waiting.entry((want.parent, key(&live.node.name))).or_default().push(id);
+            } else {
+                open.slots.insert((want.parent, key(&want.name)), Cell::new(Some(*id)));
             }
         }
+        // 引き継ぎを済ませた、フォルダの中
+        let mut adopted: HashSet<Option<usize>> = HashSet::new();
         let mut count = self.i.server.values().filter(|t| !matches!(t, There::Gone(_) | There::Consent(..))).count();
         let most = self.i.settings.most.unwrap_or(usize::MAX);
         if count >= most / 10 * 9 {
             self.notes.insert(Note::Nearly);
         }
         for e in 0..self.i.scan.len() {
+            let up = self.i.scan[e].up;
+            // 親が先に並ぶので、ここでは、親の件は決まっている
+            if !open.is_empty() && adopted.insert(up) {
+                self.adopt(up, &mut open);
+            }
             let entry = &self.i.scan[e];
             if self.item[e].is_some() {
                 continue;
@@ -380,28 +423,13 @@ impl<'a> Maker<'a, '_> {
             }
             let kind = if entry.sort == Sort::Dir { Kind::Dir } else { Kind::File };
             let hash = entry.hash.filter(|_| entry.calm);
-            let slot = (!slots.is_empty()).then(|| slots.get(&(parent.as_deref(), key(name)))).flatten();
-            if let Some((slot, id)) = slot.and_then(|s| Some((s, s.get()?))) {
-                let live = self.live(id).expect("want にあるのは、生きている件だけ");
-                let same = match &live.blob {
-                    None => kind == Kind::Dir,
-                    Some(blob) => kind == Kind::File && hash == Some(blob.hash),
-                };
-                if same {
-                    slot.set(None);
-                    let (id, spot) = (Id::from(id), self.spot(e, parent));
-                    // 控えをなくす前に、自分が直したものかもしれない
-                    let row = Row { spot, mine: true, ..placed(live) };
-                    self.item[e] = Some(id.clone());
-                    self.acts.push(Act::Know { id, row: boxed(row) });
-                    continue;
+            // 同じ名前の件があるのに、中身が違う
+            let slot = (!open.slots.is_empty()).then(|| open.slots.get(&(parent.as_deref(), key(name)))).flatten();
+            if kind == Kind::File && slot.and_then(Cell::get).is_some_and(|id| self.live(id).is_some_and(|l| l.blob.is_some())) {
+                if hash.is_some() {
+                    self.aside(None, e);
                 }
-                if kind == Kind::File && live.blob.is_some() {
-                    if hash.is_some() {
-                        self.aside(None, e);
-                    }
-                    continue;
-                }
+                continue;
             }
             if kind == Kind::File && hash.is_none() {
                 continue;
@@ -440,6 +468,80 @@ impl<'a> Maker<'a, '_> {
                 self.revive.insert(p);
             }
             self.acts.push(Act::Put { id, node, body, ver: None, row: Some(boxed(row)) });
+        }
+    }
+    /// `up` の中の控えにないものを、まだ置いていない、中身が同じ件につなぐ。名前の近いものから順に、全部を見る
+    /// （1つずつ見ると、大文字小文字だけ違う2つが、相手の件と取り違える）
+    fn adopt(&mut self, up: Option<usize>, open: &mut Open<'a>) {
+        let parent = match up {
+            None => None,
+            Some(up) => match &self.item[up] {
+                Some(id) => Some(id.clone()),
+                None => return,
+            },
+        };
+        // 一覧の並び順で、答えが変わらないように、名前の順に見る
+        let mut entries = self.inside.get(&up).cloned().unwrap_or_default();
+        entries.sort_by(|&a, &b| self.i.scan[a].name.cmp(&self.i.scan[b].name));
+        // まだつないでいないファイルの名前。ハッシュを読んでいないもの、中身が違うものの名前の件は、ゆるい名前で取らない
+        let mut mine: HashSet<String> = HashSet::new();
+        for near in [Near::Name, Near::Key, Near::Numbered] {
+            if matches!(near, Near::Key) {
+                let left = entries.iter().filter(|&&e| self.item[e].is_none());
+                mine = left.filter_map(|&e| self.i.scan[e].name.as_deref().map(normal)).collect();
+            }
+            for &e in &entries {
+                let entry = &self.i.scan[e];
+                let dir = entry.sort == Sort::Dir;
+                let hash = entry.hash.filter(|_| entry.calm);
+                if self.item[e].is_some() || !(dir || entry.sort == Sort::File && hash.is_some()) {
+                    continue;
+                }
+                let Some(name) = entry.name.as_deref().filter(|name| !ignored(name)) else { continue };
+                let at = (parent.as_deref(), key(name));
+                let slot = open.slots.get(&at).and_then(Cell::get);
+                let same_key = slot.into_iter().chain(open.waiting.get(&at).into_iter().flatten().copied());
+                let mut candidates: Vec<&'a str> = match near {
+                    Near::Name => {
+                        let name = normal(name);
+                        same_key
+                            .filter(|id| {
+                                let want = &self.tree.want[id].name;
+                                normal(want) == name || self.live(id).is_some_and(|l| l.node.name == name)
+                            })
+                            .collect()
+                    }
+                    Near::Key => same_key.collect(),
+                    // 「名前 (2)」は、元の名前の件がほかにあるときだけ。なければ、本人が変えた名前かもしれない
+                    Near::Numbered if open.slots.contains_key(&at) || open.waiting.contains_key(&at) => {
+                        open.numbered.get(&at).cloned().unwrap_or_default()
+                    }
+                    Near::Numbered => Vec::new(),
+                };
+                // 2つ以上あれば、古いものから
+                candidates.sort_by_key(|id| (self.live(id).map(|l| l.node.made), *id));
+                let found = candidates.into_iter().filter(|id| !open.taken.contains(id)).find(|id| {
+                    // ほかのファイルと同じ字の名前の件は、そのファイルに残す
+                    let others = |other: &str| other != normal(name) && mine.contains(other);
+                    let kept = !matches!(near, Near::Name)
+                        && (others(&normal(&self.tree.want[id].name)) || self.live(id).is_some_and(|l| others(&l.node.name)));
+                    !kept && self.live(id).is_some_and(|l| match &l.blob {
+                        None => dir && l.node.kind == Kind::Dir,
+                        Some(blob) => !dir && hash == Some(blob.hash),
+                    })
+                });
+                let Some(id) = found else { continue };
+                open.taken.insert(id);
+                let want = &self.tree.want[id];
+                if let Some(slot) = open.slots.get(&(want.parent, key(&want.name))).filter(|s| s.get() == Some(id)) {
+                    slot.set(None);
+                }
+                let live = self.live(id).expect("want にあるのは、生きている件だけ");
+                // 控えをなくす前に、自分が直したものかもしれない
+                let row = Row { spot: self.spot(e, parent.clone()), mine: true, ..placed(live) };
+                self.item[e] = Some(id.into());
+                self.acts.push(Act::Know { id: id.into(), row: boxed(row) });
+            }
         }
     }
     fn body(&mut self, entry: usize, hash: Option<Hash>) -> (Body, Option<Blob>) {

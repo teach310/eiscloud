@@ -179,6 +179,14 @@ pub fn numbered_from(name: &str, next: &mut u32, taken: impl Fn(&str) -> bool) -
     }
 }
 
+/// [`numbered`] で付けた形なら、番号を外した名前。`資料 (2).txt` → `資料.txt`
+pub fn unnumbered(name: &str) -> Option<String> {
+    let (stem, ext) = split(name);
+    let (stem, number) = stem.strip_suffix(')')?.rsplit_once(" (")?;
+    let ours = !number.starts_with('0') && number.parse::<u32>().is_ok_and(|n| n >= 2);
+    ours.then(|| format!("{stem}{ext}"))
+}
+
 /// 両方で直したとき、フォルダのほうに付ける名前。`資料（12-29 14.03 の変更）.txt`。
 /// `local_ms` は、名前を付ける端末の時計とタイムゾーンでの時刻。付けた名前は件の名前になり、ほかの端末は付け直さない
 pub fn conflict(name: &str, local_ms: i64, taken: impl Fn(&str) -> bool) -> String {
