@@ -19,7 +19,6 @@ use rustix::fs::{
     renameat, renameat_with, statat, unlinkat,
 };
 use rustix::io::Errno;
-use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -29,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// そろえるフォルダの中の、eisdrive の場所
 pub const OWN: &str = ".eisdrive";
-const CHUNK: usize = 256 << 10;
+const CHUNK: usize = 64 << 10;
 
 /// `.eisdrive/` の中の道
 pub fn own(part: Part, name: &str) -> PathBuf {
@@ -282,6 +281,7 @@ impl LocalDisk {
                 out.push(OsStr::from_bytes(name).to_owned());
             }
         }
+        // `scan_one` が、この並びを二分探索する
         out.sort();
         Ok(out)
     }
@@ -301,9 +301,11 @@ impl LocalDisk {
     fn scan_one(&self, dir: OwnedFd, up: Option<usize>, out: &mut Scan) -> Option<Frame> {
         let at = dir.try_clone().ok()?;
         let list = Self::read_names(dir).ok()?;
-        let present: HashSet<&OsStr> = list.iter().map(OsString::as_os_str).collect();
         let now = now();
-        let mut found = Vec::new();
+        let start = out.len();
+        let mut kids = Vec::new();
+        // 開いている印の名前を組み立てる置き場
+        let mut lock = String::new();
         for name in &list {
             if up.is_none() && is_own_name(name) {
                 continue;
@@ -313,12 +315,21 @@ impl LocalDisk {
                 // 一覧を取る間に消えた
                 Ok(None) => continue,
                 // 1つでも見えないものがあれば、フォルダごと読めないことにする
-                Err(_) => return None,
+                Err(_) => {
+                    out.truncate(start);
+                    return None;
+                }
             };
             let (sort, stat) = stat_of(&s);
             let text = name.to_str();
-            let locked =
-                text.is_some_and(|n| [format!("~${n}"), format!(".~lock.{n}#")].iter().any(|lock| present.contains(OsStr::new(lock))));
+            let locked = text.is_some_and(|n| {
+                [["~$", n, ""], [".~lock.", n, "#"]].into_iter().any(|parts| {
+                    lock.clear();
+                    lock.extend(parts);
+                    // 一覧は名前の順（`read_names`）
+                    list.binary_search_by(|x| x.as_os_str().cmp(OsStr::new(&lock))).is_ok()
+                })
+            });
             let entry = Entry {
                 up,
                 name: text.map(str::to_string),
@@ -330,10 +341,6 @@ impl LocalDisk {
                 locked,
                 unread: sort == Sort::Dir && self.elsewhere(&s),
             };
-            found.push((name, entry));
-        }
-        let mut kids = Vec::new();
-        for (name, entry) in found {
             if entry.sort == Sort::Dir && !entry.unread {
                 kids.push((name.clone(), out.len()));
             }

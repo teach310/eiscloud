@@ -20,13 +20,14 @@ struct Rules {
     replace: HashMap<char, char>,
     end: HashMap<char, char>,
     reserved: HashSet<String>,
-    fold: HashMap<char, Vec<char>>,
 }
 
-static RULES: LazyLock<Rules> =
-    LazyLock::new(|| read_rules(include_str!("../names/rules.json"), include_str!("../names/fold.txt")).expect("names/ の表が読めない"));
+/// 大文字小文字の違いをなくす表。`build.rs` が `names/fold.txt` から作る。左の文字の順。右の余りは `\0`
+static FOLD: &[(char, [char; 3])] = include!(concat!(env!("OUT_DIR"), "/fold.rs"));
 
-fn read_rules(rules: &str, fold: &str) -> Option<Rules> {
+static RULES: LazyLock<Rules> = LazyLock::new(|| read_rules(include_str!("../names/rules.json")).expect("names/ の表が読めない"));
+
+fn read_rules(rules: &str) -> Option<Rules> {
     let all = Raw::parse(rules)?.object()?;
     let list = |raw: Option<Raw>| -> Option<Vec<String>> { raw?.array(1000)?.iter().map(|r| Some(r.string()?.into_owned())).collect() };
     let windows = all.get("windows")?.object()?;
@@ -34,19 +35,12 @@ fn read_rules(rules: &str, fold: &str) -> Option<Rules> {
         let map = raw?.object()?;
         from.chars().map(|c| Some((c, map.get(&c.to_string())?.string()?.chars().next()?))).collect()
     };
-    let hex = |s: &str| char::from_u32(u32::from_str_radix(s, 16).ok()?);
-    let mut table = HashMap::new();
-    for line in fold.lines().filter(|l| !l.starts_with('#')) {
-        let (from, to) = line.split_once(' ')?;
-        table.insert(hex(from)?, to.split(' ').map(hex).collect::<Option<Vec<_>>>()?);
-    }
     Some(Rules {
         ignore: list(all.get("ignore"))?.into_iter().collect(),
         ignore_start: list(all.get("ignoreStart"))?,
         replace: chars(windows.get("replace"), "<>:\"/\\|?*")?,
         end: chars(windows.get("end"), ". ")?,
         reserved: list(windows.get("reserved"))?.into_iter().collect(),
-        fold: table,
     })
 }
 
@@ -75,9 +69,9 @@ pub fn normal(name: &str) -> String {
 fn fold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.nfd() {
-        match RULES.fold.get(&c) {
-            Some(to) => out.extend(to),
-            None => out.push(c),
+        match FOLD.binary_search_by_key(&c, |row| row.0) {
+            Ok(at) => out.extend(FOLD[at].1.iter().take_while(|&&c| c != '\0')),
+            Err(_) => out.push(c),
         }
     }
     out
@@ -137,6 +131,8 @@ pub fn on_disk(name: &str, os: Os, id: &str) -> String {
             "" => "_".into(),
             "." => "．".into(),
             ".." => "．．".into(),
+            // 替える字がなければ、写しは1回
+            _ if !name.contains(['/', '\0']) => name.into(),
             _ => name.replace('/', "／").replace('\0', "␀"),
         },
     };
@@ -201,4 +197,24 @@ fn month_day(days: i64) -> (i64, i64) {
     let of_year = era_day - (365 * year + year / 4 - year / 100);
     let shifted = (5 * of_year + 2) / 153;
     (if shifted < 10 { shifted + 3 } else { shifted - 9 }, of_year - (153 * shifted + 2) / 5 + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FOLD;
+
+    /// `build.rs` が作った表は、`names/fold.txt` の行と、数も中身も同じ
+    #[test]
+    fn fold_table_matches_the_file() {
+        let hex = |s: &str| char::from_u32(u32::from_str_radix(s, 16).unwrap()).unwrap();
+        let lines: Vec<&str> = include_str!("../names/fold.txt").lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        assert_eq!(FOLD.len(), lines.len());
+        for line in lines {
+            let mut all = line.split(' ').map(hex);
+            let from = all.next().unwrap();
+            let at = FOLD.binary_search_by_key(&from, |row| row.0).unwrap_or_else(|_| panic!("表にない行：{line}"));
+            let to: Vec<char> = FOLD[at].1.iter().copied().take_while(|&c| c != '\0').collect();
+            assert_eq!(to, all.collect::<Vec<_>>(), "{line}");
+        }
+    }
 }
