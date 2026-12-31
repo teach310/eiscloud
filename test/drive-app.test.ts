@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
+import { type AddressInfo, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
@@ -145,11 +146,12 @@ async function site(t: TestContext, more: Record<string, string> = {}) {
       await post('/v1/sync', { token: null, tab: null, now: Date.now(), ops: [op] }, key);
     },
     code: (): string => cli(db, 'code', person),
-    async pc(name: string): Promise<Pc> {
+    /** via は、サーバーの代わりにつなぐ先（中継） */
+    async pc(name: string, via?: string): Promise<Pc> {
       const base = join(dir, name);
       mkdirSync(base);
       const pc = new Pc(base, async () => {
-        const p = await Program.start(base, `http://127.0.0.1:${port}`, [], [], APP);
+        const p = await Program.start(base, via ?? `http://127.0.0.1:${port}`, [], [], APP);
         programs.push(p);
         return p;
       });
@@ -360,6 +362,137 @@ test('決まったまとまりは、もっと小さい ID のものができて�
   assert.deepEqual(one.files(), before);
   assert.equal(mine(), used);
   assert.deepEqual(s.groups(), ['family', 'private', 'private']);
+});
+
+/** 端末とサーバーの間の中継。同期を止めて持ち、順番を決めて1つずつ通す */
+async function relay(t: TestContext, url: () => string) {
+  const held: (() => Promise<void>)[] = [];
+  /** 0 でなければ、その回目の同期は、サーバーに届けてから、返事を返さずに切る */
+  const cut = { at: 0 };
+  let syncs = 0;
+  const server = createHttpServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const forward = async (drop: boolean): Promise<void> => {
+        const headers: Record<string, string> = { 'content-type': req.headers['content-type'] ?? 'application/json' };
+        if (req.headers.authorization) headers['authorization'] = req.headers.authorization;
+        const reply = await fetch(`${url()}${req.url}`, { method: req.method!, headers, body: Buffer.concat(chunks) });
+        const body = Buffer.from(await reply.arrayBuffer());
+        if (drop) return void res.destroy();
+        const mark = reply.headers.get('x-eiscloud');
+        res.writeHead(reply.status, { 'content-type': reply.headers.get('content-type') ?? '', ...(mark ? { 'x-eiscloud': mark } : {}) });
+        res.end(body);
+      };
+      if (req.url !== '/v1/sync') return void forward(false);
+      const drop = ++syncs === cut.at;
+      held.push(() => forward(drop));
+    });
+  });
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return { held, cut, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+}
+type Relay = Awaited<ReturnType<typeof relay>>;
+
+/** 中継で同期を止めながら使い始める。done は、答えが来たら入る */
+function setting(pc: Pc, via: Relay, ...words: string[]) {
+  const run = { via, done: undefined as string | undefined };
+  void pc.program.ask('setup', ...words).then((line) => (run.done = line));
+  return run;
+}
+/** 止めてある次の同期を通し、返事が届くまで待つ。もう終わっていれば、何もしない */
+async function step(run: ReturnType<typeof setting>): Promise<void> {
+  await until(
+    () => '同期も終わりも来ない',
+    () => run.done !== undefined || run.via.held.length > 0,
+  );
+  await run.via.held.shift()?.();
+}
+async function finish(run: ReturnType<typeof setting>): Promise<string> {
+  while (run.done === undefined) await step(run);
+  return run.done;
+}
+
+/** a を n 個と b を n 個並べる、すべての順番 */
+function orders(a: number, b: number): string[] {
+  if (a === 0 || b === 0) return ['a'.repeat(a) + 'b'.repeat(b)];
+  return [...orders(a - 1, b).map((o) => `a${o}`), ...orders(a, b - 1).map((o) => `b${o}`)];
+}
+
+/** 設定に書いた、まとまり */
+function chosen(pc: Pc): string {
+  const config = readFileSync(join(pc.base, 'data', 'config'), 'utf8');
+  return config.split('\n').filter((line) => /^(mine|family) /.test(line)).join(' ');
+}
+
+test('あとから、もっと小さい ID のまとまりが届いても、始める端末は、先に届いたほうを選ぶ', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.begin(s.code());
+  await s.makeGroup(`${s.person}.${'-'.repeat(32)}`);
+  await two.begin(s.code());
+  assert.equal(chosen(two), chosen(one));
+  writeFileSync(one.path('a'), 'a');
+  await synced([one, two]);
+  assert.deepEqual(Object.keys(two.files()), ['a']);
+});
+
+for (const [title, more, turns] of [
+  ['「自分だけ」', [], 3],
+  ['「家族」も', ['family'], 4],
+] as const) {
+  test(`2台が同時に使い始めて、どの順番で届いても、同じまとまりを選ぶ：${title}`, async (t) => {
+    let split = 0;
+    for (const [i, order] of orders(turns, turns).entries()) {
+      // まとまりが残らないように、順番ごとに新しいサーバー
+      await t.test(order, async (t) => {
+        const s = await site(t);
+        const [ra, rb] = [await relay(t, () => s.url), await relay(t, () => s.url)];
+        const [one, two] = [await s.pc(`one${i}`, ra.url), await s.pc(`two${i}`, rb.url)];
+        // 次の登録番号を出すと前のものは使えないので、1台目の登録が済んでから出す（はじめの同期で止まる）
+        const a = setting(one, ra, s.code(), ...more);
+        await until(
+          () => '1台目の同期が来ない',
+          () => ra.held.length > 0,
+        );
+        const runs = { a, b: setting(two, rb, s.code(), ...more) };
+        for (const who of order) await step(runs[who as 'a' | 'b']);
+        assert.equal(await finish(runs.a), 'ok');
+        assert.equal(await finish(runs.b), 'ok');
+        if (s.groups().length > 1 + more.length) split++;
+        assert.equal(chosen(two), chosen(one));
+        // あとから始める端末と、もう一度呼んだ端末も同じ
+        const three = await s.pc(`three${i}`);
+        await three.ok('setup', s.code(), ...more);
+        assert.equal(chosen(three), chosen(one));
+        const before = chosen(two);
+        assert.equal(await finish(setting(two, rb, 'used', ...more)), 'ok');
+        assert.equal(chosen(two), before);
+      });
+    }
+    assert.ok(split > 0, '2台とも作る順番を通っていない');
+  });
+}
+
+test('使い始める途中で返事が届かなくても、もう一度呼べば、もう1台と同じまとまりになる', async (t) => {
+  // 作る前の確認、作る書き込み、「家族」の確認、「家族」を作る書き込み
+  for (const at of [1, 2, 3, 4]) {
+    await t.test(`${at} 回目の同期`, async (t) => {
+      const s = await site(t);
+      const via = await relay(t, () => s.url);
+      const [one, two] = [await s.pc('one', via.url), await s.pc('two')];
+      via.cut.at = at;
+      const first = setting(one, via, s.code(), 'family');
+      assert.match(await finish(first), /^error offline/);
+      await two.ok('setup', s.code(), 'family');
+      assert.equal(await finish(setting(one, via, 'used', 'family')), 'ok');
+      assert.equal(chosen(one), chosen(two));
+    });
+  }
 });
 
 test('使い始めたあとは、別の人や別のサーバーとしてはつながらない', async (t) => {
