@@ -251,6 +251,8 @@ struct Open<'a> {
     waiting: HashMap<(Option<&'a str>, String), Vec<&'a str>>,
     /// 「名前 (2)」の形のもの。元の名前で引く
     numbered: HashMap<(Option<&'a str>, String), Vec<&'a str>>,
+    /// `slots` か `waiting` の件がある、フォルダの件
+    folders: HashSet<Option<&'a str>>,
     taken: HashSet<&'a str>,
 }
 impl Open<'_> {
@@ -379,13 +381,15 @@ impl<'a> Maker<'a, '_> {
     fn fresh_entries(&mut self) {
         let mut open = Open::default();
         for (id, want) in &self.tree.want {
-            if self.i.rows.contains_key(*id) || want.not == Some(Why::Ignored) {
+            // 親が決まらない件は、どのフォルダのものか分からないので、つながない
+            if self.i.rows.contains_key(*id) || matches!(want.not, Some(Why::Ignored | Why::Orphan)) {
                 continue;
             }
             let live = self.live(id).expect("want にあるのは、生きている件だけ");
             if let Some(name) = unnumbered(&live.node.name) {
                 open.numbered.entry((want.parent, key(&name))).or_default().push(id);
             }
+            open.folders.insert(want.parent);
             if want.not == Some(Why::Wait) {
                 open.waiting.entry((want.parent, key(&live.node.name))).or_default().push(id);
             } else {
@@ -480,13 +484,17 @@ impl<'a> Maker<'a, '_> {
                 None => return,
             },
         };
+        if !open.folders.contains(&parent.as_deref()) {
+            return;
+        }
         // 一覧の並び順で、答えが変わらないように、名前の順に見る
         let mut entries = self.inside.get(&up).cloned().unwrap_or_default();
         entries.sort_by(|&a, &b| self.i.scan[a].name.cmp(&self.i.scan[b].name));
         // まだつないでいないファイルの名前。ハッシュを読んでいないもの、中身が違うものの名前の件は、ゆるい名前で取らない
         let mut mine: HashSet<String> = HashSet::new();
         for near in [Near::Name, Near::Key, Near::Numbered] {
-            if matches!(near, Near::Key) {
+            // 前の段でつないだものを除くので、段ごとに作り直す
+            if !matches!(near, Near::Name) {
                 let left = entries.iter().filter(|&&e| self.item[e].is_none());
                 mine = left.filter_map(|&e| self.i.scan[e].name.as_deref().map(normal)).collect();
             }

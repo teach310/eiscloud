@@ -357,6 +357,44 @@ fn near_names_reach_only_live_items_in_the_same_folder() {
     }
 }
 
+/// 親が決まらない件（親の形が読めない、親のフォルダが消えた）は、最上位のファイルにつながない
+#[test]
+fn an_item_without_a_folder_is_not_taken_over() {
+    for strange in [true, false] {
+        // 件は（名前、親があるか、作った時刻、中身）。つないだ件の ID を返す
+        let linked = |items: &[(&str, bool, i64, u64)]| {
+            let mut s = Set::new();
+            let parent = if strange { There::Strange } else { There::Gone(None) };
+            s.server.insert("p".into(), parent);
+            for (i, &(name, orphan, made, token)) in items.iter().enumerate() {
+                let mut item = node(Kind::File, name, orphan.then_some("p"));
+                item.made = made;
+                s.server.insert(format!("x{i}"), There::Live(Box::new(live(item, blob(token)))));
+            }
+            let e = s.entry(None, "a.txt", Sort::File, 11);
+            s.scan[e].hash = Some(hash(11));
+            let plan = s.plan();
+            let ids = plan.acts.iter().filter_map(|a| match a {
+                Act::Know { id, .. } => Some(id.to_string()),
+                _ => None,
+            });
+            ids.collect::<Vec<_>>()
+        };
+        assert!(linked(&[("a.txt", true, 5, 11)]).is_empty(), "{strange}");
+        assert!(linked(&[("a.txt", false, 5, 12), ("a (2).txt", true, 6, 11)]).is_empty(), "{strange}");
+        // 古いほうが、親の決まらない件でも、最上位の件につなぐ
+        assert_eq!(linked(&[("a.txt", true, 5, 11), ("a.txt", false, 6, 11)]), ["x1"], "{strange}");
+    }
+}
+
+/// 前の段でつないだファイルの名前は、「名前 (2)」の段では守らない
+#[test]
+fn a_linked_file_no_longer_holds_its_name() {
+    let items = [("z", "b.txt", None, 4, 19), ("x", "B (2).txt", None, 5, 11), ("y", "b (2).txt", None, 6, 12)];
+    let (known, _) = take_over(&items, &[("b (2).txt", 11), ("b.txt", 12)]);
+    assert_eq!(known, pairs(&[("x", "b (2).txt"), ("y", "b.txt")]));
+}
+
 /// 候補が2つ以上でも、ファイルが2つ以上でも、並び順で答えが変わらない
 #[test]
 fn taking_over_does_not_depend_on_order() {
