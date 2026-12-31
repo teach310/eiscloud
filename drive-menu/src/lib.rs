@@ -12,4 +12,4 @@ pub mod mac;
 mod view;
 
 pub use board::Board;
-pub use view::{Action, Picture, Reason, Row, Status, View, view};
+pub use view::{Action, Picture, Reason, Row, Status, View, same_items, view};

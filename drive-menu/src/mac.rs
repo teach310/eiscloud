@@ -1,6 +1,6 @@
 //! Mac のメニューバー。画面を変えるのは、主スレッドだけ。ほかのスレッドは [`Handle`] で様子と質問を渡す。
 
-use crate::{Action, Board, Picture, Row, Status, View, icon};
+use crate::{Action, Board, Picture, Row, Status, View, icon, same_items};
 use eisdrive::gate::{Answer, Question};
 use eisdrive::ports::Ask;
 use std::error::Error;
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
@@ -17,6 +17,14 @@ use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 use winit::window::WindowId;
 
 type Failure = Box<dyn Error>;
+
+/// 「ログイン時に開く」の実体。どこに何を置くかは、呼ぶ側が決める。どちらも主スレッドから呼ぶので、すぐ返ること
+pub trait LoginItem: Send + Sync {
+    /// いま入っているか。印は、覚えずに毎回これで決める
+    fn is_on(&self) -> bool;
+    /// 入っていれば外し、なければ入れる。失敗したら、何も変えない
+    fn toggle(&self);
+}
 
 struct Shared {
     board: Mutex<Board>,
@@ -29,6 +37,8 @@ struct Shared {
     clicked: AtomicBool,
     /// 本人が答えたときに呼ぶ
     answered: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// なければ、項目を出さない
+    login: OnceLock<Box<dyn LoginItem>>,
 }
 
 impl Shared {
@@ -62,6 +72,11 @@ impl Handle {
     /// 答えは [`Ask::answers`] で受け取る
     pub fn on_answer(&self, call: impl Fn() + Send + Sync + 'static) {
         let _ = self.0.answered.set(Box::new(call));
+    }
+    /// 「ログイン時に開く」の項目を出す。1回だけ効く
+    pub fn login_item(&self, item: impl LoginItem + 'static) {
+        let _ = self.0.login.set(Box::new(item));
+        self.0.wake();
     }
     /// 試験用。メニューを開く。閉じるまで、画面は替わらない
     pub fn open_menu(&self) {
@@ -101,6 +116,7 @@ impl App {
             open: AtomicBool::new(false),
             clicked: AtomicBool::new(false),
             answered: OnceLock::new(),
+            login: OnceLock::new(),
         });
         Ok(App { events, shared, folder })
     }
@@ -123,6 +139,13 @@ impl App {
                 }
             }
             Some(Action::OpenFolder) => open(&folder),
+            Some(Action::ToggleLogin) => {
+                if let Some(login) = shared.login.get() {
+                    login.toggle();
+                }
+                // 押した項目の印は勝手に替わるので、実際の様子に合わせ直す
+                shared.wake();
+            }
             Some(Action::Quit) => Handle(shared.clone()).quit(),
             None => {}
         })));
@@ -131,6 +154,8 @@ impl App {
         TrayIconEvent::set_event_handler(Some(move |event| {
             if let TrayIconEvent::Click { button_state: MouseButtonState::Down, .. } = event {
                 shared.clicked.store(true, SeqCst);
+                // 印は外で替わることがあるので、開くたびに読み直す
+                shared.wake();
             }
         }));
         let mut resident = Resident { shared: self.shared, folder: self.folder, screen: None, failed: None };
@@ -163,6 +188,8 @@ struct Screen {
     menu: Menu,
     /// いちばん上の、様子の行
     first: MenuItem,
+    /// 「ログイン時に開く」
+    check: Option<CheckMenuItem>,
     /// 最後にアイコンを押したときのメニュー。開いているかもしれないので捨てない（捨てると、閉じてしまう）
     shown: Option<Menu>,
 }
@@ -182,6 +209,8 @@ fn plain(text: &str) -> String {
 fn append(menu: &dyn Fn(&dyn tray_icon::menu::IsMenuItem) -> tray_icon::menu::Result<()>, row: &Row) -> Result<Option<MenuItem>, Failure> {
     match row {
         Row::Separator => menu(&PredefinedMenuItem::separator())?,
+        // 中の行には置かない。いちばん上の階層は、[`build`] が作る
+        Row::Check { text, checked, action } => menu(&CheckMenuItem::with_id(action.id(), plain(text), true, *checked, None))?,
         Row::Line { text, enabled, children, .. } if !children.is_empty() => {
             let inner = Submenu::new(plain(text), *enabled);
             for child in children {
@@ -201,15 +230,27 @@ fn append(menu: &dyn Fn(&dyn tray_icon::menu::IsMenuItem) -> tray_icon::menu::Re
     Ok(None)
 }
 
-/// 返すのは、メニューと、いちばん上の行
-fn build(rows: &[Row]) -> Result<(Menu, MenuItem), Failure> {
+struct Built {
+    menu: Menu,
+    first: MenuItem,
+    check: Option<CheckMenuItem>,
+}
+
+fn build(rows: &[Row]) -> Result<Built, Failure> {
     let menu = Menu::new();
-    let mut first = None;
+    let (mut first, mut check) = (None, None);
     for row in rows {
+        // 印を直せるように、手元に残す
+        if let Row::Check { text, checked, action } = row {
+            let item = CheckMenuItem::with_id(action.id(), plain(text), true, *checked, None);
+            menu.append(&item)?;
+            check = Some(item);
+            continue;
+        }
         let item = append(&|item| menu.append(item), row)?;
         first = first.or(item);
     }
-    Ok((menu, first.ok_or("メニューに行がない")?))
+    Ok(Built { menu, first: first.ok_or("メニューに行がない")?, check })
 }
 
 fn image(picture: Picture) -> Result<Icon, Failure> {
@@ -218,13 +259,13 @@ fn image(picture: Picture) -> Result<Icon, Failure> {
 
 impl Screen {
     fn new(view: View) -> Result<Screen, Failure> {
-        let (menu, first) = build(&view.rows)?;
+        let Built { menu, first, check } = build(&view.rows)?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
             .with_icon_templated(image(view.picture)?)
             .with_tooltip(&view.tooltip)
             .build()?;
-        Ok(Screen { tray, view, menu, first, shown: None })
+        Ok(Screen { tray, view, menu, first, check, shown: None })
     }
 
     /// 変わった所だけを直す
@@ -239,14 +280,16 @@ impl Screen {
             self.tray.set_tooltip(Some(&view.tooltip))?;
         }
         if view.rows != self.view.rows {
-            match (&view.rows[..], &self.view.rows[..]) {
-                // 残りの数のように、様子の行だけが替わったときは、作り直さない。開いているメニューの中でも替わる
-                ([Row::Line { text, .. }, rest @ ..], [_, old @ ..]) if rest == old => self.first.set_text(plain(text)),
-                _ => {
-                    let (menu, first) = build(&view.rows)?;
-                    self.tray.set_menu(Some(Box::new(menu.clone())));
-                    (self.menu, self.first) = (menu, first);
+            // 残りの数やチェックの印だけが替わったときは、作り直さない。開いているメニューの中でも替わる
+            if same_items(&self.view.rows, &view.rows) {
+                if let Some(Row::Line { text, .. }) = view.rows.first() {
+                    self.first.set_text(plain(text));
                 }
+                // 印は、呼んだ側が合わせる
+            } else {
+                let Built { menu, first, check } = build(&view.rows)?;
+                self.tray.set_menu(Some(Box::new(menu.clone())));
+                (self.menu, self.first, self.check) = (menu, first, check);
             }
         }
         self.view = view;
@@ -263,9 +306,19 @@ impl Resident {
             screen.shown = Some(screen.menu.clone());
         }
         let folder = openable(&self.folder);
-        let view = self.shared.board().view(folder);
+        let mut view = self.shared.board().view(folder);
+        let login = self.shared.login.get().map(|l| l.is_on());
+        if let Some(on) = login {
+            view = view.with_login(on);
+        }
         match &mut self.screen {
-            Some(screen) => screen.update(view)?,
+            Some(screen) => {
+                screen.update(view)?;
+                // 見た目の中身が同じでも、押した項目の印は替わっている
+                if let (Some(item), Some(on)) = (&screen.check, login) {
+                    item.set_checked(on);
+                }
+            }
             None => self.screen = Some(Screen::new(view)?),
         }
         Ok(())

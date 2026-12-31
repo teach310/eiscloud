@@ -1,5 +1,5 @@
 use eisdrive::gate::{Answer, Health, Question, Topic};
-use eisdrive_menu::{Action, Board, Picture, Reason, Row, Status, View, icon, view};
+use eisdrive_menu::{Action, Board, Picture, Reason, Row, Status, View, icon, same_items, view};
 use std::collections::BTreeSet;
 
 const REASONS: [(Reason, &str); 7] = [
@@ -28,6 +28,7 @@ fn question(no: u64, topic: Topic, ids: usize, files: usize, examples: usize) ->
 fn parts(row: &Row) -> (&str, bool, Option<Action>, &[Row]) {
     match row {
         Row::Line { text, enabled, action, children } => (text, *enabled, *action, children),
+        Row::Check { text, action, .. } => (text, true, Some(*action), &[]),
         Row::Separator => ("-", false, None, &[]),
     }
 }
@@ -47,8 +48,8 @@ fn asked(q: &Question) -> View {
 #[test]
 fn 様子ごとの行と絵と説明() {
     let v = plain(Status::Synced);
-    assert_eq!(texts(&v.rows), ["そろっています", "-", "フォルダを開く", "eisdrive を終了"]);
-    assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Synced, "eisdrive：そろっています"));
+    assert_eq!(texts(&v.rows), ["そろっています", "-", "フォルダを開く", "Eisdrive を終了"]);
+    assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Synced, "Eisdrive：そろっています"));
     assert!(!parts(&v.rows[0]).1, "様子の行は押せない");
     assert_eq!(parts(&v.rows[2]).2, Some(Action::OpenFolder));
     assert_eq!(parts(&v.rows[3]).2, Some(Action::Quit));
@@ -61,7 +62,7 @@ fn 様子ごとの行と絵と説明() {
     for (reason, text) in REASONS {
         let v = plain(Status::Stopped(reason));
         assert_eq!((v.picture, parts(&v.rows[0]).0), (Picture::Stopped, format!("止まっています：{text}").as_str()));
-        assert_eq!(v.tooltip, format!("eisdrive：止まっています：{text}"));
+        assert_eq!(v.tooltip, format!("Eisdrive：止まっています：{text}"));
     }
 }
 
@@ -90,7 +91,7 @@ fn 質問の文と答え() {
     ];
     for (topic, title, done, allow, restore) in cases {
         let v = asked(&question(7, topic, 12, 10, 10));
-        assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Asking, "eisdrive：答えを待っています"));
+        assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Asking, "Eisdrive：答えを待っています"));
         assert_eq!(parts(&v.rows[0]).0, "答えを待っています");
         let (text, enabled, action, children) = parts(&v.rows[1]);
         assert_eq!((text, enabled, action), (title, true, None), "質問の行は、押しても答えにならない");
@@ -121,7 +122,7 @@ fn 答えを待つほうを優先し理由は行に出す() {
 fn 答えを送った質問が残る間は_そろっていますと出さない() {
     let q = question(1, Topic::DeletedHere, 12, 12, 10);
     let v = view(Status::Synced, std::slice::from_ref(&q), &BTreeSet::from([1]), true);
-    assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Sending, "eisdrive：そろえています"));
+    assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Sending, "Eisdrive：そろえています"));
     assert_eq!(parts(&v.rows[0]).0, "そろえています");
     // ほかに答えていない質問があれば、待っている
     let other = question(2, Topic::DeletedThere, 3, 3, 3);
@@ -276,4 +277,30 @@ fn 四つの絵は大きさが正しく互いに違う() {
             assert!(a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a[3].abs_diff(b[3]) > 128).count() > 150);
         }
     }
+}
+
+#[test]
+fn ログイン時に開くは_終了の前に足す() {
+    for on in [false, true] {
+        let v = plain(Status::Synced).with_login(on);
+        assert_eq!(texts(&v.rows), ["そろっています", "-", "フォルダを開く", "ログイン時に開く", "Eisdrive を終了"]);
+        assert_eq!(v.rows[3], Row::Check { text: "ログイン時に開く".into(), checked: on, action: Action::ToggleLogin });
+    }
+    assert_eq!(Action::parse(&Action::ToggleLogin.id()), Some(Action::ToggleLogin));
+}
+
+#[test]
+fn 様子の行と印だけなら_作り直さない() {
+    let rows = |status, on| plain(status).with_login(on).rows;
+    let synced = rows(Status::Synced, false);
+    for other in [rows(Status::Synced, true), rows(Status::Checking, false), rows(Status::Checking, true)] {
+        assert!(same_items(&synced, &other), "{other:?}");
+    }
+    // 項目の数、質問、押せるかが替われば、作り直す
+    let asking = asked(&question(1, Topic::DeletedHere, 2, 2, 2)).with_login(false).rows;
+    for other in [plain(Status::Synced).rows, asking.clone(), view(Status::Synced, &[], &BTreeSet::new(), false).with_login(false).rows] {
+        assert!(!same_items(&synced, &other), "{other:?}");
+    }
+    let answered = view(Status::Synced, &[question(1, Topic::DeletedHere, 2, 2, 2)], &BTreeSet::from([1]), true);
+    assert!(!same_items(&asking, &answered.with_login(false).rows));
 }

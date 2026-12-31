@@ -1,4 +1,4 @@
-//! `eisdrive run` の、Mac の部分。主スレッドはメニュー、別のスレッドで [`eisdrive_app::run`] を回す。
+//! `eisdrive run` と、引数なしの起動の、Mac の部分。主スレッドはメニュー、別のスレッドで [`eisdrive_app::run`] を回す。
 //!
 //! 終わり方：同期のスレッドが片づけ終わったのを待ってから、プロセスを終える。
 //! [`CLEANUP`] たっても終わらないか、待っている間に終了の合図がもう一度来たら、待たずに値 1 で終える
@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::Poll;
@@ -16,13 +17,44 @@ use std::time::Duration;
 use eisdrive::ports::Ask as _;
 use eisdrive_app::{Config, Front, Note, Options, Reason, Signals, Status, lock};
 use eisdrive_mac::{Look, TrashBin, Watch, utc_offset_ms};
-use eisdrive_menu::mac::{App, Handle};
+use eisdrive_menu::mac::{App, Handle, LoginItem};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+
+use crate::default_data;
+use crate::login::{Login, bundled};
 
 const NOT_SET_UP: &str = "使い始めていません。先に `eisdrive setup` を呼んでください";
 
+/// 動かせなかった理由
+enum Failed {
+    NotSetUp,
+    /// ほかの Eisdrive が、このデータのフォルダを使っている
+    Busy,
+    Other(String),
+}
+
+impl Failed {
+    fn message(self) -> String {
+        match self {
+            Failed::NotSetUp => NOT_SET_UP.into(),
+            Failed::Busy => "このデータのフォルダを、ほかの Eisdrive が使っています。そちらを終えてから、呼んでください".into(),
+            Failed::Other(message) => message,
+        }
+    }
+}
+
 /// 終了を始めてから、片づけを待つ長さ
 const CLEANUP: Duration = Duration::from_secs(30);
+
+impl LoginItem for Login {
+    fn is_on(&self) -> bool {
+        Login::is_on(self)
+    }
+    /// 失敗は、印が変わらないことで分かる
+    fn toggle(&self) {
+        let _ = self.set(!Login::is_on(self));
+    }
+}
 
 /// 様子と質問を、メニューに渡す
 struct Screen(Handle);
@@ -160,24 +192,80 @@ fn sync(config: Config, options: Options, signals: Signals, handle: Handle, done
     Ok(())
 }
 
-pub fn run(data: PathBuf) -> Result<(), String> {
-    if !data.is_absolute() {
-        return Err("--data は / から始まる道で指定してください".into());
-    }
-    let unreadable = |e: io::Error| match e.kind() {
-        io::ErrorKind::NotFound => NOT_SET_UP.to_owned(),
-        kind => format!("データのフォルダを読み書きできません（{kind}）。権限と、ディスクの空きを確認してください"),
-    };
-    // 終わるまで持つ
-    let _lock = lock(&data)
-        .map_err(unreadable)?
-        .ok_or("このデータのフォルダを、ほかの eisdrive が使っています。そちらを終えてから、呼んでください")?;
-    let config =
-        Config::load(&data).map_err(|e| format!("設定を読めません（{e}）。新しい版の eisdrive か確認してください"))?.ok_or(NOT_SET_UP)?;
-    start(&config, &data).map_err(|e| format!("始められません（{e}）"))
+pub fn run(data: PathBuf, home: Option<&Path>) -> Result<(), String> {
+    serve(data, home).map_err(Failed::message)
 }
 
-fn start(config: &Config, data: &Path) -> Result<(), Box<dyn std::error::Error>> {
+/// 引数なしの起動。Finder から開くと標準エラーは見えないので、できないときは窓で知らせる
+pub fn open(home: Option<&Path>) -> Result<(), String> {
+    let data = default_data(home).ok_or("HOME がないので、データのフォルダが決まりません")?;
+    match serve(data, home) {
+        Ok(()) => Ok(()),
+        // もう動いている。メニューバーに出ているので、窓は出さない
+        Err(e @ Failed::Busy) => Err(e.message()),
+        Err(Failed::NotSetUp) => {
+            tell(
+                "まだ使い始めていません。ターミナルで、下のコマンドの < > を書き換えて実行してから、もう一度 Eisdrive を開いてください。登録番号は、実行したあとに聞かれます。",
+                Some(&setup_command(std::env::current_exe().ok().as_deref())),
+            );
+            Err(NOT_SET_UP.into())
+        }
+        Err(Failed::Other(message)) => {
+            tell(&message, None);
+            Err(message)
+        }
+    }
+}
+
+/// ターミナルに貼れる形
+fn setup_command(exe: Option<&Path>) -> String {
+    let exe = exe.and_then(Path::to_str).map_or_else(|| "eisdrive".into(), |exe| format!("'{}'", exe.replace('\'', r"'\''")));
+    format!("{exe} setup --url <サーバーの URL> --name <この端末の名前> --folder <そろえるフォルダ>")
+}
+
+/// 窓を出して、閉じられるまで待つ。`copy` は、写し取れるように入力欄に入れる。
+/// 文字は、スクリプトに混ぜず、引数で渡す
+fn tell(message: &str, copy: Option<&str>) {
+    let dialog = match copy {
+        Some(_) => {
+            r#"display dialog (item 1 of argv) default answer (item 2 of argv) with title "Eisdrive" buttons {"OK"} default button 1"#
+        }
+        None => r#"display dialog (item 1 of argv) with title "Eisdrive" buttons {"OK"} default button 1"#,
+    };
+    let mut command = Command::new("/usr/bin/osascript");
+    command.args(["-e", "on run argv", "-e", "activate", "-e", dialog, "-e", "end run", message]);
+    command.args(copy);
+    // 出せなくても、終わるだけ
+    let _ = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+fn serve(data: PathBuf, home: Option<&Path>) -> Result<(), Failed> {
+    if !data.is_absolute() {
+        return Err(Failed::Other("--data は / から始まる道で指定してください".into()));
+    }
+    let unreadable = |e: io::Error| match e.kind() {
+        io::ErrorKind::NotFound => Failed::NotSetUp,
+        kind => Failed::Other(format!("データのフォルダを読み書きできません（{kind}）。権限と、ディスクの空きを確認してください")),
+    };
+    // 終わるまで持つ
+    let _lock = lock(&data).map_err(unreadable)?.ok_or(Failed::Busy)?;
+    let config = Config::load(&data)
+        .map_err(|e| Failed::Other(format!("設定を読めません（{e}）。新しい版の Eisdrive か確認してください")))?
+        .ok_or(Failed::NotSetUp)?;
+    start(&config, &data, login(&data, home)).map_err(|e| Failed::Other(format!("始められません（{e}）")))
+}
+
+/// 「ログイン時に開く」は引数なしで開くので、決まったデータのフォルダを、`.app` の中から回しているときだけ出す
+fn login(data: &Path, home: Option<&Path>) -> Option<Login> {
+    let default = default_data(home)?.canonicalize().ok()?;
+    if data.canonicalize().ok()? != default {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    Login::new(home?, &bundled(exe)?)
+}
+
+fn start(config: &Config, data: &Path, login: Option<Login>) -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new(config.folder.clone())?;
     let handle = app.handle();
     // 1回目の見直しが終わるまで、「そろっています」と言わない
@@ -185,6 +273,9 @@ fn start(config: &Config, data: &Path) -> Result<(), Box<dyn std::error::Error>>
     let (signals, done) = (Signals::default(), Done::default());
     let answered = signals.clone();
     handle.on_answer(move || answered.answered());
+    if let Some(login) = login {
+        handle.login_item(login);
+    }
     on_termination(signals.clone(), handle.clone(), done.clone())?;
     watch(config, signals.clone())?;
     let options = Options { offset: utc_offset_ms(), ..Options::new(data.to_path_buf()) };
@@ -217,6 +308,12 @@ mod tests {
             assert!(worth(&under(places)), "{places:?}");
         }
         assert!(worth(&Look::All));
+    }
+
+    #[test]
+    fn 使い始めのコマンドは_道を引用符で囲む() {
+        let command = setup_command(Some(Path::new("/a b/it's.app/Contents/MacOS/eisdrive")));
+        assert!(command.starts_with(r"'/a b/it'\''s.app/Contents/MacOS/eisdrive' setup --url "), "{command}");
     }
 
     #[test]

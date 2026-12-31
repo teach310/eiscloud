@@ -91,6 +91,8 @@ pub enum Action {
     /// 質問の番号を付ける。出し直して番号が替わったあとに押されても、新しい質問の答えにはならない
     Answer(u64, Answer),
     OpenFolder,
+    /// 「ログイン時に開く」を切り替える
+    ToggleLogin,
     Quit,
 }
 
@@ -101,6 +103,7 @@ impl Action {
             Action::Answer(no, Answer::Allow) => format!("allow:{no}"),
             Action::Answer(no, Answer::Restore) => format!("restore:{no}"),
             Action::OpenFolder => "open".into(),
+            Action::ToggleLogin => "login".into(),
             Action::Quit => "quit".into(),
         }
     }
@@ -109,6 +112,7 @@ impl Action {
             Some(("allow", no)) => no.parse().ok().map(|no| Action::Answer(no, Answer::Allow)),
             Some(("restore", no)) => no.parse().ok().map(|no| Action::Answer(no, Answer::Restore)),
             None if id == "open" => Some(Action::OpenFolder),
+            None if id == "login" => Some(Action::ToggleLogin),
             None if id == "quit" => Some(Action::Quit),
             _ => None,
         }
@@ -124,6 +128,12 @@ pub enum Row {
         action: Option<Action>,
         children: Vec<Row>,
     },
+    /// チェックの印が付く項目。押せる
+    Check {
+        text: String,
+        checked: bool,
+        action: Action,
+    },
     Separator,
 }
 
@@ -132,6 +142,28 @@ pub struct View {
     pub rows: Vec<Row>,
     pub picture: Picture,
     pub tooltip: String,
+}
+
+impl View {
+    /// 「ログイン時に開く」を、最後の行（終了）の前に足す
+    pub fn with_login(mut self, on: bool) -> View {
+        let row = Row::Check { text: "ログイン時に開く".into(), checked: on, action: Action::ToggleLogin };
+        self.rows.insert(self.rows.len().saturating_sub(1), row);
+        self
+    }
+}
+
+/// メニューを作り直さず、いまの項目のまま直せるか。違ってよいのは、いちばん上の行の文字と、チェックの印だけ。
+/// 作り直すと、開いているメニューには届かない
+pub fn same_items(old: &[Row], new: &[Row]) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new).enumerate().all(|(i, pair)| match pair {
+            (Row::Line { enabled, action, children, .. }, Row::Line { enabled: e, action: a, children: c, .. }) if i == 0 => {
+                (enabled, action, children) == (e, a, c)
+            }
+            (Row::Check { text, action, .. }, Row::Check { text: t, action: a, .. }) => (text, action) == (t, a),
+            (old, new) => old == new,
+        })
 }
 
 fn note(text: impl Into<String>) -> Row {
@@ -164,13 +196,13 @@ pub fn view(status: Status, questions: &[Question], sent: &BTreeSet<u64>, folder
         Status::Sending { .. } | Status::Checking => Picture::Sending,
         Status::Unsent { .. } | Status::Stopped(_) => Picture::Stopped,
     };
-    let tooltip = if asking { "eisdrive：答えを待っています".into() } else { format!("eisdrive：{now}") };
+    let tooltip = if asking { "Eisdrive：答えを待っています".into() } else { format!("Eisdrive：{now}") };
 
     let mut rows = vec![note(now)];
     rows.extend(questions.iter().map(|q| question(q, sent.contains(&q.no))));
     rows.push(Row::Separator);
     rows.push(button("フォルダを開く", folder, Action::OpenFolder));
-    rows.push(button("eisdrive を終了", true, Action::Quit));
+    rows.push(button("Eisdrive を終了", true, Action::Quit));
     View { rows, picture, tooltip }
 }
 
