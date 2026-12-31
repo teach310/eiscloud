@@ -263,6 +263,18 @@ impl Run {
                 }
             }
         }
+        // 本人が写しても動かしてもいない中身が、1つのまとまりに2つ残らない
+        // （中身はどれも違うので、2つあれば、写しが勝手に増えた）
+        for (i, areas) in shapes.iter().enumerate() {
+            for shape in areas {
+                let mut seen = HashSet::new();
+                for (path, (body, _)) in shape {
+                    if !path.ends_with('/') && !seen.insert(body) && !self.book.borrow().twice.contains(body) {
+                        return Err(format!("{i}: 同じ中身が2つある {path}"));
+                    }
+                }
+            }
+        }
         // 2. 本人が作った中身は、フォルダ、サーバーの履歴、ゴミ箱のどれかにある
         let book = self.book.borrow();
         let here: HashSet<&str> =

@@ -37,6 +37,9 @@ pub struct Book {
     pub next: HashMap<String, Vec<String>>,
     /// 本人が消した中身
     pub dead: HashSet<String>,
+    /// 本人が写したか、名前か場所を変えた中身。2つあってよい。
+    /// ほかの端末の操作と重なると、両方の結果が残る。控えをなくしたときも、写しと区別できない
+    pub twice: HashSet<String>,
     pub log: Vec<String>,
 }
 
@@ -131,6 +134,15 @@ impl Book {
         }
         how
     }
+    /// この道と、その中にあるものの中身を [`Book::twice`] に入れる
+    fn moved(&mut self, path: &Path) {
+        let inside = if path.is_dir() { entries(path) } else { vec![(path.to_path_buf(), false)] };
+        for (file, _) in inside.into_iter().filter(|e| !e.1) {
+            if let Ok(text) = fs::read_to_string(file) {
+                self.twice.insert(label(&text).to_string());
+            }
+        }
+    }
     /// 本人の操作を1つ。`roots` は、この端末のそろえるフォルダ
     pub fn user(&mut self, d: usize, roots: &[PathBuf]) {
         let root = roots[self.rng.below(roots.len())].clone();
@@ -162,11 +174,14 @@ impl Book {
                 if !free || to.starts_with(&from) {
                     return;
                 }
+                self.moved(&from);
                 fs::rename(&from, &to).unwrap();
                 format!("動かす {from:?} → {to:?}")
             }
             14 => {
                 let (Some(a), Some(b)) = (self.rng.pick(&files).cloned(), self.rng.pick(&files).cloned()) else { return };
+                self.moved(&a);
+                self.moved(&b);
                 let temp = root.join(".swap");
                 fs::rename(&a, &temp).unwrap();
                 if a != b {
@@ -184,6 +199,7 @@ impl Book {
             17 if free => {
                 let Some(from) = self.rng.pick(&files).cloned() else { return };
                 fs::copy(&from, &to).unwrap();
+                self.moved(&from);
                 format!("写す {from:?} → {to:?}")
             }
             18 => {
@@ -201,6 +217,7 @@ impl Book {
                 if to.exists() || from.file_name().unwrap() == ".eisdrive" {
                     return;
                 }
+                self.moved(&from);
                 fs::rename(&from, &to).unwrap();
                 format!("移す {from:?} → {to:?}")
             }

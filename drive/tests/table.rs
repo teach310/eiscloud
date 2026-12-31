@@ -208,6 +208,219 @@ fn an_item_is_taken_over_once() {
     assert!(matches!(&plan.acts[..], [Act::Know { id: a, .. }, Act::Put { id: b, .. }] if a == "x" && b == "new1"), "{plan:?}");
 }
 
+/// 控えをなくしたあと、大文字小文字だけ違う2つ、または重なってどけられた名前があっても、
+/// 同じ中身の件につなぐ。写しを作らない
+#[test]
+fn a_lost_record_does_not_copy_clashing_names() {
+    // 2つ目の件の名前：どける前と、どけたあと
+    for second in ["a.txt", "a (2).txt"] {
+        for flip in [false, true] {
+            let mut s = Set::new();
+            for (id, name, made, token) in [("x", "A.txt", 5, 11), ("y", second, 6, 12)] {
+                let mut item = node(Kind::File, name, None);
+                item.made = made;
+                s.server.insert(id.into(), There::Live(Box::new(live(item, blob(token)))));
+            }
+            let mut files = [("A.txt", 11), ("a.txt", 12)];
+            if flip {
+                files.reverse();
+            }
+            for (name, token) in files {
+                let e = s.entry(None, name, Sort::File, token);
+                s.scan[e].hash = Some(hash(token));
+            }
+            let plan = s.plan();
+            let mut known = Vec::new();
+            for act in &plan.acts {
+                match act {
+                    Act::Know { id, row } => known.push((id.as_str(), row.spot.name.as_str())),
+                    // どける前は、名前を変えて書くだけ
+                    Act::Put { id, node, .. } => assert_eq!((id.as_str(), node.name.as_str()), ("y", "a (2).txt"), "{plan:?}"),
+                    _ => panic!("{second} {flip}: {plan:?}"),
+                }
+            }
+            known.sort();
+            assert_eq!(known, [("x", "A.txt"), ("y", "a.txt")], "{second} {flip}");
+        }
+    }
+}
+
+/// 中のフォルダも同じ。どけるのを待っているフォルダと、その中のファイル
+#[test]
+fn a_lost_record_does_not_copy_clashing_folders() {
+    for second in ["a", "a (2)"] {
+        let mut s = Set::new();
+        for (id, name, made) in [("x", "A", 5), ("y", second, 6)] {
+            let mut item = node(Kind::Dir, name, None);
+            item.made = made;
+            s.server.insert(id.into(), There::Live(Box::new(live(item, None))));
+        }
+        s.server.insert("f".into(), There::Live(Box::new(live(node(Kind::File, "b.txt", Some("y")), blob(11)))));
+        s.entry(None, "A", Sort::Dir, 0);
+        let dir = s.entry(None, "a", Sort::Dir, 0);
+        let e = s.entry(Some(dir), "b.txt", Sort::File, 11);
+        s.scan[e].hash = Some(hash(11));
+        let plan = s.plan();
+        let items: Vec<_> = plan.item.iter().map(|i| i.as_deref()).collect();
+        assert_eq!(items, [Some("x"), Some("y"), Some("f")], "{second}: {plan:?}");
+    }
+}
+
+/// 「名前 (2)」につなぐのは、元の名前の件がほかにあるときだけ。なければ、本人が変えた名前かもしれない
+#[test]
+fn a_numbered_name_alone_is_not_taken_over() {
+    let mut s = Set::new();
+    s.server.insert("x".into(), There::Live(Box::new(live(node(Kind::File, "a (2).txt", None), blob(11)))));
+    let e = s.entry(None, "a.txt", Sort::File, 11);
+    s.scan[e].hash = Some(hash(11));
+    assert_eq!(s.words(), "書く 置く");
+}
+
+/// `items` は（件の ID、名前、入っているフォルダ、作った時刻、中身）。`files` は（名前、中身）。
+/// 中身が 0 のファイルは、まだハッシュを読んでいない。つないだ（件の ID、名前）と、ほかの操作を返す
+fn take_over(items: &[(&str, &str, Option<&str>, i64, u64)], files: &[(&str, u64)]) -> (Vec<(String, String)>, Plan) {
+    let mut s = Set::new();
+    for &(id, name, parent, made, token) in items {
+        let mut item = node(Kind::File, name, parent);
+        item.made = made;
+        s.server.insert(id.into(), There::Live(Box::new(live(item, blob(token)))));
+    }
+    for &(name, token) in files {
+        let e = s.entry(None, name, Sort::File, token);
+        s.scan[e].hash = (token != 0).then(|| hash(token));
+    }
+    let plan = s.plan();
+    let mut known: Vec<_> = plan
+        .acts
+        .iter()
+        .filter_map(|a| match a {
+            Act::Know { id, row } => Some((id.to_string(), row.spot.name.clone())),
+            _ => None,
+        })
+        .collect();
+    known.sort();
+    (known, plan)
+}
+
+fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+    of.iter().map(|&(id, name)| (id.into(), name.into())).collect()
+}
+
+/// 同じ字の名前でつながる件は、ゆるい名前のファイルが先に取らない。中身が同じでも、まだ読んでいなくても
+#[test]
+fn an_exact_name_comes_first() {
+    let items = [("x", "A.txt", None, 5, 11), ("y", "a (2).txt", None, 6, 12)];
+    // 名前の順では a (2).txt より a.TXT、a.txt があとでも先でも同じ
+    let (known, _) = take_over(&items, &[("A.txt", 11), ("a (2).txt", 12), ("a.txt", 12)]);
+    assert_eq!(known, pairs(&[("x", "A.txt"), ("y", "a (2).txt")]));
+    let (known, _) = take_over(&items, &[("A.txt", 11), ("a (2).txt", 0), ("a.txt", 12)]);
+    assert_eq!(known, pairs(&[("x", "A.txt")]));
+}
+
+/// わざと作った写し（同じ中身の a.txt と a (2).txt）は、2つのまま、名前も変わらない
+#[test]
+fn a_copy_of_my_own_stays_two() {
+    let items = [("x", "a.txt", None, 5, 11), ("y", "a (2).txt", None, 6, 11)];
+    for files in [[("a.txt", 11), ("a (2).txt", 11)], [("a (2).txt", 11), ("a.txt", 11)]] {
+        let (known, plan) = take_over(&items, &files);
+        assert_eq!(known, pairs(&[("x", "a.txt"), ("y", "a (2).txt")]));
+        assert_eq!(plan.acts.len(), 2, "{plan:?}");
+    }
+}
+
+/// 消した件と、ほかのフォルダの件には、ゆるい名前でつながない
+#[test]
+fn near_names_reach_only_live_items_in_the_same_folder() {
+    // ほかのフォルダ
+    let mut s = Set::new();
+    s.server.insert("d".into(), There::Live(Box::new(live(node(Kind::Dir, "sub", None), None))));
+    s.server.insert("x".into(), There::Live(Box::new(live(node(Kind::File, "A.txt", Some("d")), blob(11)))));
+    s.server.insert("y".into(), There::Live(Box::new(live(node(Kind::File, "a (2).txt", Some("d")), blob(11)))));
+    let e = s.entry(None, "a.txt", Sort::File, 11);
+    s.scan[e].hash = Some(hash(11));
+    let plan = s.plan();
+    assert!(!plan.acts.iter().any(|a| matches!(a, Act::Know { .. })), "{plan:?}");
+
+    // 消した件。元の名前の件が消えていれば、「名前 (2)」にもつながない
+    for gone in ["x", "y"] {
+        let mut s = Set::new();
+        for (id, name) in [("x", "A.txt"), ("y", "a (2).txt")] {
+            let item = node(Kind::File, name, None);
+            let there =
+                if id == gone { There::Gone(None) } else { There::Live(Box::new(live(item, blob(if id == "x" { 12 } else { 11 })))) };
+            s.server.insert(id.into(), there);
+        }
+        let e = s.entry(None, "a.txt", Sort::File, 11);
+        s.scan[e].hash = Some(hash(11));
+        let plan = s.plan();
+        assert!(!plan.acts.iter().any(|a| matches!(a, Act::Know { .. })), "{gone}: {plan:?}");
+    }
+}
+
+/// 親が決まらない件（親の形が読めない、親のフォルダが消えた）は、最上位のファイルにつながない
+#[test]
+fn an_item_without_a_folder_is_not_taken_over() {
+    for strange in [true, false] {
+        // 件は（名前、親があるか、作った時刻、中身）。つないだ件の ID を返す
+        let linked = |items: &[(&str, bool, i64, u64)]| {
+            let mut s = Set::new();
+            let parent = if strange { There::Strange } else { There::Gone(None) };
+            s.server.insert("p".into(), parent);
+            for (i, &(name, orphan, made, token)) in items.iter().enumerate() {
+                let mut item = node(Kind::File, name, orphan.then_some("p"));
+                item.made = made;
+                s.server.insert(format!("x{i}"), There::Live(Box::new(live(item, blob(token)))));
+            }
+            let e = s.entry(None, "a.txt", Sort::File, 11);
+            s.scan[e].hash = Some(hash(11));
+            let plan = s.plan();
+            let ids = plan.acts.iter().filter_map(|a| match a {
+                Act::Know { id, .. } => Some(id.to_string()),
+                _ => None,
+            });
+            ids.collect::<Vec<_>>()
+        };
+        assert!(linked(&[("a.txt", true, 5, 11)]).is_empty(), "{strange}");
+        assert!(linked(&[("a.txt", false, 5, 12), ("a (2).txt", true, 6, 11)]).is_empty(), "{strange}");
+        // 古いほうが、親の決まらない件でも、最上位の件につなぐ
+        assert_eq!(linked(&[("a.txt", true, 5, 11), ("a.txt", false, 6, 11)]), ["x1"], "{strange}");
+    }
+}
+
+/// 前の段でつないだファイルの名前は、「名前 (2)」の段では守らない
+#[test]
+fn a_linked_file_no_longer_holds_its_name() {
+    let items = [("z", "b.txt", None, 4, 19), ("x", "B (2).txt", None, 5, 11), ("y", "b (2).txt", None, 6, 12)];
+    let (known, _) = take_over(&items, &[("b (2).txt", 11), ("b.txt", 12)]);
+    assert_eq!(known, pairs(&[("x", "b (2).txt"), ("y", "b.txt")]));
+}
+
+/// 候補が2つ以上でも、ファイルが2つ以上でも、並び順で答えが変わらない
+#[test]
+fn taking_over_does_not_depend_on_order() {
+    for _ in 0..20 {
+        // 候補が2つ：古いものにつなぐ
+        let items = [("x", "A.txt", None, 5, 11), ("z", "a (3).txt", None, 7, 12), ("y", "a (2).txt", None, 6, 12)];
+        let (known, _) = take_over(&items, &[("A.txt", 11), ("a.txt", 12)]);
+        assert_eq!(known, pairs(&[("x", "A.txt"), ("y", "a.txt")]));
+    }
+    // ファイルが2つ：名前の順で先のもの
+    let items = [("x", "A.txt", None, 5, 11), ("y", "a (2).txt", None, 6, 12)];
+    for files in [[("a.TXT", 12), ("a.txt", 12)], [("a.txt", 12), ("a.TXT", 12)]] {
+        let (known, _) = take_over(&items, &files);
+        assert_eq!(known, pairs(&[("y", "a.TXT")]));
+    }
+}
+
+/// サーバーの名前のところに、中身の違うファイルがあるときは、そこへ動かす形でつながない
+#[test]
+fn a_near_name_is_not_moved_onto_another_file() {
+    let items = [("x", "A.txt", None, 5, 11), ("y", "a (2).txt", None, 6, 12)];
+    let (known, plan) = take_over(&items, &[("A.txt", 11), ("a (2).txt", 13), ("a.txt", 12)]);
+    assert_eq!(known, pairs(&[("x", "A.txt")]));
+    assert!(!plan.acts.iter().any(|a| matches!(a, Act::Move { .. } | Act::Replace { .. })), "{plan:?}");
+}
+
 /// 3つがほとんど同じでも、することがある件
 #[test]
 fn small_differences_are_not_skipped() {

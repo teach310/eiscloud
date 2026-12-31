@@ -17,8 +17,10 @@ pub const LOST_NAME: &str = "戻したもの";
 /// 置かない訳
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Why {
-    /// 名前や親が決まるのを待つ
+    /// 同じ名前になったので、名前が決まるのを待つ（中のものも）
     Wait,
+    /// 親が決まらないので、待つ（中のものも）。どのフォルダの件か分からない
+    Orphan,
     /// 道が長すぎる
     Long,
     /// 送らない決まりの名前
@@ -114,13 +116,13 @@ pub fn resolve<'a>(server: &'a Server, known: impl Fn(&Id) -> bool, place: Place
     for (&id, at) in &up {
         match at {
             Up::In(parent) => inside.entry(*parent).or_default().push(id),
-            Up::Wait => drop(tree.want.insert(id, Want { parent: None, name: Cow::Borrowed(""), depth: 0, not: Some(Why::Wait) })),
+            Up::Wait => drop(tree.want.insert(id, Want { parent: None, name: Cow::Borrowed(""), depth: 0, not: Some(Why::Orphan) })),
         }
     }
     // 上から順に、名前と道の長さを決める
     let units = |s: &str| if place.os == Os::Windows { s.encode_utf16().count() } else { s.len() };
     let mut dirs: Vec<(Option<&str>, usize, usize, Option<Why>)> = vec![(None, place.root, 0, None)];
-    dirs.extend(up.iter().filter(|(_, at)| **at == Up::Wait).map(|(id, _)| (Some(*id), 0, 0, Some(Why::Wait))));
+    dirs.extend(up.iter().filter(|(_, at)| **at == Up::Wait).map(|(id, _)| (Some(*id), 0, 0, Some(Why::Orphan))));
     drop(up);
     while let Some((dir, length, depth, not)) = dirs.pop() {
         let Some(mut ids) = inside.remove(&dir) else { continue };
