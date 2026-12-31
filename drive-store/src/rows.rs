@@ -72,14 +72,23 @@ pub(crate) fn remove(db: &Connection, space: i64, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// 件数から、先に用意する行の数を決める。件数がおかしくても大きく取りすぎないように、上限を置く。超えた分は、読みながら伸ばす
+fn room(count: i64) -> usize {
+    const MOST: usize = 100_000;
+    usize::try_from(count).map_or(0, |n| n.min(MOST))
+}
+
 pub(crate) fn read(db: &Connection, space: i64) -> Result<Rows> {
     let mut stmt = db.prepare_cached(
         "SELECT id, kind, name, parent, place, content, past, made, mtime, exec, blob_file, blob_hash, blob_size,
             spot_parent, spot_name, ino, size, spot_mtime, ctime, seen, mine, again, confirmed, sent_at, fixes, fixes_at
          FROM rows WHERE space = ?",
     )?;
+    // 先に数えて、配列を1回で用意する。伸ばしながら集めると、伸ばす間は古い場所と新しい場所が並び、余りも残る。
+    // 件数は大きさの見当だけに使い、読む行は次の文が決める
+    let count: i64 = db.prepare_cached("SELECT count(*) FROM rows WHERE space = ?")?.query_row([space], |r| r.get(0))?;
     let mut found = stmt.query([space])?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(room(count));
     while let Some(r) = found.next()? {
         let kind = match r.get::<_, i64>(1)? {
             0 => Kind::Dir,
@@ -139,4 +148,16 @@ pub(crate) fn olds(db: &Connection, space: i64) -> Result<Vec<Left>> {
         out.push(Left { old, id: r.get(6)?, at: r.get(7)?, was: r.get(8)?, restore: r.get(9)? });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::room;
+
+    #[test]
+    fn room_stays_within_bounds() {
+        for (count, want) in [(i64::MIN, 0), (-1, 0), (0, 0), (10_000, 10_000), (100_001, 100_000), (i64::MAX, 100_000)] {
+            assert_eq!(room(count), want, "{count}");
+        }
+    }
 }
