@@ -26,7 +26,8 @@ fn read_code() -> io::Result<String> {
     Ok(line.trim().to_owned())
 }
 
-pub fn setup(arguments: &Arguments) -> Result<(), String> {
+/// `default` は、データのフォルダが決まった場所か
+pub fn setup(arguments: &Arguments, default: bool) -> Result<(), String> {
     let code = read_code().map_err(|_| "登録番号を読めません。1行で入れてください".to_owned())?;
     let request = Request {
         url: &arguments.url,
@@ -37,7 +38,12 @@ pub fn setup(arguments: &Arguments) -> Result<(), String> {
         create_family: arguments.family,
     };
     eisdrive_app::setup(&request, &connector()).map_err(|e| explain(&e))?;
-    println!("使い始める準備ができました。`eisdrive run --data <データのフォルダ>` で動かします");
+    let next = if default {
+        "eisdrive.app を開くと、動きます"
+    } else {
+        "`eisdrive run --data <データのフォルダ>` で動かします"
+    };
+    println!("使い始める準備ができました。{next}");
     Ok(())
 }
 

@@ -91,6 +91,8 @@ pub enum Action {
     /// 質問の番号を付ける。出し直して番号が替わったあとに押されても、新しい質問の答えにはならない
     Answer(u64, Answer),
     OpenFolder,
+    /// 「ログイン時に開く」を切り替える
+    ToggleLogin,
     Quit,
 }
 
@@ -101,6 +103,7 @@ impl Action {
             Action::Answer(no, Answer::Allow) => format!("allow:{no}"),
             Action::Answer(no, Answer::Restore) => format!("restore:{no}"),
             Action::OpenFolder => "open".into(),
+            Action::ToggleLogin => "login".into(),
             Action::Quit => "quit".into(),
         }
     }
@@ -109,6 +112,7 @@ impl Action {
             Some(("allow", no)) => no.parse().ok().map(|no| Action::Answer(no, Answer::Allow)),
             Some(("restore", no)) => no.parse().ok().map(|no| Action::Answer(no, Answer::Restore)),
             None if id == "open" => Some(Action::OpenFolder),
+            None if id == "login" => Some(Action::ToggleLogin),
             None if id == "quit" => Some(Action::Quit),
             _ => None,
         }
@@ -124,6 +128,12 @@ pub enum Row {
         action: Option<Action>,
         children: Vec<Row>,
     },
+    /// チェックの印が付く項目。押せる
+    Check {
+        text: String,
+        checked: bool,
+        action: Action,
+    },
     Separator,
 }
 
@@ -132,6 +142,15 @@ pub struct View {
     pub rows: Vec<Row>,
     pub picture: Picture,
     pub tooltip: String,
+}
+
+impl View {
+    /// 「ログイン時に開く」を、最後の行（終了）の前に足す
+    pub fn with_login(mut self, on: bool) -> View {
+        let row = Row::Check { text: "ログイン時に開く".into(), checked: on, action: Action::ToggleLogin };
+        self.rows.insert(self.rows.len().saturating_sub(1), row);
+        self
+    }
 }
 
 fn note(text: impl Into<String>) -> Row {

@@ -1,0 +1,53 @@
+#!/bin/sh
+# eisdrive.app を作る。作った Mac だけで使う形（ad-hoc の署名）。公証も配布もしない。
+# できる場所は target/eisdrive.app（CARGO_TARGET_DIR があれば、その中）。
+set -eu
+
+[ "$(uname)" = Darwin ] || { echo "Mac で実行してください" >&2; exit 1; }
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+target=${CARGO_TARGET_DIR:-target}
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' drive-desktop/Cargo.toml)
+
+# 実行ファイルに、本人のホームの道を残さない
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~" cargo build --release --locked -p eisdrive-desktop
+binary=$target/release/eisdrive
+if strings "$binary" | grep -qF "$HOME/"; then
+	echo "実行ファイルに、ホームの道が残っています" >&2
+	exit 1
+fi
+
+new=$target/eisdrive.app.new
+rm -rf "$new"
+mkdir -p "$new/Contents/MacOS"
+cp "$binary" "$new/Contents/MacOS/eisdrive"
+# バンドル ID は、drive-desktop/src/login.rs の LABEL と同じ
+cat >"$new/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>local.eisdrive</string>
+	<key>CFBundleName</key>
+	<string>eisdrive</string>
+	<key>CFBundleExecutable</key>
+	<string>eisdrive</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$version</string>
+	<key>CFBundleVersion</key>
+	<string>$version</string>
+	<key>LSUIElement</key>
+	<true/>
+</dict>
+</plist>
+PLIST
+plutil -lint -s "$new/Contents/Info.plist"
+codesign --force --sign - "$new"
+codesign --verify --strict "$new"
+
+rm -rf "$target/eisdrive.app"
+mv "$new" "$target/eisdrive.app"
+echo "作りました: $target/eisdrive.app"

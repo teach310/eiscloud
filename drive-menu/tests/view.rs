@@ -28,6 +28,7 @@ fn question(no: u64, topic: Topic, ids: usize, files: usize, examples: usize) ->
 fn parts(row: &Row) -> (&str, bool, Option<Action>, &[Row]) {
     match row {
         Row::Line { text, enabled, action, children } => (text, *enabled, *action, children),
+        Row::Check { text, action, .. } => (text, true, Some(*action), &[]),
         Row::Separator => ("-", false, None, &[]),
     }
 }
@@ -276,4 +277,14 @@ fn 四つの絵は大きさが正しく互いに違う() {
             assert!(a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a[3].abs_diff(b[3]) > 128).count() > 150);
         }
     }
+}
+
+#[test]
+fn ログイン時に開くは_終了の前に足す() {
+    for on in [false, true] {
+        let v = plain(Status::Synced).with_login(on);
+        assert_eq!(texts(&v.rows), ["そろっています", "-", "フォルダを開く", "ログイン時に開く", "eisdrive を終了"]);
+        assert_eq!(v.rows[3], Row::Check { text: "ログイン時に開く".into(), checked: on, action: Action::ToggleLogin });
+    }
+    assert_eq!(Action::parse(&Action::ToggleLogin.id()), Some(Action::ToggleLogin));
 }
