@@ -337,6 +337,12 @@ impl Cloud {
         })
     }
 
+    /// まとまりが届いた順を比べる番号（サーバーの通し番号）。小さいほうが先。共有を切り替えると、後ろに付け直される。
+    /// この端末がまだサーバーから受け取っていないまとまりは None
+    pub fn group_seq(&self, group: &str) -> Result<Option<i64>> {
+        self.store.read(|tx| tx.get("SELECT seq FROM groups WHERE k = ? AND ready = 1", [group], |r| r.get(0)))
+    }
+
     /// まとまりの中の件を、1つずつ渡す。全部をメモリに載せない。each の中から、この [`Cloud`] を呼ばないこと
     pub fn each_item(&self, group: &str, mut each: impl FnMut(ItemView)) -> Result<()> {
         let person = self.person().unwrap_or_default();

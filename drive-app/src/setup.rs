@@ -377,10 +377,21 @@ async fn synced(cloud: &Cloud) -> Result<(), Error> {
     }
 }
 
-/// 見えているまとまりのうち、ID のいちばん小さいもの。どの端末でも、同じものになる
+/// 見えているまとまりのうち、サーバーに一番先に届いたもの。自分で作ったものを受け取ったあとなら、
+/// それより先に届いたものも必ず見えているので、同時に作った端末どうしでも、同じものになる。
+/// ID の順にはしない。あとから届いたものの ID が小さいと、先に決めた端末と食い違う
 fn find(cloud: &Cloud, scope: Scope) -> Result<Option<String>, Error> {
-    let groups = cloud.groups(SERVICE)?.into_iter();
-    Ok(groups.filter(|g| g.scope == scope && (g.mine || scope == Scope::Family)).map(|g| g.group).min())
+    let mut first: Option<(i64, String)> = None;
+    for g in cloud.groups(SERVICE)? {
+        if g.scope != scope || !(g.mine || scope == Scope::Family) {
+            continue;
+        }
+        let Some(seq) = cloud.group_seq(&g.group)? else { continue };
+        if first.as_ref().is_none_or(|(before, _)| seq < *before) {
+            first = Some((seq, g.group));
+        }
+    }
+    Ok(first.map(|(_, group)| group))
 }
 
 /// 同期が最後まで終わってから探し、なければ作って、サーバーが受け取ったことを確認する
