@@ -35,8 +35,10 @@ mkdir "$new/Contents/Resources"
 iconset=$target/Eisdrive.iconset
 rm -rf "$iconset"
 mkdir "$iconset"
+# 16x16 と 32x32 の 1x は入れない（macOS 26 で、小さいサイズに灰色の枠が付く）
 for size in 16 32 128 256 512; do
 	for scale in 1 2; do
+		[ $scale = 1 ] && [ $size -le 32 ] && continue
 		suffix=
 		[ $scale = 1 ] || suffix=@2x
 		out=$iconset/icon_${size}x$size$suffix.png
