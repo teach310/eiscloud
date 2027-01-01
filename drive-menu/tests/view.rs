@@ -48,16 +48,17 @@ fn asked(q: &Question) -> View {
 #[test]
 fn 様子ごとの行と絵と説明() {
     let v = plain(Status::Synced);
-    assert_eq!(texts(&v.rows), ["そろっています", "-", "フォルダを開く", "Eisdrive を終了"]);
-    assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Synced, "Eisdrive：そろっています"));
+    assert_eq!(texts(&v.rows), ["同期済み", "-", "フォルダを開く", "一時停止", "Eisdrive を終了"]);
+    assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Synced, "Eisdrive：同期済み"));
     assert!(!parts(&v.rows[0]).1, "様子の行は押せない");
     assert_eq!(parts(&v.rows[2]).2, Some(Action::OpenFolder));
-    assert_eq!(parts(&v.rows[3]).2, Some(Action::Quit));
+    assert_eq!(parts(&v.rows[3]).2, Some(Action::Pause));
+    assert_eq!(parts(&v.rows[4]).2, Some(Action::Quit));
 
     let v = plain(Status::Sending { left: 3 });
-    assert_eq!((v.picture, parts(&v.rows[0]).0), (Picture::Sending, "送っています（残り 3 件）"));
+    assert_eq!((v.picture, parts(&v.rows[0]).0), (Picture::Sending, "同期中（残り 3 件）"));
     let v = plain(Status::Sending { left: u64::MAX });
-    assert_eq!(parts(&v.rows[0]).0, "送っています（残り 18,446,744,073,709,551,615 件）");
+    assert_eq!(parts(&v.rows[0]).0, "同期中（残り 18,446,744,073,709,551,615 件）");
 
     for (reason, text) in REASONS {
         let v = plain(Status::Stopped(reason));
@@ -79,7 +80,7 @@ fn フォルダの様子は止まる理由になる() {
 fn 開けないフォルダの行は押せない() {
     let v = view(Status::Synced, &[], &BTreeSet::new(), false);
     assert!(!parts(&v.rows[2]).1);
-    assert!(parts(&v.rows[3]).1);
+    assert!(parts(&v.rows[3]).1 && parts(&v.rows[4]).1);
 }
 
 #[test]
@@ -119,11 +120,11 @@ fn 答えを待つほうを優先し理由は行に出す() {
 }
 
 #[test]
-fn 答えを送った質問が残る間は_そろっていますと出さない() {
+fn 答えを送った質問が残る間は_同期済みと出さない() {
     let q = question(1, Topic::DeletedHere, 12, 12, 10);
     let v = view(Status::Synced, std::slice::from_ref(&q), &BTreeSet::from([1]), true);
-    assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Sending, "Eisdrive：そろえています"));
-    assert_eq!(parts(&v.rows[0]).0, "そろえています");
+    assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Sending, "Eisdrive：同期中"));
+    assert_eq!(parts(&v.rows[0]).0, "同期中");
     // ほかに答えていない質問があれば、待っている
     let other = question(2, Topic::DeletedThere, 3, 3, 3);
     let v = view(Status::Synced, &[q, other], &BTreeSet::from([1]), true);
@@ -178,7 +179,7 @@ fn 質問は番号の順に1つ1行() {
     let mut board = Board::default();
     board.show(&[&a, &b]);
     let v = board.view(true);
-    assert_eq!(v.rows.len(), 6);
+    assert_eq!(v.rows.len(), 7);
     assert!(parts(&v.rows[1]).0.contains("12 件なくなりました"));
     assert!(parts(&v.rows[2]).0.contains("60 件の中身"));
 }
@@ -256,7 +257,14 @@ fn 同じ中身なら同じ見た目() {
 
 #[test]
 fn 項目の番号から動きに戻せる() {
-    for action in [Action::Answer(0, Answer::Allow), Action::Answer(u64::MAX, Answer::Restore), Action::OpenFolder, Action::Quit] {
+    for action in [
+        Action::Answer(0, Answer::Allow),
+        Action::Answer(u64::MAX, Answer::Restore),
+        Action::OpenFolder,
+        Action::Pause,
+        Action::Resume,
+        Action::Quit,
+    ] {
         assert_eq!(Action::parse(&action.id()), Some(action));
     }
     for bad in ["", "allow:", "allow:x", "open:1", "other"] {
@@ -265,8 +273,8 @@ fn 項目の番号から動きに戻せる() {
 }
 
 #[test]
-fn 四つの絵は大きさが正しく互いに違う() {
-    let icons = [Picture::Synced, Picture::Sending, Picture::Stopped, Picture::Asking].map(icon::draw);
+fn 五つの絵は大きさが正しく互いに違う() {
+    let icons = [Picture::Synced, Picture::Sending, Picture::Stopped, Picture::Asking, Picture::Paused].map(icon::draw);
     for (i, a) in icons.iter().enumerate() {
         assert_eq!(a.len(), (icon::SIZE * icon::SIZE * 4) as usize);
         assert!(a.chunks(4).any(|p| p[3] == 255) && a.chunks(4).any(|p| p[3] == 0));
@@ -283,8 +291,8 @@ fn 四つの絵は大きさが正しく互いに違う() {
 fn ログイン時に開くは_終了の前に足す() {
     for on in [false, true] {
         let v = plain(Status::Synced).with_login(on);
-        assert_eq!(texts(&v.rows), ["そろっています", "-", "フォルダを開く", "ログイン時に開く", "Eisdrive を終了"]);
-        assert_eq!(v.rows[3], Row::Check { text: "ログイン時に開く".into(), checked: on, action: Action::ToggleLogin });
+        assert_eq!(texts(&v.rows), ["同期済み", "-", "フォルダを開く", "一時停止", "ログイン時に開く", "Eisdrive を終了"]);
+        assert_eq!(v.rows[4], Row::Check { text: "ログイン時に開く".into(), checked: on, action: Action::ToggleLogin });
     }
     assert_eq!(Action::parse(&Action::ToggleLogin.id()), Some(Action::ToggleLogin));
 }
@@ -303,4 +311,41 @@ fn 様子の行と印だけなら_作り直さない() {
     }
     let answered = view(Status::Synced, &[question(1, Topic::DeletedHere, 2, 2, 2)], &BTreeSet::from([1]), true);
     assert!(!same_items(&asking, &answered.with_login(false).rows));
+}
+
+#[test]
+fn 一時停止中は_質問を出さず_再開を出す() {
+    let q = question(1, Topic::DeletedHere, 12, 12, 10);
+    for (questions, sent) in [(vec![], vec![]), (vec![q.clone()], vec![]), (vec![q], vec![1])] {
+        for folder in [true, false] {
+            let v = view(Status::Paused, &questions, &sent.iter().copied().collect(), folder);
+            assert_eq!(texts(&v.rows), ["一時停止中", "-", "フォルダを開く", "再開", "Eisdrive を終了"]);
+            assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Paused, "Eisdrive：一時停止中"));
+            assert_eq!(parts(&v.rows[2]).1, folder);
+            assert_eq!(parts(&v.rows[3]), ("再開", true, Some(Action::Resume), &[][..]));
+            assert!(parts(&v.rows[4]).1);
+        }
+    }
+    let v = view(Status::Paused, &[], &BTreeSet::new(), true).with_login(true);
+    assert_eq!(texts(&v.rows), ["一時停止中", "-", "フォルダを開く", "再開", "ログイン時に開く", "Eisdrive を終了"]);
+}
+
+#[test]
+fn 一時停止と再開で_項目を作り直す() {
+    let (running, paused) = (plain(Status::Synced).rows, plain(Status::Paused).rows);
+    assert!(!same_items(&running, &paused) && !same_items(&paused, &running));
+}
+
+#[test]
+fn 再開すると_答えていない質問がまた出て押せる() {
+    let q = question(1, Topic::DeletedHere, 12, 12, 10);
+    let mut board = Board::default();
+    board.show(&[&q]);
+    board.set_status(Status::Paused);
+    assert_eq!(board.view(true).rows.len(), 5);
+    board.set_status(Status::Checking);
+    let v = board.view(true);
+    assert_eq!((v.picture, parts(&v.rows[1]).1), (Picture::Asking, true));
+    board.press(1, Answer::Allow);
+    assert_eq!(board.answers(), [(1, Answer::Allow)]);
 }

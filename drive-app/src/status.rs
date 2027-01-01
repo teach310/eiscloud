@@ -1,4 +1,4 @@
-//! 見直しの結果などから、本人に見せる様子を決める。時計には触らない。迷ったら「そろっています」にしない。
+//! 見直しの結果などから、本人に見せる様子を決める。時計には触らない。迷ったら「同期済み」にしない。
 
 use eisdrive_link::{Code, Outcome};
 use eisdrive_menu::{Reason, Status};
@@ -172,6 +172,7 @@ mod tests {
                         Status::Unsent { .. } => !bit(0) && kept,
                         Status::Synced | Status::Checking => !bit(0) && !kept,
                         Status::Stopped(reason) => reason == Reason::ServerFull && bit(7),
+                        Status::Paused => false,
                     };
                     assert_eq!(status(&facts) == Status::Stopped(Reason::ServerFull), bit(7), "{facts:?}");
                     assert!(shown, "{facts:?}");

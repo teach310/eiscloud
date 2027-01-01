@@ -37,6 +37,8 @@ struct Shared {
     clicked: AtomicBool,
     /// 本人が答えたときに呼ぶ
     answered: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// 本人が「一時停止」（true）か「再開」（false）を押したときに呼ぶ
+    paused: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
     /// なければ、項目を出さない
     login: OnceLock<Box<dyn LoginItem>>,
 }
@@ -72,6 +74,11 @@ impl Handle {
     /// 答えは [`Ask::answers`] で受け取る
     pub fn on_answer(&self, call: impl Fn() + Send + Sync + 'static) {
         let _ = self.0.answered.set(Box::new(call));
+    }
+    /// 本人が「一時停止」（true）か「再開」（false）を押すたびに呼ぶものを決める。1回だけ効く。
+    /// 主スレッドから呼ぶので、すぐ返ること。メニューは、[`Handle::set_status`] で様子が替わるまで変わらない
+    pub fn on_pause(&self, call: impl Fn(bool) + Send + Sync + 'static) {
+        let _ = self.0.paused.set(Box::new(call));
     }
     /// 「ログイン時に開く」の項目を出す。1回だけ効く
     pub fn login_item(&self, item: impl LoginItem + 'static) {
@@ -116,6 +123,7 @@ impl App {
             open: AtomicBool::new(false),
             clicked: AtomicBool::new(false),
             answered: OnceLock::new(),
+            paused: OnceLock::new(),
             login: OnceLock::new(),
         });
         Ok(App { events, shared, folder })
@@ -145,6 +153,11 @@ impl App {
                 }
                 // 押した項目の印は勝手に替わるので、実際の様子に合わせ直す
                 shared.wake();
+            }
+            Some(action @ (Action::Pause | Action::Resume)) => {
+                if let Some(paused) = shared.paused.get() {
+                    paused(action == Action::Pause);
+                }
             }
             Some(Action::Quit) => Handle(shared.clone()).quit(),
             None => {}

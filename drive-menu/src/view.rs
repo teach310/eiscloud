@@ -18,6 +18,8 @@ pub enum Status {
         left: u64,
     },
     Stopped(Reason),
+    /// 本人が止めた
+    Paused,
 }
 
 /// 止まっている理由
@@ -83,6 +85,8 @@ pub enum Picture {
     Stopped,
     /// 答えを待っている
     Asking,
+    /// 本人が止めた
+    Paused,
 }
 
 /// 押したときの動き
@@ -93,6 +97,8 @@ pub enum Action {
     OpenFolder,
     /// 「ログイン時に開く」を切り替える
     ToggleLogin,
+    Pause,
+    Resume,
     Quit,
 }
 
@@ -104,6 +110,8 @@ impl Action {
             Action::Answer(no, Answer::Restore) => format!("restore:{no}"),
             Action::OpenFolder => "open".into(),
             Action::ToggleLogin => "login".into(),
+            Action::Pause => "pause".into(),
+            Action::Resume => "resume".into(),
             Action::Quit => "quit".into(),
         }
     }
@@ -113,6 +121,8 @@ impl Action {
             Some(("restore", no)) => no.parse().ok().map(|no| Action::Answer(no, Answer::Restore)),
             None if id == "open" => Some(Action::OpenFolder),
             None if id == "login" => Some(Action::ToggleLogin),
+            None if id == "pause" => Some(Action::Pause),
+            None if id == "resume" => Some(Action::Resume),
             None if id == "quit" => Some(Action::Quit),
             _ => None,
         }
@@ -176,6 +186,9 @@ fn button(text: &str, enabled: bool, action: Action) -> Row {
 
 /// `sent` は、答えを送った質問の番号。`folder` は、そろえるフォルダを開けるか
 pub fn view(status: Status, questions: &[Question], sent: &BTreeSet<u64>, folder: bool) -> View {
+    // 止めている間は、質問を出さない。再開したあとの見直しで、また出る
+    let paused = status == Status::Paused;
+    let questions = if paused { &[][..] } else { questions };
     let asking = questions.iter().any(|q| !sent.contains(&q.no));
     // 答えを送った質問が残っている間は、次の見直しが終わっていない。前の様子が Synced でも、そろったとは言わない
     let status = match status {
@@ -184,17 +197,19 @@ pub fn view(status: Status, questions: &[Question], sent: &BTreeSet<u64>, folder
     };
     let now = match status {
         Status::Stopped(reason) => format!("止まっています：{}", reason.text()),
-        Status::Sending { left } => format!("送っています（残り {} 件）", grouped(left)),
-        Status::Checking => "そろえています".into(),
-        Status::Unsent { left } => format!("そろえられないものがあります（{} 件）", grouped(left)),
+        Status::Sending { left } => format!("同期中（残り {} 件）", grouped(left)),
+        Status::Checking => "同期中".into(),
+        Status::Unsent { left } => format!("同期できないファイルがあります（{} 件）", grouped(left)),
         Status::Synced if asking => "答えを待っています".into(),
-        Status::Synced => "そろっています".into(),
+        Status::Synced => "同期済み".into(),
+        Status::Paused => "一時停止中".into(),
     };
     let picture = match status {
         _ if asking => Picture::Asking,
         Status::Synced => Picture::Synced,
         Status::Sending { .. } | Status::Checking => Picture::Sending,
         Status::Unsent { .. } | Status::Stopped(_) => Picture::Stopped,
+        Status::Paused => Picture::Paused,
     };
     let tooltip = if asking { "Eisdrive：答えを待っています".into() } else { format!("Eisdrive：{now}") };
 
@@ -202,6 +217,8 @@ pub fn view(status: Status, questions: &[Question], sent: &BTreeSet<u64>, folder
     rows.extend(questions.iter().map(|q| question(q, sent.contains(&q.no))));
     rows.push(Row::Separator);
     rows.push(button("フォルダを開く", folder, Action::OpenFolder));
+    let (text, action) = if paused { ("再開", Action::Resume) } else { ("一時停止", Action::Pause) };
+    rows.push(button(text, true, action));
     rows.push(button("Eisdrive を終了", true, Action::Quit));
     View { rows, picture, tooltip }
 }

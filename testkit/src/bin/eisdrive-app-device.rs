@@ -30,11 +30,14 @@ use eisdrive::ports::{Ask, Bin};
 use eisdrive_app::pace::Times;
 use eisdrive_app::{Config, Connector, Front, Note, Options, Request, Signals, Status, run, setup};
 
-/// 次にそこを通ったら、強制終了する。`BREAK` は、通信用のスレッドを止める
+/// 次にそこを通ったら、強制終了する。`BREAK` は、通信用のスレッドを止める。`STALL` は、送る途中で止まる
 const SEND: u8 = 1;
 const TRASH: u8 = 2;
 const GROUP: u8 = 3;
 const BREAK: u8 = 4;
+/// 次の2つ目より後の部分は、返事が来ないまま待つ。そこまで来たら `STALLED`
+const STALL: u8 = 5;
+const STALLED: u8 = 6;
 
 type Die = Arc<AtomicU8>;
 
@@ -61,6 +64,9 @@ impl Net for Dying {
         // 1つ目の部分は送り終えている
         if part.part > 0 && self.die.load(Ordering::SeqCst) == SEND {
             std::process::abort();
+        }
+        if part.part > 0 && self.die.compare_exchange(STALL, STALLED, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return Box::pin(std::future::pending());
         }
         self.inner.send(key, part, body, sent)
     }
@@ -261,11 +267,22 @@ fn main() {
                     "trash" => TRASH,
                     "group" => GROUP,
                     "break" => BREAK,
+                    "stall" => STALL,
                     _ => panic!("知らない場所"),
                 };
                 die.store(at, Ordering::SeqCst);
                 Ok("ok".into())
             }
+            // `answer` のすぐあとに `pause` を続けて送れる
+            ["pause"] => {
+                app.as_ref().expect("run").signals.pause();
+                Ok("ok".into())
+            }
+            ["resume"] => {
+                app.as_ref().expect("run").signals.resume();
+                Ok("ok".into())
+            }
+            ["stalled"] => Ok((die.load(Ordering::SeqCst) == STALLED).to_string()),
             ["quit"] => {
                 let mut app = app.take().expect("run");
                 app.signals.quit();
