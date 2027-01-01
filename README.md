@@ -11,6 +11,7 @@ iCloud のように使える、自宅サーバー。どのサービス（ファ�
 - **eisdrive のフォルダに書く所**（`drive-disk/`、Rust）：Linux と macOS のディスクの口と、何も上書きせず、途中で落ちても続けられる手順
 - **eisdrive の Mac だけの部分**（`drive-mac/`、Rust）：ゴミ箱と、フォルダの見張り。ほかの OS では空
 - **eisdrive のメニューバー**（`drive-menu/`、Rust）：様子と質問をメニューで見せ、答えを受ける。Mac だけ。まだ同期とはつながっていない
+  - Mac 版は、iCloud Drive などが使う File Provider を、あえて使わない。理由は [docs/file-provider.md](docs/file-provider.md)
 - **やりとりの型と上限**（`src/shared/`）：端末側が使う。サーバーの `server/src/protocol.rs` は、これと同じにする
 
 ## しくみ
