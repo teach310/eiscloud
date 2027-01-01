@@ -476,7 +476,9 @@ fn serve<B: Bin, A: Ask, F: Front>(
             unsynced: seen.unsynced,
             done: seen.done,
             waiting: seen.waiting,
-            settling: session.busy.get() || quiet_at.is_some() || confirm_at.is_some(),
+            // あとの確認（`confirm_at`）は入れない。そこまで待つものは `waiting` に、
+            // 本人に聞いている分はメニューの「答えを待っています」に出る
+            settling: session.busy.get() || quiet_at.is_some(),
         };
         let mut now = if session.engine.is_none() && outcome != Some(Outcome::Unregistered) {
             Status::Stopped(Reason::FolderMissing)
@@ -485,7 +487,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
         };
         // 止まっている様子でも、することがなければ捨てる。失敗のやり直しなど、先の予定を待っている分は数えない
         // （いつまでも待つことがある）
-        let calm = seen.done == 0 && !facts.settling && !sending(&facts);
+        let calm = seen.done == 0 && !facts.settling && confirm_at.is_none() && !sending(&facts);
         rest.looked(&options.times, mono(), calm);
         // 見ている間に合図が届いていれば、まだ確認していないことがある。合図の分は、次の回で見る
         match link.changes().try_recv() {

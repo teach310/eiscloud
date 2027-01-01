@@ -199,6 +199,44 @@ test('2台で置いたものが届く。何もなければ見直さない。サ�
   await two.ok('quit');
 });
 
+test('することがなければ、あとの確認を待たずに「同期済み」。消すのを保留している間は「同期中」', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.ok('setup', s.code());
+  await one.ok('run', 'patient');
+  await two.begin(s.code());
+  // synced() は時計を進めて合図を出すので、ここでは使わない。起動したあと
+  await one.shows('Synced');
+  // 変化のあと
+  writeFileSync(one.path('a'), 'a');
+  // 空のフォルダは止まるので、消さないものも置く
+  writeFileSync(one.path('b'), 'b');
+  await until(
+    () => `届かない：${one.last.status}`,
+    async () => Object.keys(two.files()).length === 2 && (await one.state()).status === 'Synced',
+  );
+  // 再開したあと
+  await one.ok('pause');
+  await one.shows('Paused');
+  await one.ok('resume');
+  await one.shows('Synced');
+
+  await one.history();
+  rmSync(one.path('a'));
+  await one.shows('Checking');
+  // 書いている途中のファイルを待つ時間（0.3 秒）を越えても、送る前は下がったまま
+  await sleep(3000);
+  assert.equal((await one.state()).status, 'Checking');
+  assert.ok(!(await one.history()).split(';').includes('Synced'));
+  assert.deepEqual(Object.keys(two.files()), ['a', 'b'], 'まだ送っていない');
+
+  await one.ok('later', 40_000);
+  await until(
+    () => `消えない：${one.last.status}`,
+    async () => !('a' in two.files()) && (await one.state()).status === 'Synced',
+  );
+});
+
 test('たくさん消すと聞く。「戻す」で戻り、「消してよい」で、もう1台ではゴミ箱に移る', async (t) => {
   const s = await site(t);
   const [one, two] = [await s.pc('one'), await s.pc('two')];
@@ -219,6 +257,14 @@ test('たくさん消すと聞く。「戻す」で戻り、「消してよい�
     assert.equal(Object.keys(two.files()).length, 20, '答える前は消えない');
     // 質問がある間、メニューは「同期済み」の代わりに「答えを待っています」を出す（drive-menu の view）
     assert.notEqual((await one.state()).questions, '-');
+    // 答える前にさらに消した分は、様子の材料に出ない。質問が残るので、メニューは「同期済み」にならない
+    rmSync(one.path(names[14]!));
+    await sleep(1500);
+    assert.notEqual((await one.state()).questions, '-');
+    assert.equal(Object.keys(two.files()).length, 20, 'さらに消した分も、答える前は消えない');
+    // 聞かれた分ではないので、戻しておく
+    writeFileSync(one.path(names[14]!), names[14]!);
+    await sleep(500);
     await one.ok('answer', one.last.questions.split(':')[0]!, answer);
   };
   await answered('restore');

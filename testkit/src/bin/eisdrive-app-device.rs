@@ -6,6 +6,7 @@
 //! <フォルダ> の中の `folders/` が、そろえる親のフォルダ。データは `data/`、ゴミ箱は `bin/`。
 //! フォルダの見張りは、短い間隔で一覧を比べて代わりにする。
 //! `run slow` は、合図から見直すまでを長くする（見直す前の様子を見る）。`history` は、前に聞いてから見せた様子。
+//! `run patient` は、35 秒後にあたる確認を、試験の間には来ない先にする。
 //! `run plain` は、間隔を本番の値にして、見張りを置かない（何もない間のメモリと CPU を測る）
 
 #![forbid(unsafe_code)]
@@ -163,7 +164,7 @@ struct App {
 }
 
 fn start(base: &Path, die: &Die, offset: &Arc<AtomicI64>, mode: &[&str]) -> Result<App, String> {
-    let (plain, slow) = (mode == ["plain"], mode == ["slow"]);
+    let (plain, slow, patient) = (mode == ["plain"], mode == ["slow"], mode == ["patient"]);
     let data = base.join("data");
     let config = Config::load(&data).map_err(|e| e.to_string())?.ok_or("使い始めていない")?;
     fs::create_dir_all(base.join("bin")).map_err(|e| e.to_string())?;
@@ -191,7 +192,7 @@ fn start(base: &Path, die: &Die, offset: &Arc<AtomicI64>, mode: &[&str]) -> Resu
             clock: Arc::new(move || clock() + offset.load(Ordering::SeqCst)),
             every: 100,
             quiet: 200,
-            confirm: 1500,
+            confirm: if patient { 600_000 } else { 1500 },
             offline_after: 700,
             retry: (300, 1000),
             times: Times { gather: if slow { 3000 } else { 100 }, most: if slow { 3000 } else { 1000 }, ..Times::default() },
