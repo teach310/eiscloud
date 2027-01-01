@@ -76,6 +76,15 @@ fn question(x: f32, y: f32) -> bool {
     x.hypot(y) <= 8.2 && !(hook || stem || dot)
 }
 
+/// 塗った角の丸い四角から、縦棒2本を抜く。中心が原点
+fn bars(x: f32, y: f32) -> bool {
+    const HALF: f32 = 7.4;
+    const CORNER: f32 = 1.5;
+    let square = (x.abs() - (HALF - CORNER)).max(0.0).hypot((y.abs() - (HALF - CORNER)).max(0.0)) <= CORNER;
+    let mark = [-3.4, 3.4].iter().any(|&cx| near(x, y, (cx, -4.2), (cx, 4.2)) <= 2.0);
+    square && !mark
+}
+
 fn inside(picture: Picture, x: f32, y: f32) -> bool {
     // 印の中心は、右下の (8.9, 8.9)
     let (bx, by) = (x - 8.9, y - 8.9);
@@ -84,5 +93,6 @@ fn inside(picture: Picture, x: f32, y: f32) -> bool {
         Picture::Sending => flake(x, y, true) || arrows(bx, by),
         Picture::Stopped => flake(x, y, true) || warning(bx, by),
         Picture::Asking => flake(x, y, true) || question(bx, by),
+        Picture::Paused => flake(x, y, true) || bars(bx, by),
     }
 }

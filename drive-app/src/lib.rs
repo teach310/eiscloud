@@ -6,6 +6,7 @@
 
 mod lock;
 pub mod pace;
+mod pause;
 mod run;
 pub mod setup;
 pub mod status;
@@ -20,6 +21,7 @@ use eiscloud_client::outside::{Net, Outside};
 pub use eisdrive_menu::{Reason, Status};
 pub use eisdrive_sync::{Note, Why};
 pub use lock::{Lock, lock};
+pub use pause::is_paused;
 pub use run::{Front, Options, Signals, run};
 pub use setup::{Config, Request, setup};
 

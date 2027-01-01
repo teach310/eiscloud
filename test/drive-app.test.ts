@@ -98,7 +98,7 @@ class Pc {
   }
 }
 
-/** pcs のフォルダが同じになって、どれも「そろっています」になる */
+/** pcs のフォルダが同じになって、どれも「同期済み」になる */
 async function synced(pcs: Pc[], area = MINE): Promise<void> {
   await until(
     () => `そろわない：${pcs.map((p) => `${p.last.status} ${Object.keys(p.files(area)).join(',')}`).join(' / ')}`,
@@ -217,7 +217,7 @@ test('たくさん消すと聞く。「戻す」で戻り、「消してよい�
     await one.ok('later', 120_000);
     await sleep(1500);
     assert.equal(Object.keys(two.files()).length, 20, '答える前は消えない');
-    // 質問がある間、メニューは「そろっています」の代わりに「答えを待っています」を出す（drive-menu の view）
+    // 質問がある間、メニューは「同期済み」の代わりに「答えを待っています」を出す（drive-menu の view）
     assert.notEqual((await one.state()).questions, '-');
     await one.ok('answer', one.last.questions.split(':')[0]!, answer);
   };
@@ -236,7 +236,7 @@ test('たくさん消すと聞く。「戻す」で戻り、「消してよい�
   assert.equal(readdirSync(join(two.base, 'bin')).length, 14);
 });
 
-test('ほかの端末の削除を移すのを保留している間は、「そろっています」にしない', async (t) => {
+test('ほかの端末の削除を移すのを保留している間は、「同期済み」にしない', async (t) => {
   const s = await site(t);
   const [one, two] = [await s.pc('one'), await s.pc('two')];
   await one.begin(s.code());
@@ -266,7 +266,7 @@ test('ほかの端末の削除を移すのを保留している間は、「そ�
   assert.ok(!(await two.history()).split(';').includes('Synced'));
   assert.deepEqual(Object.keys(two.files()), names, 'まだ移していない');
 
-  // 保留の時間が過ぎると聞く。移し終わったら「そろっています」
+  // 保留の時間が過ぎると聞く。移し終わったら「同期済み」
   await until(
     () => `聞かれない：${two.last.status}`,
     async () => (await two.state()).questions !== '-',
@@ -623,7 +623,7 @@ test('違う人の登録が残っていたら、setup も run も何も通信し
   await one.ok('quit');
 });
 
-test('通信の合図だけで、見直す前に「そろっています」を下げる', async (t) => {
+test('通信の合図だけで、見直す前に「同期済み」を下げる', async (t) => {
   const s = await site(t);
   const [one, two] = [await s.pc('one'), await s.pc('two')];
   await one.ok('setup', s.code());
@@ -705,6 +705,169 @@ test('サーバーの置き場がいっぱいなら、そう言う。空けば�
   await one.shows('Stopped(ServerFull)');
   writeFileSync(one.path('huge'), 'now small');
   await synced([one, two]);
+  await one.ok('quit');
+  await two.ok('quit');
+});
+
+/** 止めたあと。時計を進めてフォルダの合図を出しても、見直さず、様子も変わらない */
+async function still(pc: Pc): Promise<void> {
+  await pc.shows('Paused');
+  await pc.history();
+  const { looks } = await pc.state();
+  for (let i = 0; i < 3; i++) {
+    await pc.ok('later', 120_000);
+    await sleep(700);
+  }
+  assert.equal((await pc.state()).looks, looks);
+  assert.equal(await pc.history(), '');
+}
+
+test('止めている間は届かず、受け取らない。開き直しても止まったままで、再開するとそろう', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.begin(s.code());
+  await two.begin(s.code());
+  for (const name of ['edit', 'remove']) writeFileSync(one.path(name), name);
+  await synced([one, two]);
+
+  await one.ok('pause');
+  await one.shows('Paused');
+  writeFileSync(one.path('edit'), 'edited while paused');
+  rmSync(one.path('remove'));
+  writeFileSync(one.path('mine'), 'mine');
+  writeFileSync(two.path('theirs'), 'theirs');
+  await synced([two]);
+  await still(one);
+  assert.deepEqual(Object.keys(one.files()), ['edit', 'mine']);
+  assert.deepEqual(Object.keys(two.files()), ['edit', 'remove', 'theirs']);
+
+  // 終了して開き直しても、本人が押すまで止まったまま
+  await one.ok('quit');
+  assert.ok(existsSync(join(one.base, 'data', 'paused')));
+  await one.ok('run');
+  await still(one);
+  assert.deepEqual(Object.keys(two.files()), ['edit', 'remove', 'theirs']);
+
+  // 閉じていた間の変更と同じに扱う。消したものは、待ってから送る
+  await one.ok('resume');
+  await until(
+    () => `消した分が届かない：${Object.keys(two.files()).join(',')}`,
+    () => !existsSync(two.path('remove')),
+    () => one.ok('later', 40_000),
+  );
+  await synced([one, two]);
+  assert.deepEqual(Object.keys(two.files()), ['edit', 'mine', 'theirs']);
+  assert.equal(readFileSync(two.path('edit'), 'utf8'), 'edited while paused');
+  assert.ok(!existsSync(join(one.base, 'data', 'paused')));
+  await one.ok('quit');
+  await two.ok('quit');
+});
+
+test('続けて押しても、最後に押したほうになる。片づけの途中で終了しても、止まったまま開く', async (t) => {
+  const s = await site(t);
+  const one = await s.pc('one');
+  await one.begin(s.code());
+  await synced([one]);
+  for (const word of ['pause', 'resume', 'pause', 'resume', 'pause']) await one.ok(word);
+  await still(one);
+  for (const word of ['resume', 'pause', 'resume']) await one.ok(word);
+  await synced([one]);
+  await sleep(1000);
+  assert.equal((await one.state()).status, 'Synced');
+
+  await one.ok('pause');
+  await one.ok('quit');
+  // 終了が先に効いたら、押した分は書かれていない。どちらでも、開き直した様子はファイルのとおり
+  const kept = existsSync(join(one.base, 'data', 'paused'));
+  await one.ok('run');
+  await one.shows(kept ? 'Paused' : 'Synced');
+  await one.ok('pause');
+  await one.shows('Paused');
+  await one.ok('quit');
+  await one.ok('run');
+  await one.shows('Paused');
+  await one.ok('quit');
+});
+
+test('つながらない間にも止められる', async (t) => {
+  const s = await site(t);
+  const one = await s.pc('one');
+  await one.begin(s.code());
+  await synced([one]);
+  await s.stop();
+  await one.shows('Stopped(Offline)');
+  await one.ok('pause');
+  await still(one);
+  await s.start();
+  await still(one);
+  await one.ok('resume');
+  await synced([one]);
+  await one.ok('quit');
+});
+
+test('答えていない質問は、再開したあとにまた聞く。押した答えは、止める前に渡る', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.begin(s.code());
+  await two.begin(s.code());
+  const names = Array.from({ length: 20 }, (_, i) => `f${String(i).padStart(2, '0')}`);
+  for (const name of names) writeFileSync(one.path(name), name);
+  await synced([one, two]);
+  for (const name of names.slice(0, 14)) rmSync(one.path(name));
+  const asked = (): Promise<void> =>
+    until(
+      () => `聞かれない：${one.last.status}`,
+      async () => (await one.state()).questions !== '-',
+    );
+  await asked();
+  const question = one.last.questions;
+
+  // 答えずに止めて、開き直す
+  await one.ok('pause');
+  await one.shows('Paused');
+  await one.ok('quit');
+  await one.ok('run');
+  await one.shows('Paused');
+  assert.equal((await one.state()).questions, '-');
+  await one.ok('resume');
+  await asked();
+  assert.equal(one.last.questions, question);
+
+  // 答えた直後に止める。開き直しても聞き直さないので、答えは記録に入っている
+  await one.ok('answer', question.split(':')[0]!, 'restore');
+  await one.ok('pause');
+  await one.shows('Paused');
+  await one.ok('quit');
+  await one.ok('run');
+  await one.shows('Paused');
+  await one.ok('resume');
+  await synced([one, two]);
+  assert.equal(one.last.questions, '-');
+  assert.deepEqual(Object.keys(one.files()), names);
+  assert.deepEqual(Object.keys(two.files()), names);
+});
+
+test('送っている途中で止めても、再開すると中身が届く', async (t) => {
+  const s = await site(t);
+  const [one, two] = [await s.pc('one'), await s.pc('two')];
+  await one.begin(s.code());
+  await two.begin(s.code());
+  await synced([one, two]);
+  const big = randomBytes(9 * MB + 5);
+  await one.ok('die', 'stall');
+  writeFileSync(one.path('big.bin'), big);
+  await until(
+    () => '送る途中にならない',
+    async () => (await one.program.ask('stalled')) === 'true',
+    () => one.ok('later', 40_000),
+  );
+  await one.ok('pause');
+  await still(one);
+  assert.deepEqual(Object.keys(two.files()), []);
+  await one.ok('resume');
+  await synced([one, two]);
+  assert.ok(readFileSync(one.path('big.bin')).equals(big));
+  assert.ok(readFileSync(two.path('big.bin')).equals(big));
   await one.ok('quit');
   await two.ok('quit');
 });

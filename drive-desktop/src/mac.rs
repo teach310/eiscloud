@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use eisdrive::ports::Ask as _;
-use eisdrive_app::{Config, Front, Note, Options, Reason, Signals, Status, lock};
+use eisdrive_app::{Config, Front, Note, Options, Reason, Signals, Status, is_paused, lock};
 use eisdrive_mac::{Look, TrashBin, Watch, utc_offset_ms};
 use eisdrive_menu::mac::{App, Handle, LoginItem};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -175,7 +175,7 @@ fn on_termination(signals: Signals, handle: Handle, done: Done) -> io::Result<()
     Ok(())
 }
 
-/// 同期を別のスレッドで回す。panic したら、「そろっています」のまま残さず、質問も下げる
+/// 同期を別のスレッドで回す。panic したら、「同期済み」のまま残さず、質問も下げる
 fn sync(config: Config, options: Options, signals: Signals, handle: Handle, done: Done) -> io::Result<()> {
     let screen = handle.clone();
     let running = thread::Builder::new().name("eisdrive sync".into()).spawn(move || {
@@ -268,11 +268,13 @@ fn login(data: &Path, home: Option<&Path>) -> Option<Login> {
 fn start(config: &Config, data: &Path, login: Option<Login>) -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new(config.folder.clone())?;
     let handle = app.handle();
-    // 1回目の見直しが終わるまで、「そろっています」と言わない
-    handle.set_status(Status::Checking);
+    // 1回目の見直しが終わるまで、「同期済み」と言わない
+    handle.set_status(if is_paused(data) { Status::Paused } else { Status::Checking });
     let (signals, done) = (Signals::default(), Done::default());
     let answered = signals.clone();
     handle.on_answer(move || answered.answered());
+    let pressed = signals.clone();
+    handle.on_pause(move |pause| if pause { pressed.pause() } else { pressed.resume() });
     if let Some(login) = login {
         handle.login_item(login);
     }

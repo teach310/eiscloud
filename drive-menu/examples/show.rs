@@ -1,7 +1,7 @@
 //! 試験用。決まった場面をメニューバーに出す。道と名前は、作りもの。
 //!
 //! `cargo run -p eisdrive-menu --example show -- <場面> [--seconds N] [--open] [--churn N] [--folder 道]`
-//! 場面：synced、sending、offline、deleted、deleted-there、changed、two
+//! 場面：synced、sending、offline、deleted、deleted-there、changed、two、paused
 //! `--open` はメニューを開く。`--churn` は、別のスレッドから、様子と質問を N 回替える。
 //! 答えが届いたら、種類と番号だけを出す。
 
@@ -26,7 +26,7 @@ mod mac {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    const SCENES: [&str; 7] = ["synced", "sending", "offline", "deleted", "deleted-there", "changed", "two"];
+    const SCENES: [&str; 8] = ["synced", "sending", "offline", "deleted", "deleted-there", "changed", "two", "paused"];
 
     fn question(no: u64, topic: Topic, count: usize, folder: &str, name: &str, bytes: u64) -> Question {
         Question {
@@ -52,6 +52,8 @@ mod mac {
             "deleted-there" => (Status::Synced, vec![there]),
             "changed" => (Status::Synced, vec![changed]),
             "two" => (Status::Stopped(Reason::Offline), vec![deleted, changed]),
+            // 質問が残っていても、止めている間は出ない
+            "paused" => (Status::Paused, vec![deleted]),
             _ => (Status::Synced, vec![]),
         };
         handle.set_status(status);
@@ -81,6 +83,9 @@ mod mac {
         };
         let app = App::new(folder)?;
         let handle = app.handle();
+        let pressed = handle.clone();
+        // 押したら、様子の行と項目が入れ替わる
+        handle.on_pause(move |pause| pressed.set_status(if pause { Status::Paused } else { Status::Synced }));
         scene(&handle, &name, 0);
         std::thread::spawn(move || {
             let start = Instant::now();

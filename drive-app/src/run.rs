@@ -24,6 +24,7 @@ use eisdrive_sync::{Engine, Note, State, Why};
 
 use crate::Connector;
 use crate::pace::{self, Rest, Times, Waiting};
+use crate::pause::{is_paused, set_paused};
 use crate::setup::{self, Config, registered_to_other};
 use crate::status::{Facts, sending, status};
 
@@ -90,6 +91,10 @@ struct Inner {
     folder: bool,
     answer: bool,
     quit: bool,
+    /// 本人が最後に押したほう。止めるなら true。まだ取り込んでいなければ Some
+    pause: Option<bool>,
+    /// 答えが届いてから、まだ見直していない
+    unapplied: bool,
     waker: Option<SyncSender<()>>,
 }
 
@@ -111,7 +116,15 @@ impl Signals {
     }
     /// 本人が答えた。答えは [`Ask::answers`] で返す
     pub fn answered(&self) {
-        self.ring(|i| i.answer = true);
+        self.ring(|i| (i.answer, i.unapplied) = (true, true));
+    }
+    /// 本人が「一時停止」を押した。[`run`] は、いまの見直しを終えてから片づける
+    pub fn pause(&self) {
+        self.ring(|i| i.pause = Some(true));
+    }
+    /// 本人が「再開」を押した
+    pub fn resume(&self) {
+        self.ring(|i| i.pause = Some(false));
     }
     pub fn quit(&self) {
         self.ring(|i| i.quit = true);
@@ -120,16 +133,41 @@ impl Signals {
     fn quitting(&self) -> bool {
         self.inner().quit
     }
+    fn take_pause(&self) -> Option<bool> {
+        self.inner().pause.take()
+    }
+    /// 止める前の分。答えを渡す見直しがまだなら、止める頼みは残しておく
+    fn take_pause_when_applied(&self) -> Option<bool> {
+        let mut inner = self.inner();
+        if inner.pause == Some(true) && inner.unapplied {
+            return None;
+        }
+        inner.pause.take()
+    }
+    /// 止める頼みが、答えを渡す見直しを待っている
+    fn pause_waits(&self) -> bool {
+        let inner = self.inner();
+        inner.pause == Some(true) && inner.unapplied
+    }
+    /// 見直しの回に入る。ここから後に届く答えは、次の回で
+    fn looking(&self) {
+        self.inner().unapplied = false;
+    }
+    /// 止めている間の眠り。終了か、本人が押すまで
+    fn stay(&self) {
+        let inner = self.inner();
+        drop(self.0.stopped.wait_while(inner, |i| !i.quit && i.pause.is_none()));
+    }
     /// (フォルダ, 急ぐ)
     fn take(&self) -> (bool, bool) {
         let mut inner = self.inner();
         (std::mem::take(&mut inner.folder), std::mem::take(&mut inner.answer) || inner.quit)
     }
-    /// 通信がない間の眠り。終了なら、すぐ起きる
+    /// 通信がない間の眠り。終了か、本人が押したら、すぐ起きる
     fn sleep(&self, ms: i64) {
         let inner = self.inner();
         let time = Duration::from_millis(ms.max(0).unsigned_abs());
-        drop(self.0.stopped.wait_timeout_while(inner, time, |i| !i.quit));
+        drop(self.0.stopped.wait_timeout_while(inner, time, |i| !i.quit && i.pause.is_none()));
     }
 }
 
@@ -251,14 +289,31 @@ struct Seen {
 }
 
 /// 終了の合図があるまで回す。いまの見直し1回が終わるのを待って、片づけて戻る。
-/// 通信用のスレッドが止まったら、間を延ばしながら作り直す
+/// 通信用のスレッドが止まったら、間を延ばしながら作り直す。
+/// 本人が止めている間は、[`Link`] も [`Engine`] も持たない。再開は、開き直しと同じ道で作り直す
 pub fn run<B: Bin, A: Ask, F: Front>(config: &Config, options: &Options, signals: &Signals, bin: B, ask: A, front: &F) {
     let (bin, ask) = (Rc::new(bin), Rc::new(ask));
     let mut shown = None;
     let start = Instant::now();
     let mono = move || i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
     let mut delay = options.retry.0;
+    let mut paused = is_paused(&options.data);
     while !signals.quitting() {
+        if let Some(want) = signals.take_pause()
+            && want != paused
+        {
+            paused = set_paused(&options.data, want);
+            if !paused {
+                // 見直すまで、「一時停止中」のままにしない
+                show(&mut shown, front, Status::Checking);
+                delay = options.retry.0;
+            }
+        }
+        if paused {
+            show(&mut shown, front, Status::Paused);
+            signals.stay();
+            continue;
+        }
         let began = mono();
         let checked = registered_to_other(config, &options.data, &options.connect);
         let reason = match checked.map(|other| (!other).then(|| link(config, options))) {
@@ -269,7 +324,15 @@ pub fn run<B: Bin, A: Ask, F: Front>(config: &Config, options: &Options, signals
                 let session = Session { engine: None, link: Rc::new(RefCell::new(link)), busy: Rc::default() };
                 let ended = serve(session, config, options, signals, &bin, &ask, front, &mut shown, &mono);
                 signals.inner().waker = None;
-                ended
+                match ended {
+                    Ended::Quit => None,
+                    // 片づけは、`serve` を出たところで済んでいる
+                    Ended::Paused => {
+                        paused = true;
+                        continue;
+                    }
+                    Ended::Rebuild(reason) => Some(reason),
+                }
             }
             Ok(Some(Err(e))) if e.kind() == io::ErrorKind::StorageFull => Some(Reason::DiskFull),
             Err(setup::Error::Io(io::ErrorKind::StorageFull)) => Some(Reason::DiskFull),
@@ -286,7 +349,15 @@ pub fn run<B: Bin, A: Ask, F: Front>(config: &Config, options: &Options, signals
     }
 }
 
-/// None は終了。Some は、作り直す理由
+/// [`serve`] を出る理由
+enum Ended {
+    Quit,
+    /// 本人が止めた。止めた印は書いてある
+    Paused,
+    Rebuild(Reason),
+}
+
+/// `session` は、戻るときに片づく
 #[allow(clippy::too_many_arguments)]
 fn serve<B: Bin, A: Ask, F: Front>(
     mut session: Session<B, A>,
@@ -298,7 +369,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
     front: &F,
     shown: &mut Option<Status>,
     mono: &impl Fn() -> i64,
-) -> Option<Reason> {
+) -> Ended {
     let expected = config.folders().len();
     let mut waiting = Waiting::default();
     let mut seen = Seen::default();
@@ -306,11 +377,15 @@ fn serve<B: Bin, A: Ask, F: Front>(
     let (mut quiet_at, mut confirm_at): (Option<i64>, Option<i64>) = (None, None);
     let mut failing: Option<i64> = None;
     let mut rest = Rest::default();
-    // はじめの回も、確認し終えるまでは「そろっています」にしない
+    // はじめの回も、確認し終えるまでは「同期済み」にしない
     let mut changed = true;
     loop {
         if signals.quitting() {
-            return None;
+            return Ended::Quit;
+        }
+        // 書けなければ、止めない（見せている様子も、動いているまま）
+        if signals.take_pause_when_applied() == Some(true) && set_paused(&options.data, true) {
+            return Ended::Paused;
         }
         let now = mono();
         if std::mem::take(&mut changed) {
@@ -319,7 +394,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
         }
         let outcome = match session.link.borrow().outcome() {
             Ok(outcome) => outcome,
-            Err(_) => return Some(Reason::Restarting),
+            Err(_) => return Ended::Rebuild(Reason::Restarting),
         };
         match outcome {
             Some(Outcome::Offline | Outcome::Error) => failing = failing.or(Some(now)),
@@ -328,7 +403,8 @@ fn serve<B: Bin, A: Ask, F: Front>(
         let offline_at = failing.map(|since| since + options.offline_after).filter(|&at| waiting.last.is_none_or(|(end, _)| end < at));
         let at = [waiting.at, quiet_at, confirm_at, offline_at].into_iter().flatten().min();
         let wait = pace::wait(&options.times, now, &Waiting { at, ..waiting });
-        if wait != Some(0) {
+        // 止める前に、押された答えを渡す見直しは、待たずにする
+        if wait != Some(0) && !signals.pause_waits() {
             let resting = rest.wait(now);
             if resting == Some(0) {
                 release(&mut session);
@@ -343,7 +419,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
                 None => link.changes().recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match rang {
-                // 通信の合図でも、見直すまで「そろっています」のままにしない
+                // 通信の合図でも、見直すまで「同期済み」のままにしない
                 Ok(()) => {
                     changed |= heard(signals, mono(), &mut waiting);
                     rest.stirred();
@@ -352,7 +428,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Some(Reason::Restarting),
+                Err(RecvTimeoutError::Disconnected) => return Ended::Rebuild(Reason::Restarting),
             }
             continue;
         }
@@ -362,12 +438,13 @@ fn serve<B: Bin, A: Ask, F: Front>(
         if session.engine.is_none() && !removed {
             match engine(config, options, bin, ask, &session.link, &session.busy) {
                 Ok(engine) => session.engine = engine,
-                Err(reason) => return Some(reason),
+                Err(reason) => return Ended::Rebuild(reason),
             }
         }
         // 見ている間に届いた合図は、次の回で
         let began = mono();
         session.busy.set(false);
+        signals.looking();
         let looked = session.engine.as_mut().filter(|_| !removed).map(|engine| {
             let report = engine.look((options.clock)());
             front.looked(&report.notes);
@@ -385,7 +462,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
 
         let link = session.link.borrow();
         let (Ok(outcome), pending, held, full) = (link.outcome(), link.pending(), link.held(), link.full()) else {
-            return Some(Reason::Restarting);
+            return Ended::Rebuild(Reason::Restarting);
         };
         let held: Option<Vec<_>> = held.ok().map(|held| held.iter().map(|s| (s.reason, s.kept)).collect());
         let facts = Facts {
@@ -420,7 +497,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
                 }
             }
             Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return Some(Reason::Restarting),
+            Err(TryRecvError::Disconnected) => return Ended::Rebuild(Reason::Restarting),
         }
         show(shown, front, now);
     }
