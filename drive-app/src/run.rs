@@ -476,7 +476,8 @@ fn serve<B: Bin, A: Ask, F: Front>(
             unsynced: seen.unsynced,
             done: seen.done,
             waiting: seen.waiting,
-            // あとの確認（`confirm_at`）は入れない。そこまで待つものは `waiting` に出る
+            // あとの確認（`confirm_at`）は入れない。そこまで待つものは `waiting` に、
+            // 本人に聞いている分はメニューの「答えを待っています」に出る
             settling: session.busy.get() || quiet_at.is_some(),
         };
         let mut now = if session.engine.is_none() && outcome != Some(Outcome::Unregistered) {
