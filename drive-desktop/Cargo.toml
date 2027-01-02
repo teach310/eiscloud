@@ -12,10 +12,11 @@ path = "src/main.rs"
 # 版は = で固定する。足すときは、理由を PR に書く
 [dependencies]
 eisdrive-app = { path = "../drive-app" }
+# 設定画面の型への写しを、CI（Linux）でも試すので、全 OS。Mac だけの依存は、drive-menu の中で分かれている
+eisdrive-menu = { path = "../drive-menu" }
 
 # 回す所は、いまは Mac だけ
 [target.'cfg(target_os = "macos")'.dependencies]
 eisdrive = { path = "../drive" }
 eisdrive-mac = { path = "../drive-mac" }
-eisdrive-menu = { path = "../drive-menu" }
 tokio = { version = "=1.55.0", default-features = false, features = ["rt", "signal"] }

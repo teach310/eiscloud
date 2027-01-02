@@ -15,12 +15,13 @@ use std::thread;
 use std::time::Duration;
 
 use eisdrive::ports::Ask as _;
-use eisdrive_app::{Config, Front, Note, Options, Reason, Signals, Status, is_paused, lock};
+use eisdrive_app::{Config, Front, Listing, Note, Options, Reason, Signals, Status, Switched, is_paused, lock};
 use eisdrive_mac::{Look, TrashBin, Watch, utc_offset_ms};
 use eisdrive_menu::mac::{App, Handle, LoginItem};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::default_data;
+use crate::folders;
 use crate::login::{Login, bundled};
 
 const NOT_SET_UP: &str = "使い始めていません。先に `eisdrive setup` を呼んでください";
@@ -56,7 +57,7 @@ impl LoginItem for Login {
     }
 }
 
-/// 様子と質問を、メニューに渡す
+/// 様子と質問をメニューに、フォルダの一覧と切り替えの結果を設定画面に渡す
 struct Screen(Handle);
 
 impl Front for Screen {
@@ -65,6 +66,13 @@ impl Front for Screen {
     }
     /// 道の名前が入るので、どこにも書かない。画面に出す所は、まだない
     fn looked(&self, _: &[Note]) {}
+    fn folders(&self, listing: &Listing) {
+        self.0.folders(folders::listing(listing));
+    }
+    fn switched(&self, switched: &Switched) {
+        let (key, on, result) = folders::switched(switched);
+        self.0.switched(key, on, result);
+    }
 }
 
 /// 同期のスレッドが終わったか。終わっていれば、終了の値
@@ -186,6 +194,7 @@ fn sync(config: Config, options: Options, signals: Signals, handle: Handle, done
         if ended.is_err() {
             handle.show(&[]);
             handle.set_status(Status::Stopped(Reason::Error));
+            handle.stop_settings();
         }
         done.set(i32::from(ended.is_err()));
     })?;
@@ -275,6 +284,10 @@ fn start(config: &Config, data: &Path, login: Option<Login>) -> Result<(), Box<d
     handle.on_answer(move || answered.answered());
     let pressed = signals.clone();
     handle.on_pause(move |pause| if pause { pressed.pause() } else { pressed.resume() });
+    let shown = signals.clone();
+    handle.on_settings(move |open| if open { shown.show_folders() } else { shown.hide_folders() });
+    let switched = signals.clone();
+    handle.on_switch(move |request| switched.switch(folders::area(request.key.group), request.key.id, request.on));
     if let Some(login) = login {
         handle.login_item(login);
     }
