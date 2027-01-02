@@ -302,7 +302,8 @@ impl Run {
             .collect();
         let buried: HashSet<Hash> = self.world.cloud.borrow().iter().flat_map(|c| c.buried.iter().copied()).collect();
         // オフで外した中身は、それを見ていない端末の直しが勝つと、履歴にだけ残る（docs/eisdrive.md の「弱点」）。
-        // オフを混ぜるときだけ、外した中身のうち、件がサーバーで生きていて、その件の履歴にあるものを、残っていると数える
+        // そのあと件が消されても同じ。オフを混ぜるときだけ、外した中身のうち、その件の履歴にあって、
+        // 件がサーバーで生きているか、見ていない直しが上に乗った版が消された（`buried`）ものを、残っていると数える
         // （`drive/tests/random.rs` と同じ）
         let aside: Vec<(usize, Id, Hash)> = self.world.devices.iter().flat_map(|d| d.control.borrow().aside.clone()).collect();
         let kept = |t: &String| {
@@ -311,7 +312,8 @@ impl Run {
             self.toggles
                 && aside.iter().filter(|a| a.2 == h).any(|(area, id, _)| {
                     let cloud = &clouds[*area];
-                    cloud.items.get(id).is_some_and(Option::is_some) && cloud.versions.get(id).is_some_and(|v| v.contains(&h))
+                    let there = cloud.items.get(id).is_some_and(Option::is_some) || cloud.buried.contains(&h);
+                    there && cloud.versions.get(id).is_some_and(|v| v.contains(&h))
                 })
         };
         for t in &book.made {
