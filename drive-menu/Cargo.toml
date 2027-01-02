@@ -9,7 +9,30 @@ publish = false
 [dependencies]
 eisdrive = { path = "../drive" }
 
-# メニューバーは Mac だけ。何を出すかを決める所は、どの OS でも動く
+# メニューバーと設定画面は Mac だけ。何を出すかを決める所は、どの OS でも動く
 [target.'cfg(target_os = "macos")'.dependencies]
+# 下の3つは、設定画面の窓に、標準の部品を unsafe なしで足すため。版は Cargo.lock にあるもの
+objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSApplication",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSClipView",
+    "NSColor",
+    "NSControl",
+    "NSFont",
+    "NSParagraphStyle",
+    "NSResponder",
+    "NSScrollView",
+    "NSSwitch",
+    "NSText",
+    "NSTextField",
+    "NSView",
+    "NSWindow",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSArray", "NSGeometry", "NSString"] }
 tray-icon = { version = "=0.29.0", default-features = false }
 winit = { version = "=0.30.13", default-features = false }

@@ -111,7 +111,8 @@ fn 中のオフは_何段下でも閉じた行に出る() {
 #[test]
 fn 閉じた行の中は_開いた行の分だけ() {
     // 閉じた行の中に開いた行があっても、出さない
-    let mut panel = shown(own(vec![folder("a", None, State::On, 0), folder("b", Some("a"), State::On, 0), folder("c", Some("b"), State::On, 0)]));
+    let mut panel =
+        shown(own(vec![folder("a", None, State::On, 0), folder("b", Some("a"), State::On, 0), folder("c", Some("b"), State::On, 0)]));
     panel.expand(&key("b"), true);
     assert_eq!(ids(&panel), ["a"]);
     panel.expand(&key("a"), true);
@@ -243,10 +244,8 @@ fn 切り替えられないときは一言() {
         assert_eq!(message(&shown(vec![closed(Group::Own), closed(Group::Family)])), text);
     }
     // 片方だけなら、まとまりごと
-    let panel = shown(vec![
-        Area { group: Group::Own, folders: Ok(sample()) },
-        Area { group: Group::Family, folders: Err(Closed::NotReady) },
-    ]);
+    let panel =
+        shown(vec![Area { group: Group::Own, folders: Ok(sample()) }, Area { group: Group::Family, folders: Err(Closed::NotReady) }]);
     assert_eq!(ids(&panel), ["photo", "old"]);
     assert_eq!(
         texts(&panel),
