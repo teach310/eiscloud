@@ -7,7 +7,7 @@
 pub mod book;
 
 use eisdrive::gate::{Answer, Limits, Question, Root};
-use eisdrive::name::{Os, normal};
+use eisdrive::name::{Os, ignored, normal};
 use eisdrive::ports::{Ask, Bin, Disk, Part};
 use eisdrive::state::{Blob, Scan, Server, Sort, Stat, There};
 use eisdrive::tree::Place;
@@ -198,8 +198,10 @@ pub struct Control {
     pub fail_some: Option<(&'static str, u32)>,
     /// `fail_some` の名前が、呼ばれた回数
     pub named: u32,
-    /// `old/` へ外したファイルの中身
-    pub aside: HashSet<Hash>,
+    /// いちばん後に版を聞かれた件。外す直前に必ず聞くので、次の `set_aside` はこの件
+    pub asked: Option<(usize, Id)>,
+    /// `old/` へ外したファイルの、まとまり、件、中身
+    pub aside: HashSet<(usize, Id, Hash)>,
 }
 
 pub type Shared = Rc<RefCell<Control>>;
@@ -291,9 +293,18 @@ impl Disk for Faulty {
     }
     fn set_aside(&self, path: &Path, old: &Path) -> io::Result<()> {
         step(&self.control, "set_aside", Some(path), true, || {
-            let content = self.disk.full(path).and_then(fs::read).ok();
+            // 送らない名前のファイルを消すときの移動と、リンクやフォルダは、外した中身に数えない
+            let junk = path.file_name().and_then(|n| n.to_str()).is_some_and(ignored);
+            let full = self.disk.full(path).ok();
+            let file = full.filter(|f| !junk && fs::symlink_metadata(f).is_ok_and(|m| m.is_file()));
+            let content = file.and_then(|f| fs::read(f).ok());
             self.disk.set_aside(path, old)?;
-            self.control.borrow_mut().aside.extend(content.map(|c| hash(&c)));
+            let mut control = self.control.borrow_mut();
+            if let Some(content) = content
+                && let Some((area, id)) = control.asked.take()
+            {
+                control.aside.insert((area, id, hash(&content)));
+            }
             Ok(())
         })
     }
@@ -358,6 +369,7 @@ impl Remote for Port {
         })
     }
     fn version(&mut self, area: Area, id: &str) -> io::Result<Option<String>> {
+        self.control.borrow_mut().asked = Some((index(area), id.into()));
         step(&self.control, "version", None, false, || Ok(self.nets.borrow()[index(area)].current(id).map(|v| v.uid.to_string())))
     }
     fn spool(&mut self, _: Area) -> io::Result<PathBuf> {

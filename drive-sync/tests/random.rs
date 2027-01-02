@@ -304,17 +304,15 @@ impl Run {
         // オフで外した中身は、それを見ていない端末の直しが勝つと、履歴にだけ残る（docs/eisdrive.md の「弱点」）。
         // オフを混ぜるときだけ、外した中身のうち、件がサーバーで生きていて、その件の履歴にあるものを、残っていると数える
         // （`drive/tests/random.rs` と同じ）
-        let aside: HashSet<Hash> = self.world.devices.iter().flat_map(|d| d.control.borrow().aside.clone()).collect();
+        let aside: Vec<(usize, Id, Hash)> = self.world.devices.iter().flat_map(|d| d.control.borrow().aside.clone()).collect();
         let kept = |t: &String| {
             let h = hash(t.as_bytes());
+            let clouds = self.world.cloud.borrow();
             self.toggles
-                && aside.contains(&h)
-                && self
-                    .world
-                    .cloud
-                    .borrow()
-                    .iter()
-                    .any(|c| c.versions.iter().any(|(id, v)| v.contains(&h) && c.items.get(id).is_some_and(Option::is_some)))
+                && aside.iter().filter(|a| a.2 == h).any(|(area, id, _)| {
+                    let cloud = &clouds[*area];
+                    cloud.items.get(id).is_some_and(Option::is_some) && cloud.versions.get(id).is_some_and(|v| v.contains(&h))
+                })
         };
         for t in &book.made {
             let after = book.after(t);
