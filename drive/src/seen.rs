@@ -71,8 +71,13 @@ struct Finder<'a> {
     item: Vec<Option<&'a Id>>,
     /// 番号ごとの、その番号を記録している行
     claims: HashMap<u64, Vec<&'a Id>>,
-    /// もう片方のまとまりの行が、番号ごとに記録している、いちばん新しい ctime
-    beside: HashMap<u64, i64>,
+    /// もう片方のまとまりの行が、番号ごとに記録している、いちばん新しい [`when`]
+    beside: HashMap<u64, (i64, i64)>,
+}
+
+/// その番号を、いつ記録したか。ctime が同じ（粗い時刻、取れずに 0）なら、行を見た時刻で比べる
+fn when(row: &Row) -> (i64, i64) {
+    (row.spot.stat.ctime, row.spot.seen)
 }
 
 impl<'a> Finder<'a> {
@@ -81,11 +86,16 @@ impl<'a> Finder<'a> {
     /// 別の中身で上書きするより、失わない。
     /// あとの行が記録した場所にまだあるなら、ハードリンクかもしれないので、そのまま
     fn outdated(&self, id: &Id) -> bool {
-        let stat = self.rows[id].spot.stat;
-        let later = |other: i64| other > stat.ctime;
-        stat.ino != 0
-            && (self.beside.get(&stat.ino).is_some_and(|&t| later(t))
-                || self.claims.get(&stat.ino).into_iter().flatten().any(|&c| later(self.rows[c].spot.stat.ctime) && !self.stays(c)))
+        let row = &self.rows[id];
+        let (ino, mine) = (row.spot.stat.ino, when(row));
+        ino != 0
+            && (self.beside.get(&ino).is_some_and(|&other| other > mine)
+                || self.claims.get(&ino).into_iter().flatten().any(|&c| when(&self.rows[c]) > mine && !self.stays(c)))
+    }
+    /// まだ結び付いていない項目の番号を、ほかの件が自分のものとして記録している。中身が同じでも、移したものではない
+    /// （写して上書きしたあと、名前を変えたものは、上書きされた件のもの）
+    fn owned(&self, ino: u64) -> bool {
+        ino != 0 && (self.beside.contains_key(&ino) || self.claims.get(&ino).into_iter().flatten().any(|&c| self.found.contains_key(c)))
     }
     /// 記録した場所に、記録した番号のままある
     fn stays(&self, id: &Id) -> bool {
@@ -137,7 +147,8 @@ pub fn find<'a>(rows: &'a Rows, scan: &'a Scan) -> Seen<'a> {
     find_beside(rows, scan, None)
 }
 
-/// [`find`] と同じ。`other` は、もう片方のまとまりの控え。そちらへ上に動かした行を、見分けるのに使う
+/// [`find`] と同じ。`other` は、もう片方のまとまりの控え。そちらへ上に動かした行を、見分けるのに使う。
+/// 番号はディスクごとなので、2つのフォルダが同じディスクにあるときだけ渡す
 pub fn find_beside<'a>(rows: &'a Rows, scan: &'a Scan, other: Option<&Rows>) -> Seen<'a> {
     let mut inside: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
     for (i, e) in scan.iter().enumerate() {
@@ -151,10 +162,10 @@ pub fn find_beside<'a>(rows: &'a Rows, scan: &'a Scan, other: Option<&Rows>) -> 
     for (id, row) in rows {
         claims.entry(row.spot.stat.ino).or_default().push(id);
     }
-    let mut beside: HashMap<u64, i64> = HashMap::new();
+    let mut beside: HashMap<u64, (i64, i64)> = HashMap::new();
     for row in other.into_iter().flat_map(Rows::values) {
-        let newest = beside.entry(row.spot.stat.ino).or_insert(row.spot.stat.ctime);
-        *newest = row.spot.stat.ctime.max(*newest);
+        let newest = beside.entry(row.spot.stat.ino).or_insert(when(row));
+        *newest = when(row).max(*newest);
     }
     let item = vec![None; scan.len()];
     let mut f = Finder { rows, scan, inside, children, found: HashMap::new(), item, claims, beside };
@@ -205,7 +216,7 @@ pub fn find_beside<'a>(rows: &'a Rows, scan: &'a Scan, other: Option<&Rows>) -> 
             }
         }
         for (e, entry) in scan.iter().enumerate() {
-            if entry.sort != Sort::File || f.item[e].is_some() || entry.name.as_deref().is_none_or(ignored) {
+            if entry.sort != Sort::File || f.item[e].is_some() || entry.name.as_deref().is_none_or(ignored) || f.owned(entry.stat.ino) {
                 continue;
             }
             match entry.hash {

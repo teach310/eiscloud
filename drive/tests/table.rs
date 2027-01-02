@@ -724,6 +724,32 @@ fn hard_links_are_still_followed() {
     }
 }
 
+/// ctime が同じ（粗い時刻、取れずに 0）なら、行を見た時刻で比べる
+#[test]
+fn with_the_same_ctime_the_row_seen_later_wins() {
+    for ctime in [0, 100] {
+        let mut s = Set::new();
+        let p = s.synced("p", Kind::File, None, "a.txt", 11);
+        let mut q = s.rows["p"].clone();
+        (q.spot.name, q.spot.stat.ctime, q.spot.seen) = ("c.txt".into(), ctime, NOW - 40_000);
+        s.rows.insert("q".into(), q);
+        s.rows.get_mut("p").unwrap().spot.stat.ctime = ctime;
+        (s.scan[p].name, s.scan[p].stat.ctime, s.scan[p].hash) = (Some("d".into()), ctime, Some(hash(11)));
+        let mut other = Rows::from([("q".to_string(), s.rows["q"].clone())]);
+
+        let seen = eisdrive::seen::find(&s.rows, &s.scan);
+        assert_eq!(seen.of[&"p".to_string()], eisdrive::seen::Here::Absent);
+        assert!(matches!(seen.of[&"q".to_string()], eisdrive::seen::Here::At { .. }));
+        s.rows.remove("q");
+        let seen = eisdrive::seen::find_beside(&s.rows, &s.scan, Some(&other));
+        assert_eq!(seen.of[&"p".to_string()], eisdrive::seen::Here::Absent);
+        // 見た時刻も同じなら、どちらも探す
+        other.get_mut("q").unwrap().spot.seen = s.rows["p"].spot.seen;
+        let seen = eisdrive::seen::find_beside(&s.rows, &s.scan, Some(&other));
+        assert!(matches!(seen.of[&"p".to_string()], eisdrive::seen::Here::At { .. }));
+    }
+}
+
 /// もう片方のまとまりの行が、あとから同じ番号を記録していても、同じ
 #[test]
 fn an_older_record_gives_way_to_the_other_group() {
