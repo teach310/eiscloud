@@ -7,6 +7,7 @@
 use eisdrive::gate::{Answer, Gate, Limits, Topic};
 use eisdrive::name::{Os, key, normal};
 use eisdrive::node::Kind;
+use eisdrive::off::{Off, Outside, Stage};
 use eisdrive::plan::{Act, Before, Body, Input, Moving, Plan, Settings, plan};
 use eisdrive::state::{Blob, Entry, Row, Rows, Scan, Server, Sort, Stat, There};
 use eisdrive::tree::Place;
@@ -232,6 +233,8 @@ pub struct Device {
     pub skew: i64,
     pub bin: Vec<u64>,
     pub ready: bool,
+    /// オフのフォルダ
+    pub off: Off,
 }
 
 pub fn settings(os: Os) -> Settings {
@@ -259,6 +262,7 @@ impl Device {
             skew: 0,
             bin: Vec::new(),
             ready: false,
+            off: Off::new(),
         }
     }
     pub fn server(&self) -> Server {
@@ -306,11 +310,40 @@ impl Device {
         let (scan, inos) = self.fs.scan();
         let server = self.server();
         let moving = Moving::default();
-        let input =
-            Input { now: now + self.skew, settings: &self.settings, rows: &self.rows, scan: &scan, server: &server, moving: &moving };
+        let input = Input {
+            now: now + self.skew,
+            settings: &self.settings,
+            rows: &self.rows,
+            scan: &scan,
+            server: &server,
+            moving: &moving,
+            off: &self.off,
+        };
         let mut fresh = || format!("{:016x}", rng.next());
         let plan = plan(&input, &mut self.gate, &mut fresh);
+        self.safe(&plan, &server, &scan);
+        for id in &plan.cleared {
+            self.off.insert(id.clone(), Stage::Removed);
+        }
         (plan, inos, scan)
+    }
+    /// オフのために、サーバーから消すことも、サーバーにない中身を外すこともない
+    fn safe(&self, plan: &Plan, server: &Server, scan: &Scan) {
+        let outside = Outside::of(server, &self.rows, &self.off);
+        for act in &plan.acts {
+            match act {
+                Act::Delete { id, .. } => {
+                    assert!(server.get(id).and_then(There::as_live).is_none() || !outside.has(id), "オフのものを消す {id}");
+                }
+                Act::Remove { id, entry, old } => {
+                    let live = server[id].as_live().expect("生きている件だけを外す");
+                    assert!(outside.has(id) && !live.pending && !live.missing, "外せないものを外す {id}");
+                    assert_eq!(live.blob.as_ref().map(|b| b.hash), old.hash, "サーバーにない中身を外す {id}");
+                    assert_eq!(scan[*entry].hash.or(old.hash), old.hash, "読んだ中身と違う {id}");
+                }
+                _ => {}
+            }
+        }
     }
     /// 一覧のとおりにする。`stop` 番目をしたところで落ちる（`Put` は控えを先に、ほかはあとに書くので、間で落ちると、片方だけになる）
     pub fn act(&mut self, plan: &Plan, inos: &[u64], scan: &Scan, cloud: &mut Cloud, now: i64, stop: Option<usize>) {
@@ -498,6 +531,19 @@ impl Device {
                 }
                 Act::Know { id, row } => drop(self.rows.insert(id.clone(), (**row).clone())),
                 Act::Forget { id } => drop(self.rows.remove(id)),
+                Act::Remove { id, entry, old } => {
+                    let ino = inos[*entry];
+                    if intact(&mut self.fs, *entry, old) && self.fs.under(ino).len() == 1 {
+                        let file = self.fs.files.remove(&ino).unwrap();
+                        if file.sort == Sort::File {
+                            // 消した中身は、サーバーにある
+                            assert!(cloud.history.contains(&hash(file.token)), "サーバーにない中身を消した #{}", file.token);
+                        }
+                        if !crash {
+                            self.rows.remove(id);
+                        }
+                    }
+                }
                 Act::Move { .. } => {}
             }
         }
@@ -672,5 +718,6 @@ pub fn short(act: &Act) -> String {
             row.confirmed
         ),
         Act::Forget { id } => format!("忘れる {}", &id[..4]),
+        Act::Remove { id, .. } => format!("外す {}", &id[..4]),
     }
 }

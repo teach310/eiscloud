@@ -6,6 +6,7 @@ use eisdrive::Id;
 use eisdrive::gate::*;
 use eisdrive::name::{Os, key};
 use eisdrive::node::{self, Kind, Node, Order, PAST, Turn, mark, next_past, order};
+use eisdrive::off::{Off, Stage};
 use eisdrive::plan::*;
 use eisdrive::state::*;
 use eisdrive::tree::{self, LOST, Place, Why};
@@ -33,12 +34,13 @@ struct Set {
     settings: Settings,
     gate: Gate,
     moving: Moving,
+    off: Off,
 }
 impl Set {
     fn new() -> Set {
         let mut settings = settings(Os::Linux);
         (settings.limits.wait, settings.limits.hold) = (0, 0);
-        Set { rows: Rows::new(), scan: vec![], server: BTreeMap::new(), settings, gate: Gate::default(), moving: Moving::default() }
+        Set { rows: Rows::new(), scan: vec![], server: BTreeMap::new(), settings, gate: Gate::default(), moving: Moving::default(), off: Off::new() }
     }
     /// そろっている1件。番号は、一覧の番号と同じ
     fn synced(&mut self, id: &str, kind: Kind, up: Option<usize>, name: &str, token: u64) -> usize {
@@ -76,7 +78,15 @@ impl Set {
         }
     }
     fn plan_at(&mut self, now: i64) -> Plan {
-        let input = Input { now, settings: &self.settings, rows: &self.rows, scan: &self.scan, server: &self.server, moving: &self.moving };
+        let input = Input {
+            now,
+            settings: &self.settings,
+            rows: &self.rows,
+            scan: &self.scan,
+            server: &self.server,
+            moving: &self.moving,
+            off: &self.off,
+        };
         let mut n = 0;
         plan(&input, &mut self.gate, &mut || {
             n += 1;
@@ -105,6 +115,7 @@ fn word(a: &Act) -> &'static str {
         Act::Trash { .. } => "ごみ箱",
         Act::Know { .. } => "知る",
         Act::Forget { .. } => "忘れる",
+        Act::Remove { .. } => "外す",
     }
 }
 fn put(plan: &Plan) -> (&Node, &Body, &Option<Box<Row>>) {

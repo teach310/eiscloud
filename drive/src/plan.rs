@@ -5,9 +5,10 @@
 use crate::gate::{Answer, Gate, Limits, Subject, Topic};
 use crate::name::{conflict, ignored, key, normal, numbered, unnumbered};
 use crate::node::{Kind, Node, Order, hex, next_past, order};
+use crate::off::{Off, Outside};
 use crate::seen::{Here, Look, Seen, find, too_close};
 use crate::state::{Blob, Live, Row, Rows, Scan, Server, Sort, Spot, Stat, There};
-use crate::tree::{LOST, LOST_NAME, Place, Tree, Why, resolve};
+use crate::tree::{LOST, LOST_NAME, Place, Tree, Why, resolve_outside};
 use crate::{Hash, Id};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -68,6 +69,10 @@ pub enum Act {
     Know { id: Id, row: Box<Row> },
     /// 控えの行を消す。フォルダには触らない
     Forget { id: Id },
+    /// オフのフォルダのもの（サーバーに同じ中身があるもの）を、この端末から外す。ゴミ箱に移さずに消して、控えの行も消す。
+    /// `entry` の場所に、`old` のとおりのものがあるときだけ（比べ方は `Replace` と同じ）。
+    /// フォルダは、空のときだけ。中のものの `Remove` が、先に並ぶ
+    Remove { id: Id, entry: usize, old: Before },
 }
 
 /// 触る直前に、こうなっているはずの姿
@@ -112,6 +117,9 @@ pub struct Plan {
     /// することは決まっているのに、いまは待っていて、`acts` にも `notes` にも出ないものがある。
     /// 時間（消す前の待ち、大きいファイルの間隔）か、ファイルを開いているアプリを待っている。本人に聞いている分は入れない
     pub waiting: bool,
+    /// 外している途中（[`crate::off::Stage::Removing`]）のオフのフォルダのうち、手元に何も残っていないもの。
+    /// 呼ぶ側が「外し終わった」に進める
+    pub cleared: BTreeSet<Id>,
 }
 
 /// もう一方のまとまり（「自分だけ」と「家族」）で、まだサーバーに届いていないもの。
@@ -147,6 +155,8 @@ pub struct Input<'a> {
     /// 同期が最後まで終わったときの姿
     pub server: &'a Server,
     pub moving: &'a Moving,
+    /// オフのフォルダ
+    pub off: &'a Off,
 }
 
 struct Maker<'a, 'f> {
@@ -182,6 +192,10 @@ struct Maker<'a, 'f> {
     revive: BTreeSet<Id>,
     /// どれかの端末で「消してよい」と答えてある印
     agreed: HashSet<&'a str>,
+    /// オフで外れるもの
+    outside: Outside<'a>,
+    /// 外してよいもの。一覧の順
+    removable: BTreeMap<usize, Id>,
 }
 
 /// `fresh` は、新しい件の ID と、削除の番号を作る。どちらも、同期の部品と同じ、使い回さない乱数
@@ -192,7 +206,8 @@ pub fn plan(input: &Input, gate: &mut Gate, fresh: &mut dyn FnMut() -> Id) -> Pl
 /// [`plan`] と同じ。`seen` は、`input` の `rows` と `scan` を [`find`] に渡したもの
 pub fn plan_seen<'a>(input: &'a Input<'a>, seen: Seen<'a>, gate: &'a mut Gate, fresh: &mut dyn FnMut() -> Id) -> Plan {
     let known = |id: &Id| input.rows.get(id).is_some_and(|r| r.node.kind == Kind::Dir);
-    let tree = resolve(input.server, known, input.settings.place);
+    let outside = Outside::of(input.server, input.rows, input.off);
+    let tree = resolve_outside(input.server, known, input.settings.place, |id| outside.has(id));
     let mut inside: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
     for (e, entry) in input.scan.iter().enumerate() {
         inside.entry(entry.up).or_default().push(e);
@@ -223,6 +238,8 @@ pub fn plan_seen<'a>(input: &'a Input<'a>, seen: Seen<'a>, gate: &'a mut Gate, f
         trash: BTreeMap::new(),
         revive: BTreeSet::new(),
         agreed,
+        outside,
+        removable: BTreeMap::new(),
     };
     m.acts.extend(m.seen.read.iter().map(|&entry| Act::Read { entry }));
     m.revive = m.tree.revive.clone();
@@ -236,10 +253,12 @@ pub fn plan_seen<'a>(input: &'a Input<'a>, seen: Seen<'a>, gate: &'a mut Gate, f
     m.makes();
     m.deletes();
     m.trash();
+    m.removes();
     m.answers();
     m.readable();
     let waiting = m.waiting || m.gate.holding.is_some();
-    Plan { acts: m.acts, item: m.item, notes: m.notes, waiting }
+    let cleared = m.cleared();
+    Plan { acts: m.acts, item: m.item, notes: m.notes, waiting, cleared }
 }
 
 /// まだ控えにない件。キーは、入っているフォルダの件と、名前の [`key`]
@@ -382,7 +401,8 @@ impl<'a> Maker<'a, '_> {
         let mut open = Open::default();
         for (id, want) in &self.tree.want {
             // 親が決まらない件は、どのフォルダのものか分からないので、つながない
-            if self.i.rows.contains_key(*id) || matches!(want.not, Some(Why::Ignored | Why::Orphan)) {
+            // 外し終わったフォルダのものにも、つながない。同じ場所にできたものは、新しい件
+            if self.i.rows.contains_key(*id) || matches!(want.not, Some(Why::Ignored | Why::Orphan)) || self.outside.done(id) {
                 continue;
             }
             let live = self.live(id).expect("want にあるのは、生きている件だけ");
@@ -579,6 +599,9 @@ impl<'a> Maker<'a, '_> {
             if matches!(here, Here::At { .. }) && row.node.kind == Kind::Dir {
                 self.ready.insert(id.clone());
             }
+            let outside = self.outside.has(id);
+            // 見えないものは、外さずに待つ
+            self.waiting |= outside && matches!(here, Here::Hidden | Here::At { look: Look::Wait, .. });
             match (self.i.server.get(id), here) {
                 (Some(There::Strange | There::Consent(..)), _) | (_, Here::Hidden) => {}
                 (_, Here::At { look: Look::Wait, .. }) => {}
@@ -601,13 +624,45 @@ impl<'a> Maker<'a, '_> {
                         self.revive.insert(id.clone());
                     }
                 }
+                // 外す途中で落ちたのか、本人が消した直後にオフにしたのかは、分からない。サーバーには残す
+                (Some(There::Live(_)), Here::Absent) if outside => self.acts.push(Act::Forget { id: id.clone() }),
                 (Some(There::Live(live)), Here::Absent) => self.absent(id, row, live),
-                (Some(There::Live(live)), Here::At { entry, moved, look }) => self.both(id, row, live, entry, moved, look),
+                (Some(There::Live(live)), Here::At { entry, moved, look }) => {
+                    if outside && self.same_as_server(id, row, live, entry, moved, look) {
+                        self.removable.insert(entry, id.clone());
+                    } else {
+                        // 送る、替えるが済んでから外す
+                        self.waiting |= outside;
+                        self.both(id, row, live, entry, moved, look);
+                    }
+                }
             }
         }
     }
     fn exec_changed(&self, row: &Row, entry: usize) -> bool {
         row.node.kind == Kind::File && self.i.scan[entry].exec.is_some_and(|x| x != row.node.exec)
+    }
+    /// 手元のものを消しても、何も失わない：サーバーに同じ中身があり、この端末から送るものがない
+    fn same_as_server(&self, id: &Id, row: &Row, live: &Live, entry: usize, moved: bool, look: Look) -> bool {
+        let read = self.i.scan[entry].hash;
+        let content = match (&row.blob, &live.blob) {
+            (Some(mine), Some(other)) => mine.hash == other.hash && read.is_none_or(|h| h == mine.hash),
+            (mine, other) => mine.is_none() && other.is_none(),
+        };
+        // 印だけを古いほうに戻されたものは、先に直す
+        let exec = !self.exec_changed(row, entry) && (live.node.exec == row.node.exec || live.node.content >= row.node.content);
+        // 場所は、サーバーのほうが進んでいれば、そちらが勝つ。そうでなければ、動かした分も、戻された分もないこと
+        let place = Self::ahead(row, live).1
+            || (&live.node.parent, &live.node.name) == (&row.node.parent, &row.node.name)
+                && self.moved_to(row, entry).is_some_and(|to| !moved || (&to.0, &to.1) == (&row.node.parent, &row.node.name));
+        !live.pending
+            && !live.missing
+            && row.confirmed
+            && look == Look::Same
+            && content
+            && exec
+            && place
+            && !self.seen.emptied.contains(id)
     }
     /// サーバーのほうが、控えの知らない姿になっている
     fn ahead(row: &Row, live: &Live) -> (bool, bool) {
@@ -870,7 +925,8 @@ impl<'a> Maker<'a, '_> {
         // 控えの姿が進んだなら、前の姿が届いていたことは、当てにしない
         row_new.confirmed = !live.pending || row.confirmed && row_new.node == row.node;
         // サーバーの形に合わせて動かす
-        if let Some(want) = self.tree.want.get(id.as_str()).filter(|w| w.not.is_none()) {
+        // 外れるものは、動かさない（オフの中へ動いた件は、いまの場所から外す）
+        if let Some(want) = self.tree.want.get(id.as_str()).filter(|w| w.not.is_none() && !self.outside.has(id)) {
             let parent = self.parent(entry);
             let same_name = scanned.name.as_deref().is_some_and(|n| n == want.name || normal(n) == want.name);
             if parent.as_ref().map(Option::as_deref) != Some(want.parent) || !same_name {
@@ -985,7 +1041,7 @@ impl<'a> Maker<'a, '_> {
     }
 
     fn files(&self) -> usize {
-        self.i.rows.values().filter(|r| r.node.kind == Kind::File).count()
+        self.i.rows.iter().filter(|(id, r)| r.node.kind == Kind::File && !self.outside.has(id)).count()
     }
 
     /// 答えのとおりになったか、件の姿が答えたときから変わったと分かるまで、答えは捨てない。
@@ -1157,7 +1213,7 @@ impl<'a> Maker<'a, '_> {
             .want
             .iter()
             .map(|(id, w)| (*id, w))
-            .filter(|(id, _)| !self.i.rows.contains_key(*id) && !adopted.contains(id))
+            .filter(|(id, _)| !self.i.rows.contains_key(*id) && !adopted.contains(id) && !self.outside.has(id))
             .collect();
         if list.is_empty() {
             return;
@@ -1408,6 +1464,46 @@ impl<'a> Maker<'a, '_> {
             let all = under.iter().filter_map(|&e| self.item[e].clone()).collect();
             self.acts.push(Act::Trash { id, entry, old, all });
         }
+    }
+    /// オフで外すもの。中から先に。中に何か残るフォルダは、残す
+    fn removes(&mut self) {
+        let list = std::mem::take(&mut self.removable);
+        if list.is_empty() {
+            return;
+        }
+        // 控えで、フォルダの中にあるもの。見えないものや、送らない名前に変えたものは、一覧からは分からない
+        let mut held: HashMap<&Id, Vec<&Id>> = HashMap::new();
+        for (id, row) in self.i.rows {
+            if let Some(parent) = &row.spot.parent {
+                held.entry(parent).or_default().push(id);
+            }
+        }
+        let mut going: HashSet<Id> = HashSet::new();
+        // 一覧では親が先なので、逆に見れば、中から決まる
+        for (entry, id) in list.into_iter().rev() {
+            let scanned = &self.i.scan[entry];
+            let full = self.i.rows[&id].node.kind == Kind::Dir
+                && (scanned.unread
+                    || self.inside.get(&Some(entry)).into_iter().flatten().any(|&e| match &self.item[e] {
+                        Some(child) => !going.contains(child),
+                        // OS やアプリが作るものは、残っていてよいかを、フォルダに書く所が決める
+                        None => {
+                            let inner = &self.i.scan[e];
+                            !(matches!(inner.sort, Sort::File | Sort::Dir) && inner.name.as_deref().is_some_and(ignored))
+                        }
+                    })
+                    || held.get(&id).into_iter().flatten().any(|&c| !going.contains(c) && self.here(c) != Here::Absent));
+            if full || self.held_open(entry) {
+                self.waiting = true;
+                continue;
+            }
+            self.acts.push(Act::Remove { id: id.clone(), entry, old: self.before(entry) });
+            going.insert(id);
+        }
+    }
+    fn cleared(&self) -> BTreeSet<Id> {
+        let rows = self.i.rows.keys().map(String::as_str);
+        self.outside.cleared(&rows.chain(self.item.iter().flatten().map(String::as_str)).collect())
     }
     /// 中の全部を、いまゴミ箱へ移してよければ、その一覧
     fn under(&self, entry: usize, pass: &BTreeSet<Id>) -> Option<Vec<usize>> {

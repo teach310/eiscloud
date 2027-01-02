@@ -62,6 +62,17 @@ enum Up<'a> {
 
 /// `known`：消えていても、この端末が控えに持っているフォルダか
 pub fn resolve<'a>(server: &'a Server, known: impl Fn(&Id) -> bool, place: Place) -> Tree<'a> {
+    resolve_outside(server, known, place, |_| false)
+}
+
+/// [`resolve`] と同じ。`outside`：オフで外れる件か。名前の取り合いには入れるが、
+/// その件のために「戻したもの」は作らない（置かないので）
+pub fn resolve_outside<'a>(
+    server: &'a Server,
+    known: impl Fn(&Id) -> bool,
+    place: Place,
+    outside: impl Fn(&str) -> bool,
+) -> Tree<'a> {
     let mut tree = Tree::default();
     let live: BTreeMap<&str, &Live> = server.iter().filter_map(|(id, t)| Some((id.as_str(), t.as_live()?))).collect();
     let lost = live.get(LOST).is_some_and(|l| l.node.kind == Kind::Dir);
@@ -80,6 +91,7 @@ pub fn resolve<'a>(server: &'a Server, known: impl Fn(&Id) -> bool, place: Place
                     Up::Wait
                 }
                 _ if lost => Up::In(Some(LOST)),
+                _ if outside(id) => Up::Wait,
                 _ => {
                     tree.revive.insert(LOST.into());
                     Up::Wait

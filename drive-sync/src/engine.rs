@@ -334,7 +334,7 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
             let mut gate = space.gate().map_err(|_| Stop::Records)?;
             self.store.number(&mut gate).map_err(|_| Stop::Records)?;
             let input =
-                Input { now, settings: &self.folders[i].settings, rows: &view.rows, scan: &view.scan, server: &server, moving: other };
+                Input { now, settings: &self.folders[i].settings, rows: &view.rows, scan: &view.scan, server: &server, moving: other, off: &Default::default() };
             let random = &mut self.random;
             let mut plan = plan::plan_seen(&input, seen, &mut gate, &mut || hex(random()));
             space.apply(&Change { gate: Some(&gate), ..Change::default() }).map_err(|_| Stop::Records)?;
