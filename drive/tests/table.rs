@@ -649,6 +649,124 @@ fn telling_files_apart() {
     assert_eq!(s.words(), "読む");
 }
 
+/// 別の行が、あとから同じ番号を自分のものとして記録していたら、古い行は番号でも中身でも結び付けない
+#[test]
+fn an_older_record_does_not_keep_the_number() {
+    // `a.txt` を `c.txt` の上へ動かして送ったあと（`a.txt` の行は、消すのを待って残っている）
+    let moved_over = || {
+        let mut s = Set::new();
+        let p = s.synced("p", Kind::File, None, "a.txt", 11);
+        let q = s.synced("q", Kind::File, None, "c.txt", 12);
+        let file = s.scan[p].stat;
+        let row = s.rows.get_mut("q").unwrap();
+        row.blob = blob(11);
+        row.spot.stat = Stat { ctime: 200, ..file };
+        s.there("q").blob = blob(11);
+        s.scan.remove(q);
+        s.scan[p].name = Some("c.txt".into());
+        s.scan[p].stat.ctime = 200;
+        // ほかの端末が `a.txt` を直した
+        let there = s.there("p");
+        (there.node.content, there.node.past, there.blob) = (2, vec![mark(&hash(11))], blob(13));
+        // 本人が、そのファイルを `d` にする
+        s.scan[p].name = Some("d".into());
+        (s.scan[p].stat.ctime, s.scan[p].hash) = (300, Some(hash(11)));
+        s
+    };
+    // `d` は古い `a.txt` の行のものにしない（すると、サーバーの新しい中身に替わり、前の中身がなくなる）
+    fn check(plan: &Plan) {
+        let touched = plan.acts.iter().any(|a| matches!(a, Act::Replace { .. } | Act::Move { .. } | Act::Trash { .. }));
+        assert!(!touched, "{plan:?}");
+        assert!(plan.acts.iter().any(|a| matches!(a, Act::Forget { id } if id == "p")), "{plan:?}");
+    }
+
+    let mut s = moved_over();
+    let new = s.entry(None, "c.txt", Sort::File, 14);
+    (s.scan[new].stat.ino, s.scan[new].hash) = (99, Some(hash(14)));
+    let plan = s.plan();
+    check(&plan);
+    assert!(plan.acts.iter().any(|a| matches!(a, Act::Put { node, .. } if node.name == "d")), "{plan:?}");
+
+    // `c.txt` を作らなければ、`d` は `c.txt` の件の名前の変更
+    let mut s = moved_over();
+    let plan = s.plan();
+    check(&plan);
+    assert!(plan.acts.iter().any(|a| matches!(a, Act::Put { id, node, .. } if id == "q" && node.name == "d")), "{plan:?}");
+
+    // 番号が同じでなく、中身が同じだけの写しにも、結び付けない
+    let mut s = moved_over();
+    s.scan[0].stat.ino = 98;
+    let new = s.entry(None, "c.txt", Sort::File, 14);
+    (s.scan[new].stat.ino, s.scan[new].hash) = (99, Some(hash(14)));
+    s.scan[0].stat.ino = 98;
+    s.rows.get_mut("q").unwrap().spot.stat.ino = 1;
+    check(&s.plan());
+}
+
+/// ハードリンクは、2つの行が同じ番号を指すのが正しい。片方の名前を変えたら、追いかける
+#[test]
+fn hard_links_are_still_followed() {
+    // 記録した時刻が同じでも、違っても（もう片方が元の場所にあるなら）
+    for later in [100, 200] {
+        let mut s = Set::new();
+        let a = s.synced("a", Kind::File, None, "a.txt", 11);
+        let b = s.synced("b", Kind::File, None, "b.txt", 11);
+        (s.scan[b].stat, s.rows.get_mut("b").unwrap().spot.stat) = (s.scan[a].stat, s.scan[a].stat);
+        s.scan[b].stat.ctime = later;
+        s.rows.get_mut("b").unwrap().spot.stat.ctime = later;
+        s.scan[a].name = Some("z.txt".into());
+        (s.scan[a].stat.ctime, s.scan[a].hash) = (300, Some(hash(11)));
+        s.scan[b].stat.ctime = 300;
+        s.scan[b].hash = Some(hash(11));
+        let plan = s.plan();
+        assert!(plan.acts.iter().any(|x| matches!(x, Act::Put { id, node, .. } if id == "a" && node.name == "z.txt")), "{plan:?}");
+        assert!(!plan.acts.iter().any(|x| matches!(x, Act::Delete { .. })), "{plan:?}");
+    }
+}
+
+/// ctime が同じ（粗い時刻、取れずに 0）なら、行を見た時刻で比べる
+#[test]
+fn with_the_same_ctime_the_row_seen_later_wins() {
+    for ctime in [0, 100] {
+        let mut s = Set::new();
+        let p = s.synced("p", Kind::File, None, "a.txt", 11);
+        let mut q = s.rows["p"].clone();
+        (q.spot.name, q.spot.stat.ctime, q.spot.seen) = ("c.txt".into(), ctime, NOW - 40_000);
+        s.rows.insert("q".into(), q);
+        s.rows.get_mut("p").unwrap().spot.stat.ctime = ctime;
+        (s.scan[p].name, s.scan[p].stat.ctime, s.scan[p].hash) = (Some("d".into()), ctime, Some(hash(11)));
+        let mut other = Rows::from([("q".to_string(), s.rows["q"].clone())]);
+
+        let seen = eisdrive::seen::find(&s.rows, &s.scan);
+        assert_eq!(seen.of[&"p".to_string()], eisdrive::seen::Here::Absent);
+        assert!(matches!(seen.of[&"q".to_string()], eisdrive::seen::Here::At { .. }));
+        s.rows.remove("q");
+        let seen = eisdrive::seen::find_beside(&s.rows, &s.scan, Some(&other));
+        assert_eq!(seen.of[&"p".to_string()], eisdrive::seen::Here::Absent);
+        // 見た時刻も同じなら、どちらも探す
+        other.get_mut("q").unwrap().spot.seen = s.rows["p"].spot.seen;
+        let seen = eisdrive::seen::find_beside(&s.rows, &s.scan, Some(&other));
+        assert!(matches!(seen.of[&"p".to_string()], eisdrive::seen::Here::At { .. }));
+    }
+}
+
+/// もう片方のまとまりの行が、あとから同じ番号を記録していても、同じ
+#[test]
+fn an_older_record_gives_way_to_the_other_group() {
+    let mut s = Set::new();
+    let e = s.synced("p", Kind::File, None, "a.txt", 11);
+    let mut other = s.rows.clone();
+    let mut q = other.remove("p").unwrap();
+    q.spot.stat.ctime = 200;
+    other.insert("q".into(), q);
+    (s.scan[e].name, s.scan[e].stat.ctime, s.scan[e].hash) = (Some("d".into()), 300, Some(hash(11)));
+
+    let alone = eisdrive::seen::find(&s.rows, &s.scan);
+    assert!(matches!(alone.of[&"p".to_string()], eisdrive::seen::Here::At { .. }));
+    let beside = eisdrive::seen::find_beside(&s.rows, &s.scan, Some(&other));
+    assert_eq!(beside.of[&"p".to_string()], eisdrive::seen::Here::Absent);
+}
+
 /// 「見えない」は「消えた」ではない
 /// 見た目は同じで、文字の表し方だけが違う2つ（NFC と NFD）が並んでいても、取り違えない
 #[test]

@@ -257,6 +257,8 @@ pub fn step<T>(
 pub struct Faulty {
     pub disk: LocalDisk,
     pub control: Shared,
+    /// ディスクの番号に足す。0 でなければ、別のディスクにあるように見える
+    pub shift: u64,
 }
 
 macro_rules! wrap {
@@ -270,7 +272,6 @@ macro_rules! wrap {
 
 impl Disk for Faulty {
     wrap! {
-        root() -> Root, None;
         scan() -> Scan, None;
         prepare() -> (), None;
         stat(path: &Path) -> Option<(Sort, Stat)>, Some(path);
@@ -290,6 +291,12 @@ impl Disk for Faulty {
         rename(from: &Path, to: &Path) -> Stat, Some(from);
         clone_file(from: &Path, to: &Path) -> Option<Stat>, Some(from);
         remove_empty_dir(path: &Path) -> (), Some(path);
+    }
+    fn root(&self) -> io::Result<Root> {
+        step(&self.control, "root", None, true, || {
+            let root = self.disk.root()?;
+            Ok(Root { device: root.device + self.shift, ..root })
+        })
     }
     fn set_aside(&self, path: &Path, old: &Path) -> io::Result<()> {
         step(&self.control, "set_aside", Some(path), true, || {
@@ -466,6 +473,8 @@ pub struct Device {
     pub engine: Option<Sync>,
     pub areas: Vec<Area>,
     pub limits: Limits,
+    /// このまとまりのフォルダは、別のディスクにあることにする。使い始める前に決める
+    pub other_disk: Option<Area>,
 }
 
 pub fn folder_name(area: Area) -> &'static str {
@@ -489,6 +498,7 @@ impl Device {
             engine: None,
             areas: areas.to_vec(),
             limits,
+            other_disk: None,
         };
         device.open();
         for &area in areas {
@@ -522,7 +532,8 @@ impl Device {
             disk.quiet = 0;
             let place = Place { os: Os::Linux, root: root.as_os_str().len(), path: 4000 };
             let settings = Settings { place, limits: self.limits, offset: 0, most: None, large: 20 << 20, large_wait: 600_000 };
-            engine.add(area, Faulty { disk, control: self.control.clone() }, settings);
+            let shift = u64::from(self.other_disk == Some(area));
+            engine.add(area, Faulty { disk, control: self.control.clone(), shift }, settings);
         }
         self.engine = Some(engine);
     }
