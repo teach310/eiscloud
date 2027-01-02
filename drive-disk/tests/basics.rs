@@ -7,8 +7,8 @@ use eisdrive::gate::{Health, Known, health};
 use eisdrive::ports::{Disk, Part};
 use eisdrive::state::Sort;
 use eisdrive_disk::local::{LocalDisk, own};
-use eisdrive_disk::write::{Did, Journal, KEEP_OLD, Marked, Moves, Next, Old, Outcome, Record, Step, Swept, Writer};
-use std::cell::RefCell;
+use eisdrive_disk::write::{Did, Journal, KEEP_OLD, Marked, Moves, Next, Old, Outcome, Record, Removal, Step, Swept, Writer};
+use std::cell::{Cell, RefCell};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
@@ -372,6 +372,12 @@ impl Disk for Loose {
     }
     fn keep_mode(&self, new: &Path, like: &Path, exec: bool) -> std::io::Result<()> {
         self.0.keep_mode(new, like, exec)
+    }
+    fn set_aside(&self, path: &Path, old: &Path) -> std::io::Result<()> {
+        self.0.set_aside(&self.real(path), old)
+    }
+    fn remove_empty_dir(&self, path: &Path) -> std::io::Result<()> {
+        self.0.remove_empty_dir(&self.real(path))
     }
     fn make_dir(&self, p: &Path) -> std::io::Result<eisdrive::state::Stat> {
         self.0.make_dir(p)
@@ -947,4 +953,64 @@ fn a_file_replaced_right_after_swapping_has_no_stat() {
         let (did, _) = run(vec![(after, kind, "a".into())]);
         assert!(did.stat.is_none() && !did.changed, "{kind:?}: {did:?}");
     }
+}
+
+#[test]
+fn what_an_open_app_writes_after_setting_aside_is_kept() {
+    let world = World::new();
+    world.put("d/a.txt", "a0");
+    let before = world.before("d/a.txt");
+    let mut open = fs::OpenOptions::new().write(true).open(world.folder.join("d/a.txt")).unwrap();
+    let old = with(&world, |w| done(w.set_aside("n", path("d/a.txt"), before, || Ok(())).unwrap()).old.unwrap());
+    assert_eq!(world.read("d/a.txt"), None);
+    std::io::Write::write_all(&mut open, b"later").unwrap();
+    assert!(matches!(with(&world, |w| w.sweep(&old, hash("a0"), 0, KEEP_OLD).unwrap()), Swept::Kept));
+    assert!(world.contents().contains("later"));
+}
+
+#[test]
+fn a_folder_is_removed_only_when_nothing_of_the_user_is_left() {
+    let world = World::new();
+    let remove = |world: &World, forgot: &Cell<bool>| {
+        let ino = world.before("d").stat.ino;
+        with(world, |w| {
+            w.remove_folder("n", path("d"), ino, || {
+                forgot.set(true);
+                Ok(())
+            })
+            .unwrap()
+        })
+    };
+    // 送らない名前でないファイル、送らない名前のフォルダ、リンクがあれば、何も触らない
+    for other in ["d/a.txt", "d/.DS_Store/x", "d/desktop.ini"] {
+        world.put("d/Thumbs.db", "junk");
+        if other == "d/desktop.ini" {
+            std::os::unix::fs::symlink(world.base.join("outside/secret"), world.folder.join(other)).unwrap();
+        } else {
+            world.put(other, "x");
+        }
+        let forgot = Cell::new(false);
+        assert!(matches!(remove(&world, &forgot), Removal::Differs), "{other}");
+        assert!(!forgot.get() && world.read("d/Thumbs.db").is_some(), "{other}");
+        fs::remove_dir_all(world.folder.join("d")).unwrap();
+    }
+    world.put("d/Thumbs.db", "junk");
+    let forgot = Cell::new(false);
+    assert!(matches!(remove(&world, &forgot), Removal::Removed));
+    assert!(forgot.get() && !world.folder.join("d").exists());
+    assert!(world.files("folder/.eisdrive/old").is_empty());
+}
+
+/// そろえるフォルダ自身と `.eisdrive` は、どの口からも消せない
+#[test]
+fn the_root_and_own_folder_cannot_be_removed() {
+    let world = World::new();
+    let disk = world.disk();
+    for at in ["", ".eisdrive", ".eisdrive/new", ".eisdrive/old", "..", "/"] {
+        assert!(disk.remove_empty_dir(path(at)).is_err(), "{at}");
+        assert!(disk.set_aside(path(at), path(".eisdrive/old/x")).is_err(), "{at}");
+    }
+    world.put("a", "a");
+    assert!(disk.set_aside(path("a"), path(".eisdrive/new/x")).is_err());
+    assert!(world.folder.join(".eisdrive/new").is_dir());
 }

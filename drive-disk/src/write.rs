@@ -7,12 +7,13 @@
 //!
 //! 途中で落ちたら、次に開いたときに [`Writer::recover`] が、残った記録を見て続きを決める。
 //!
-//! 何も消さない：本人のものがフォルダから出る道は、ゴミ箱だけ。`new/` にあるのは、いつも自分で書いたものだけで、
+//! 本人のものがフォルダから出る道は、ゴミ箱と、オフのフォルダを外すときの `old/` への移動だけ
+//! （消すのは、空のフォルダと、送らない名前のファイル）。`new/` にあるのは、いつも自分で書いたものだけで、
 //! 本人のものが出てくるかもしれない入れ替えは `old/` でする。
 
 use crate::local::{OWN, own};
 use eisdrive::Hash;
-use eisdrive::name::key;
+use eisdrive::name::{ignored, key};
 use eisdrive::plan::Before;
 use eisdrive::ports::{Bin, Disk, Part};
 use eisdrive::state::{Sort, Stat};
@@ -78,6 +79,17 @@ pub enum Step {
     Trash {
         path: PathBuf,
         all: Vec<(PathBuf, Before)>,
+    },
+    /// オフのフォルダのファイルを外す：`path` を `old/` の `name` へ移す
+    SetAside {
+        path: PathBuf,
+        before: Before,
+        name: String,
+    },
+    /// 外すフォルダに残った、送らない名前のファイル：`old/` の `name` へ移して、すぐ消す
+    Junk {
+        path: PathBuf,
+        name: String,
     },
 }
 
@@ -267,6 +279,16 @@ pub enum Swept {
     Gone,
     /// サーバーにある中身と違うか、そのあと触られた。消さない
     Kept,
+}
+
+/// [`Writer::remove_folder`] の結果
+#[derive(Debug)]
+pub enum Removal {
+    Removed,
+    /// 消さなかった（本人のものがある、替えられた）
+    Differs,
+    /// 直前に本人が替えたものが `old/` に残った。呼ぶ側が控えに入れてから、記録を消す
+    Kept(Kept, PathBuf),
 }
 
 pub struct Writer<'a, D: Disk, J: Journal, B: Bin> {
@@ -864,6 +886,117 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
         }
     }
 
+    /// オフのフォルダのファイルを、`old/` へ移す（消すのは、あとで [`Writer::sweep`]）。
+    /// `forget` は、控えの行を消すもの。同じと確かめたあと、移す前に呼ぶ
+    pub fn set_aside(&mut self, note: &str, path: &Path, before: Before, forget: impl FnOnce() -> io::Result<()>) -> io::Result<Outcome> {
+        let name = random()?;
+        let no = self.record(note, Step::SetAside { path: path.into(), before, name: name.clone() })?;
+        // 中身を読み直せないものは、外さない
+        if before.hash.is_none() || !self.matches(path, &before)? {
+            return self.differs(no, None);
+        }
+        forget()?;
+        match self.disk.set_aside(path, &own(Part::Old, &name)) {
+            Ok(()) => {}
+            Err(e) if moved_away(&e) => return self.differs(no, None),
+            Err(e) => {
+                if e.kind() == io::ErrorKind::Unsupported {
+                    self.finish(no)?;
+                }
+                return Err(e);
+            }
+        }
+        self.flush(parent(path))?;
+        self.disk.sync(&Path::new(OWN).join("old"))?;
+        match self.aside(no, path, &before, &name)? {
+            Next::Done(did) => Ok(Outcome::Done(did)),
+            Next::Redecide(left) | Next::Restored(left) => self.differs(no, left),
+        }
+    }
+
+    /// `old/` に移ったものを見る。なければ決め直す
+    fn aside(&mut self, no: u64, path: &Path, before: &Before, name: &str) -> io::Result<Next> {
+        let spare = own(Part::Old, name);
+        let Some((sort, _)) = self.disk.stat(&spare)? else { return Ok(Next::Redecide(None)) };
+        // 直前に本人がフォルダやリンクに替えた。戻せなければ、呼ぶ側に返す
+        if sort != Sort::File {
+            return Ok(Next::Redecide(self.put_back(path, name)?));
+        }
+        let Some(old) = self.kept(name)? else { return Ok(Next::Redecide(None)) };
+        let changed = old.stat.ino != before.stat.ino || old.hash != before.hash;
+        Ok(Next::Done(Did { changed, old: Some(old), ..Did::new(no, None) }))
+    }
+
+    /// `old/` に移してしまった本人のものを、元の場所へ。戻せなければ、`old/` の姿を返す
+    fn put_back(&mut self, path: &Path, name: &str) -> io::Result<Option<Old>> {
+        match self.disk.place(&own(Part::Old, name), path) {
+            Ok(_) => {
+                self.flush(parent(path))?;
+                Ok(None)
+            }
+            Err(e) if moved_away(&e) => self.kept(name),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 外すフォルダを消す。中に残ってよいのは、送らない名前のふつうのファイルだけで、それは一緒に消す。
+    /// ほかのものが1つでもあれば、何も触らない。`forget` は、控えの行を消すもの。消す前に呼ぶ
+    pub fn remove_folder(&mut self, note: &str, path: &Path, ino: u64, forget: impl FnOnce() -> io::Result<()>) -> io::Result<Removal> {
+        if !self.look(path)?.is_some_and(|(sort, s)| sort == Sort::Dir && s.ino == ino) {
+            return Ok(Removal::Differs);
+        }
+        let Some(names) = self.disk.list(path)? else { return Ok(Removal::Differs) };
+        let mut junk = Vec::new();
+        for name in names {
+            let inside = path.join(&name);
+            if !name.to_str().is_some_and(ignored) || !self.look(&inside)?.is_some_and(|(sort, _)| sort == Sort::File) {
+                return Ok(Removal::Differs);
+            }
+            junk.push(inside);
+        }
+        forget()?;
+        for inside in junk {
+            if let Some(kept) = self.throw_away(note, &inside)? {
+                return Ok(Removal::Kept(kept, inside));
+            }
+        }
+        match self.disk.remove_empty_dir(path) {
+            Ok(()) => {
+                self.flush(parent(path))?;
+                Ok(Removal::Removed)
+            }
+            // 途中で新しいものができた
+            Err(e) if moved_away(&e) => Ok(Removal::Differs),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 送らない名前のファイルを1つ消す。`.eisdrive/` の外は消せないので、`old/` へ移してから
+    fn throw_away(&mut self, note: &str, path: &Path) -> io::Result<Option<Kept>> {
+        let name = random()?;
+        let no = self.record(note, Step::Junk { path: path.into(), name: name.clone() })?;
+        match self.disk.set_aside(path, &own(Part::Old, &name)) {
+            Ok(()) => {}
+            // もうない。残っていれば、フォルダは空にならず、消せない
+            Err(e) if moved_away(&e) => return self.finish(no).map(|()| None),
+            Err(e) => return Err(e),
+        }
+        let left = self.discard_junk(path, &name)?;
+        if left.is_none() {
+            self.finish(no)?;
+        }
+        Ok(left.map(|old| Kept { no, old }))
+    }
+
+    /// `old/` に移した、送らない名前のファイルを消す。ファイルでなければ（直前に替えた）、戻す
+    fn discard_junk(&mut self, path: &Path, name: &str) -> io::Result<Option<Old>> {
+        match self.disk.stat(&own(Part::Old, name))? {
+            Some((Sort::File, _)) => self.disk.discard(Part::Old, name).map(|()| None),
+            Some(_) => self.put_back(path, name),
+            None => Ok(None),
+        }
+    }
+
     /// `old/` のものを片づける。`server` は、呼ぶ側が「この中身はサーバーにある」と言うもの。
     /// `since` は、`old` を受け取った時刻。10分たち、中身も ctime も受け取ったときのままなら消す
     pub fn sweep(&mut self, old: &Old, server: Hash, since: i64, now: i64) -> io::Result<Swept> {
@@ -929,6 +1062,9 @@ impl<D: Disk, J: Journal, B: Bin> Writer<'_, D, J, B> {
             // 変わっていたかは、次の見直しで分かる。勝手には変え直さない
             Step::Mode { .. } => Next::Redecide(None),
             Step::Restore { name, ino, hash, to } => self.recover_restore(no, name, *ino, *hash, to)?,
+            // 元の場所にあれば、触らずに決め直す
+            Step::SetAside { path, before, name } => self.aside(no, path, before, name)?,
+            Step::Junk { path, name } => Next::Redecide(self.discard_junk(path, name)?),
             Step::MakeDir { to } => match self.disk.stat(to) {
                 Ok(Some((Sort::Dir, stat))) => Next::Done(Did::new(no, Some(stat))),
                 Ok(_) => Next::Redecide(None),

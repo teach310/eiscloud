@@ -11,5 +11,5 @@ mod old;
 mod remote;
 
 pub use eisdrive_store::Area;
-pub use engine::{AdoptError, Engine, Note, Report, State, Stop, Why};
+pub use engine::{AdoptError, Engine, Note, OffError, Report, State, Stop, Why};
 pub use remote::{Fetched, Remote};

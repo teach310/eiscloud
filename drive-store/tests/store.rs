@@ -118,7 +118,7 @@ impl Rng {
     }
     /// `n` 番目は、この形にする
     fn step(&mut self, n: u64) -> Step {
-        match n % 8 {
+        match n % 10 {
             0 => Step::Place { file: self.staged(), to: self.path() },
             1 => Step::Replace { file: self.staged(), to: self.path(), before: self.before() },
             2 => Step::Move { from: self.path(), to: self.path(), before: self.before() },
@@ -126,7 +126,9 @@ impl Rng {
             4 => Step::Mode { to: self.path(), exec: self.flag(), before: self.before() },
             5 => Step::Restore { name: self.text(), ino: self.u64(), hash: self.maybe(Rng::hash), to: self.path() },
             6 => Step::MakeDir { to: self.path() },
-            _ => Step::Trash { path: self.path(), all: (0..self.below(4)).map(|_| (self.path(), self.before())).collect() },
+            7 => Step::Trash { path: self.path(), all: (0..self.below(4)).map(|_| (self.path(), self.before())).collect() },
+            8 => Step::SetAside { path: self.path(), before: self.before(), name: self.text() },
+            _ => Step::Junk { path: self.path(), name: self.text() },
         }
     }
     fn id(&mut self) -> String {

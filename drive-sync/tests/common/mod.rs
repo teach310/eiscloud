@@ -79,6 +79,8 @@ pub struct Cloud {
     done: HashSet<i64>,
     /// 一度でも書かれた版の中身
     pub history: HashSet<Hash>,
+    /// 件ごとの、書かれた版の中身
+    pub versions: BTreeMap<Id, HashSet<Hash>>,
     uid: i64,
     covered: HashMap<i64, Vec<Hash>>,
     pub buried: HashSet<Hash>,
@@ -94,6 +96,7 @@ impl Cloud {
                     return;
                 }
                 self.history.extend(v.blob.as_ref().map(|b| b.hash));
+                self.versions.entry(id.clone()).or_default().extend(v.blob.as_ref().map(|b| b.hash));
                 let old = self.items.get(id).cloned().flatten();
                 if old.as_ref().is_none_or(|old| old.stamp <= v.stamp) {
                     if let Some(old) = old {
@@ -150,7 +153,7 @@ impl Net {
         });
         queued.unwrap_or_else(|| self.view.get(id).cloned().flatten())
     }
-    fn server(&self) -> Server {
+    pub fn server(&self) -> Server {
         let mut all: BTreeMap<&Id, (Option<&Version>, bool)> = self.view.iter().map(|(id, v)| (id, (v.as_ref(), false))).collect();
         let mut tombs = self.tombs.clone();
         for op in &self.queue {
@@ -195,6 +198,8 @@ pub struct Control {
     pub fail_some: Option<(&'static str, u32)>,
     /// `fail_some` の名前が、呼ばれた回数
     pub named: u32,
+    /// `old/` へ外したファイルの中身
+    pub aside: HashSet<Hash>,
 }
 
 pub type Shared = Rc<RefCell<Control>>;
@@ -282,6 +287,15 @@ impl Disk for Faulty {
         swap(new: &Path, to: &Path) -> Stat, Some(to);
         rename(from: &Path, to: &Path) -> Stat, Some(from);
         clone_file(from: &Path, to: &Path) -> Option<Stat>, Some(from);
+        remove_empty_dir(path: &Path) -> (), Some(path);
+    }
+    fn set_aside(&self, path: &Path, old: &Path) -> io::Result<()> {
+        step(&self.control, "set_aside", Some(path), true, || {
+            let content = self.disk.full(path).and_then(fs::read).ok();
+            self.disk.set_aside(path, old)?;
+            self.control.borrow_mut().aside.extend(content.map(|c| hash(&c)));
+            Ok(())
+        })
     }
     fn create(&self, new: &Path, from: &mut dyn Read, mtime: i64, exec: bool) -> io::Result<(Hash, Stat)> {
         step(&self.control, "create", None, true, || self.disk.create(new, from, mtime, exec))
