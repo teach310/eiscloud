@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use eisdrive::gate::{Answer, Gate, Limits, Topic};
+use eisdrive::name::ignored;
 use eisdrive::name::{Os, key, normal};
 use eisdrive::node::Kind;
 use eisdrive::off::{Off, Outside, Stage};
@@ -533,11 +534,16 @@ impl Device {
                 Act::Forget { id } => drop(self.rows.remove(id)),
                 Act::Remove { id, entry, old } => {
                     let ino = inos[*entry];
-                    if intact(&mut self.fs, *entry, old) && self.fs.under(ino).len() == 1 {
-                        let file = self.fs.files.remove(&ino).unwrap();
-                        if file.sort == Sort::File {
+                    // OS が作るものだけが残るフォルダは、それごと外す
+                    let under = self.fs.under(ino);
+                    if intact(&mut self.fs, *entry, old) && under.iter().all(|&i| i == ino || ignored(&self.fs.files[&i].name)) {
+                        if self.fs.files[&ino].sort == Sort::File {
+                            let token = self.fs.files[&ino].token;
                             // 消した中身は、サーバーにある
-                            assert!(cloud.history.contains(&hash(file.token)), "サーバーにない中身を消した #{}", file.token);
+                            assert!(cloud.history.contains(&hash(token)), "サーバーにない中身を消した #{token}");
+                        }
+                        for i in under {
+                            self.fs.files.remove(&i);
                         }
                         if !crash {
                             self.rows.remove(id);

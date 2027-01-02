@@ -655,14 +655,7 @@ impl<'a> Maker<'a, '_> {
         let place = Self::ahead(row, live).1
             || (&live.node.parent, &live.node.name) == (&row.node.parent, &row.node.name)
                 && self.moved_to(row, entry).is_some_and(|to| !moved || (&to.0, &to.1) == (&row.node.parent, &row.node.name));
-        !live.pending
-            && !live.missing
-            && row.confirmed
-            && look == Look::Same
-            && content
-            && exec
-            && place
-            && !self.seen.emptied.contains(id)
+        !live.pending && !live.missing && row.confirmed && look == Look::Same && content && exec && place && !self.seen.emptied.contains(id)
     }
     /// サーバーのほうが、控えの知らない姿になっている
     fn ahead(row: &Row, live: &Live) -> (bool, bool) {

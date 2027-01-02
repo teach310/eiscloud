@@ -40,7 +40,15 @@ impl Set {
     fn new() -> Set {
         let mut settings = settings(Os::Linux);
         (settings.limits.wait, settings.limits.hold) = (0, 0);
-        Set { rows: Rows::new(), scan: vec![], server: BTreeMap::new(), settings, gate: Gate::default(), moving: Moving::default(), off: Off::new() }
+        Set {
+            rows: Rows::new(),
+            scan: vec![],
+            server: BTreeMap::new(),
+            settings,
+            gate: Gate::default(),
+            moving: Moving::default(),
+            off: Off::new(),
+        }
     }
     /// そろっている1件。番号は、一覧の番号と同じ
     fn synced(&mut self, id: &str, kind: Kind, up: Option<usize>, name: &str, token: u64) -> usize {
@@ -1901,4 +1909,196 @@ fn an_open_file_does_not_step_aside() {
     (l.node.name, l.node.parent, l.node.place) = ("b".into(), Some("d".into()), 2);
     s.scan[e].locked = true;
     assert_eq!(s.words(), "");
+}
+
+/// オフのフォルダ d と、その中の1件（番号 1）
+fn off_one() -> Set {
+    let mut s = Set::new();
+    let d = s.synced("d", Kind::Dir, None, "d", 0);
+    s.synced("x", Kind::File, Some(d), "a.txt", 11);
+    s.off.insert("d".into(), Stage::Removing);
+    s
+}
+/// 中の1件が、どうなるか。フォルダの行は見ない
+fn off_case(change: impl FnOnce(&mut Set)) -> (String, bool) {
+    let mut s = off_one();
+    change(&mut s);
+    let plan = s.plan();
+    let of = |a: &&Act| match a {
+        Act::Put { id, .. } | Act::Forget { id } | Act::Remove { id, .. } => id == "x",
+        Act::Replace { id, .. } | Act::Delete { id, .. } | Act::Move { id, .. } => id == "x",
+        _ => true,
+    };
+    (plan.acts.iter().filter(of).map(word).collect::<Vec<_>>().join(" "), plan.waiting)
+}
+
+#[test]
+fn an_off_folder_removes_only_what_the_server_has() {
+    let mut s = off_one();
+    // 中から先に
+    let plan = s.plan();
+    assert_eq!(plan.acts.iter().map(word).collect::<Vec<_>>(), ["外す", "外す"]);
+    assert!(matches!(&plan.acts[0], Act::Remove { id, entry: 1, old } if id == "x" && old.hash == Some(hash(11))));
+    assert!(!plan.waiting && plan.cleared.is_empty());
+
+    // 控えがない、フォルダにもない
+    s.rows.clear();
+    s.scan.clear();
+    let plan = s.plan();
+    assert!(plan.acts.is_empty() && !plan.waiting, "{plan:?}");
+    assert_eq!(plan.cleared, BTreeSet::from(["d".into()]));
+
+    // 控えがあり、フォルダにない
+    assert_eq!(off_case(|s| drop(s.scan.remove(1))), ("忘れる".into(), false));
+
+    // 直した、動かした
+    assert_eq!(off_case(|s| s.edit(1, 12)), ("書く".into(), true));
+    assert_eq!(off_case(|s| s.scan[1].name = Some("b.txt".into())), ("書く".into(), true));
+    assert_eq!(off_case(|s| s.scan[1].up = None), ("書く".into(), true));
+    assert_eq!(off_case(|s| s.scan[1].exec = Some(true)), ("書く".into(), true));
+    // 送っている途中、サーバーに中身がない、控えが届いていない
+    assert_eq!(off_case(|s| s.there("x").pending = true), ("".into(), true));
+    assert!(!off_case(|s| s.there("x").missing = true).0.contains("外す"));
+    assert!(!off_case(|s| s.rows.get_mut("x").unwrap().confirmed = false).0.contains("外す"));
+    // 読んだ中身が違う
+    assert!(!off_case(|s| s.scan[1].hash = Some(hash(12))).0.contains("外す"));
+    // ほかの端末が直した。替えてから外す
+    let newer = |s: &mut Set| {
+        let l = s.there("x");
+        (l.blob, l.node.content, l.node.past) = (blob(13), 2, vec![mark(&hash(11))]);
+    };
+    assert_eq!(off_case(newer), ("替える".into(), true));
+    // 見えない、アプリの鍵のファイルがある（`locked`。一覧を作る側が付ける）
+    assert_eq!(off_case(|s| s.scan[1].calm = false), ("".into(), true));
+    assert_eq!(off_case(|s| s.scan[1].locked = true), ("".into(), true));
+    // オフの中で名前が変わったものは、動かさずに外す
+    let renamed = |s: &mut Set| {
+        let l = s.there("x");
+        (l.node.name, l.node.place) = ("c.txt".into(), 2);
+    };
+    assert_eq!(off_case(renamed), ("外す".into(), false));
+}
+
+#[test]
+fn what_moved_into_an_off_folder_leaves_from_where_it_is() {
+    let mut s = off_one();
+    s.synced("y", Kind::File, None, "y.txt", 21);
+    let l = s.there("y");
+    (l.node.parent, l.node.place) = (Some("d".into()), 2);
+    let plan = s.plan();
+    assert_eq!(plan.acts.iter().map(word).collect::<Vec<_>>(), ["外す", "外す", "外す"]);
+    assert!(plan.acts.iter().any(|a| matches!(a, Act::Remove { id, entry: 2, .. } if id == "y")));
+}
+
+#[test]
+fn a_folder_stays_while_something_is_inside() {
+    for (name, sort, removed) in
+        [("new.txt", Sort::File, false), ("link", Sort::Link, false), ("pipe", Sort::Other, false), (".DS_Store", Sort::File, true)]
+    {
+        let mut s = off_one();
+        s.entry(Some(0), name, sort, 5);
+        let plan = s.plan();
+        let dir = plan.acts.iter().any(|a| matches!(a, Act::Remove { id, .. } if id == "d"));
+        assert_eq!(dir, removed, "{name} {plan:?}");
+        assert!(removed || plan.waiting, "{name}");
+    }
+    // 中の1件が外せないうちは、フォルダも残す
+    let mut s = off_one();
+    s.scan[1].calm = false;
+    assert_eq!(s.words(), "");
+    // 中を読めないフォルダ
+    let mut s = off_one();
+    s.scan.truncate(1);
+    s.rows.remove("x");
+    s.server.remove("x");
+    s.scan[0].unread = true;
+    assert_eq!(s.words(), "");
+}
+
+#[test]
+fn nothing_connects_after_an_off_folder_is_cleared() {
+    // 控えがなく、同じ場所に同じものがある
+    for (stage, want) in [(Stage::Removing, "知る 知る"), (Stage::Removed, "書く 書く")] {
+        let mut s = off_one();
+        s.rows.clear();
+        s.scan[1].hash = Some(hash(11));
+        s.off.insert("d".into(), stage);
+        let plan = s.plan();
+        assert_eq!(plan.acts.iter().map(word).collect::<Vec<_>>().join(" "), want, "{stage:?}");
+        assert!(plan.cleared.is_empty());
+        assert_eq!(plan.item[0].as_deref() == Some("d"), stage == Stage::Removing);
+    }
+}
+
+#[test]
+fn an_off_item_that_cannot_be_read_keeps_everything() {
+    for there in [None, Some(There::Strange)] {
+        let mut s = off_one();
+        match there {
+            None => drop(s.server.remove("d")),
+            Some(t) => drop(s.server.insert("d".into(), t)),
+        }
+        let words = s.words();
+        assert!(!words.contains("消す") && !words.contains("ごみ箱"), "{words}");
+    }
+    // サーバーにない件をオフにしても、何も起きない
+    let mut s = off_one();
+    s.off = Off::from([("none".into(), Stage::Removing)]);
+    assert_eq!(s.words(), "");
+    // オフの件が消えていても、中の件は外れる
+    let mut s = off_one();
+    s.rows.clear();
+    s.scan.clear();
+    s.server.insert("d".into(), There::gone("g", Some("7")));
+    assert_eq!(s.words(), "");
+}
+
+#[test]
+fn a_loop_of_folders_ends() {
+    let mut s = off_one();
+    let d2 = node(Kind::Dir, "e", Some("d"));
+    s.server.insert("e".into(), There::Live(Box::new(live(d2, None))));
+    s.there("d").node.parent = Some("e".into());
+    let plan = s.plan();
+    assert!(plan.acts.iter().all(|a| !matches!(a, Act::Delete { .. } | Act::Make { .. })), "{plan:?}");
+}
+
+#[test]
+fn removing_does_not_count_as_losing_many() {
+    let mut s = Set::new();
+    let d = s.synced("d", Kind::Dir, None, "d", 0);
+    for n in 0..40 {
+        s.synced(&format!("x{n}"), Kind::File, Some(d), &format!("{n}.txt"), 100 + n);
+    }
+    s.off.insert("d".into(), Stage::Removing);
+    let plan = s.plan();
+    assert_eq!(plan.acts.len(), 41);
+    assert!(s.gate.questions.is_empty());
+    // 控えだけを消すのも、数えない
+    s.scan.truncate(1);
+    let plan = s.plan();
+    assert!(plan.acts.iter().filter(|a| matches!(a, Act::Forget { .. })).count() == 40);
+    assert!(s.gate.questions.is_empty());
+    // 外れるものだけの控えは、フォルダが空でもおかしくない
+    assert!(!eisdrive::off::remains(&s.server, &s.rows, &s.off));
+    assert!(eisdrive::off::remains(&s.server, &s.rows, &Off::new()));
+}
+
+#[test]
+fn deleting_the_parent_of_an_off_folder_keeps_the_hidden_part() {
+    // p の中に、オフの d と、見えていた y
+    let mut s = Set::new();
+    let p = s.synced("p", Kind::Dir, None, "p", 0);
+    s.synced("y", Kind::File, Some(p), "y.txt", 21);
+    for (id, parent, kind) in [("d", "p", Kind::Dir), ("x", "d", Kind::File)] {
+        let n = node(kind, id, Some(parent));
+        let b = if kind == Kind::File { blob(11) } else { None };
+        s.server.insert(id.into(), There::Live(Box::new(live(n, b))));
+    }
+    s.off.insert("d".into(), Stage::Removed);
+    s.scan.clear();
+    let plan = s.plan();
+    assert!(plan.acts.iter().any(|a| matches!(a, Act::Delete { id, .. } if id == "y")), "{plan:?}");
+    assert!(plan.acts.iter().any(|a| matches!(a, Act::Forget { id } if id == "p")), "{plan:?}");
+    assert!(plan.acts.iter().all(|a| !matches!(a, Act::Delete { id, .. } if id != "y")), "{plan:?}");
 }
