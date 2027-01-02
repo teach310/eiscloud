@@ -15,3 +15,9 @@ eisdrive-menu = { path = "../drive-menu" }
 eisdrive-store = { path = "../drive-store" }
 eisdrive-sync = { path = "../drive-sync" }
 tokio = { version = "=1.55.0", default-features = false, features = ["rt"] }
+
+# 試験は、本物のサーバーを同じプロセスで動かす。rusqlite は、手元の記録を壊す試験に使う
+[dev-dependencies]
+eiscloud = { path = "../server" }
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled", "cache"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["net", "rt", "sync", "time"] }

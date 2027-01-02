@@ -9,20 +9,21 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use eiscloud_client::outside::{clock, entropy};
-use eisdrive::Hash;
 use eisdrive::gate::{Answer, Limits, Question};
 use eisdrive::name::Os;
 use eisdrive::plan::Settings;
 use eisdrive::ports::{Ask, Bin};
 use eisdrive::state::{Blob, Server};
 use eisdrive::tree::Place;
-use eisdrive_disk::local::LocalDisk;
+use eisdrive::{Hash, Id};
+use eisdrive_disk::local::{LocalDisk, free_space};
 use eisdrive_link::{Area, Fetched, Link, Outcome, Remote};
 use eisdrive_menu::{Reason, Status};
 use eisdrive_store::Store;
-use eisdrive_sync::{Engine, Note, State, Why};
+use eisdrive_sync::{Books, Engine, Note, OffError, State, Why};
 
 use crate::Connector;
+use crate::folders::{self, AreaFolders, Closed, Listing, Refused, Switched};
 use crate::pace::{self, Rest, Times, Waiting};
 use crate::pause::{is_paused, set_paused};
 use crate::setup::{self, Config, registered_to_other};
@@ -30,6 +31,9 @@ use crate::status::{Facts, sending, status};
 
 /// 「家族」の件の上限（2万）から、答えの件の分を空ける
 const FAMILY_MOST: usize = 19_500;
+
+/// ディスクの空きを読む口
+pub type FreeSpace = Arc<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
 
 pub struct Options {
     /// 使い始めるとき（[`crate::setup`]）と同じ、データのフォルダ
@@ -50,6 +54,8 @@ pub struct Options {
     /// 通信が止まったときに、作り直すまでの間。はじめと上限
     pub retry: (i64, i64),
     pub times: Times,
+    /// そのフォルダがあるディスクの空き（バイト）
+    pub free: FreeSpace,
 }
 impl Options {
     pub fn new(data: PathBuf) -> Options {
@@ -64,6 +70,7 @@ impl Options {
             offline_after: 30_000,
             retry: (60_000, 3_600_000),
             times: Times::default(),
+            free: Arc::new(free_space),
         }
     }
 }
@@ -74,6 +81,11 @@ pub trait Front {
     fn status(&self, status: Status);
     /// 見直しのたびに呼ぶ。道の名前が入るので、ログにも標準出力にも出さない
     fn looked(&self, notes: &[Note]);
+    /// 設定画面を開いている間（[`Signals::show_folders`]）、開いたときと、変わったときだけ呼ぶ。
+    /// フォルダの名前が入るので、ログにも標準出力にも出さない
+    fn folders(&self, _listing: &Listing) {}
+    /// [`Signals::switch`] の頼み1つにつき、1回呼ぶ
+    fn switched(&self, _switched: &Switched) {}
 }
 
 /// 中身のない合図。写しを、フォルダの見張りや画面に渡す
@@ -95,7 +107,19 @@ struct Inner {
     pause: Option<bool>,
     /// 答えが届いてから、まだ見直していない
     unapplied: bool,
+    /// まだ適用していない切り替えの頼み。押した順
+    switches: Vec<Request>,
+    /// 設定画面を開いていれば、何回目に開いたか
+    screen: Option<u64>,
+    opened: u64,
     waker: Option<SyncSender<()>>,
+}
+
+/// 切り替えの頼み1つ
+struct Request {
+    area: Area,
+    id: Id,
+    on: bool,
 }
 
 impl Signals {
@@ -103,8 +127,17 @@ impl Signals {
         self.0.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn ring(&self, set: impl FnOnce(&mut Inner)) {
+        self.ring_if(|i| {
+            set(i);
+            true
+        });
+    }
+    /// `set` が false（何も変えていない）なら、合図を送らない
+    fn ring_if(&self, set: impl FnOnce(&mut Inner) -> bool) {
         let mut inner = self.inner();
-        set(&mut inner);
+        if !set(&mut inner) {
+            return;
+        }
         if let Some(waker) = &inner.waker {
             // たまっている合図があれば、それで足りる
             let _ = waker.try_send(());
@@ -117,6 +150,30 @@ impl Signals {
     /// 本人が答えた。答えは [`Ask::answers`] で返す
     pub fn answered(&self) {
         self.ring(|i| (i.answer, i.unapplied) = (true, true));
+    }
+    /// 設定画面を開いた。閉じるまで、[`Front::folders`] にフォルダの一覧を渡す。開いていれば、何もしない
+    pub fn show_folders(&self) {
+        self.ring_if(|i| {
+            if i.screen.is_some() {
+                return false;
+            }
+            i.opened += 1;
+            i.screen = Some(i.opened);
+            true
+        });
+    }
+    /// 設定画面を閉じた。一覧は捨てる。閉じていれば、何もしない
+    pub fn hide_folders(&self) {
+        self.ring_if(|i| i.screen.take().is_some());
+    }
+    /// 本人がフォルダのオン・オフを切り替えた。結果は [`Front::switched`] で返す。押した順に、全部を適用する
+    /// （同じフォルダなら、最後のものが残る）
+    pub fn switch(&self, area: Area, id: impl Into<Id>, on: bool) {
+        let request = Request { area, id: id.into(), on };
+        self.ring(|i| {
+            i.switches.push(request);
+            i.unapplied = true;
+        });
     }
     /// 本人が「一時停止」を押した。[`run`] は、いまの見直しを終えてから片づける
     pub fn pause(&self) {
@@ -153,21 +210,35 @@ impl Signals {
     fn looking(&self) {
         self.inner().unapplied = false;
     }
-    /// 止めている間の眠り。終了か、本人が押すまで
-    fn stay(&self) {
+    fn screen(&self) -> Option<u64> {
+        self.inner().screen
+    }
+    fn take_switches(&self) -> Vec<Request> {
+        std::mem::take(&mut self.inner().switches)
+    }
+    /// 待たずに次の回へ進むもの。切り替えの頼みと、答えや頼みを渡す見直しを待っている、止める頼み
+    fn hurry(&self) -> bool {
+        !self.inner().switches.is_empty() || self.pause_waits()
+    }
+    /// 通信がないときに起きる理由。終了、一時停止と再開、切り替えの頼み、設定画面の開け閉め
+    fn asleep(inner: &Inner, screen: Option<u64>) -> bool {
+        !inner.quit && inner.pause.is_none() && inner.switches.is_empty() && inner.screen == screen
+    }
+    /// 止めている間の眠り。`screen` は、いま一覧を合わせてある画面
+    fn stay(&self, screen: Option<u64>) {
         let inner = self.inner();
-        drop(self.0.stopped.wait_while(inner, |i| !i.quit && i.pause.is_none()));
+        drop(self.0.stopped.wait_while(inner, |i| Signals::asleep(i, screen)));
     }
     /// (フォルダ, 急ぐ)
     fn take(&self) -> (bool, bool) {
         let mut inner = self.inner();
-        (std::mem::take(&mut inner.folder), std::mem::take(&mut inner.answer) || inner.quit)
+        (std::mem::take(&mut inner.folder), std::mem::take(&mut inner.answer) || inner.quit || !inner.switches.is_empty())
     }
-    /// 通信がない間の眠り。終了か、本人が押したら、すぐ起きる
-    fn sleep(&self, ms: i64) {
+    /// 通信がない間の眠り
+    fn sleep(&self, ms: i64, screen: Option<u64>) {
         let inner = self.inner();
         let time = Duration::from_millis(ms.max(0).unsigned_abs());
-        drop(self.0.stopped.wait_timeout_while(inner, time, |i| !i.quit && i.pause.is_none()));
+        drop(self.0.stopped.wait_timeout_while(inner, time, |i| Signals::asleep(i, screen)));
     }
 }
 
@@ -288,6 +359,109 @@ struct Seen {
     waiting: bool,
 }
 
+/// 設定画面に渡した一覧。開いている間だけ持つ
+#[derive(Default)]
+struct Screen {
+    open: Option<u64>,
+    sent: Option<Listing>,
+}
+impl Screen {
+    /// 開け閉めがあって、まだ合わせていない
+    fn stale(&self, signals: &Signals) -> bool {
+        signals.screen() != self.open
+    }
+    /// 開いていれば一覧を作り、前に渡したものと違うときだけ渡す。閉じていれば作らず、持っていたものを捨てる
+    fn publish<F: Front>(&mut self, signals: &Signals, front: &F, listing: impl FnOnce() -> Listing) {
+        let open = signals.screen();
+        if open != self.open {
+            (self.open, self.sent) = (open, None);
+        }
+        if open.is_none() {
+            return;
+        }
+        let now = listing();
+        if self.sent.as_ref() != Some(&now) {
+            front.folders(&now);
+            self.sent = Some(now);
+        }
+    }
+}
+
+/// 登録が外れていないかを、いま読み直す。読めなければ、外れた扱い
+fn registered(link: &RefCell<Link>) -> bool {
+    matches!(link.borrow().outcome(), Ok(outcome) if outcome != Some(Outcome::Unregistered))
+}
+
+/// 一覧。`engine` がなければ、`why` で「いまは変えられない」
+fn listing<B: Bin, A: Ask>(mut engine: Option<&mut Running<B, A>>, config: &Config, why: Closed) -> Listing {
+    let mut folders = |area| {
+        let books = engine.as_mut().ok_or(why)?.books(area).map_err(|e| match e {
+            OffError::Records(_) => Closed::Records,
+            OffError::NotReady | OffError::NotFolder => Closed::NotReady,
+            OffError::Io(_) => Closed::Stopped(Reason::Restarting),
+        })?;
+        Ok(folders::list(&books))
+    };
+    config.folders().into_iter().map(|(area, _)| AreaFolders { area, folders: folders(area) }).collect()
+}
+
+fn refused(e: OffError) -> Refused {
+    match e {
+        OffError::NotFolder => Refused::Gone,
+        OffError::NotReady => Refused::NotReady,
+        OffError::Records(_) => Refused::Records,
+        OffError::Io(_) => Refused::NotRunning,
+    }
+}
+
+/// 切り替えの頼み1つを、記録に書く。外すのと取ってくるのは、次の見直し
+fn apply<B: Bin, A: Ask>(engine: &mut Running<B, A>, config: &Config, options: &Options, request: &Request) -> Result<(), Refused> {
+    let Request { area, ref id, on } = *request;
+    let folders = config.folders();
+    let (_, path) = folders.iter().find(|(a, _)| *a == area).ok_or(Refused::Gone)?;
+    let books = engine.books(area).map_err(refused)?;
+    folders::check(&books, id)?;
+    if !on {
+        return engine.turn_off(area, id).map_err(refused);
+    }
+    if books.off.contains_key(id) {
+        let mut others: Vec<Books> = Vec::new();
+        let mut unknown = false;
+        for &(other, _) in folders.iter().filter(|(a, _)| *a != area) {
+            match engine.books(other) {
+                Ok(books) => others.push(books),
+                Err(OffError::NotReady) => unknown = true,
+                Err(e) => return Err(refused(e)),
+            }
+        }
+        let need = folders::need(&books, id, &others);
+        // 取ってくるものがあるのに、ほかのまとまりの分が分からなければ、足りるとは言えない
+        if unknown && need != 0 {
+            return Err(Refused::NotReady);
+        }
+        folders::room(need, (options.free)(path).ok())?;
+    }
+    engine.turn_on(area, id).map_err(refused)
+}
+
+/// たまっている頼みを、押した順に片づけて、結果を返す。1つでもできたら true
+fn answer<F: Front>(signals: &Signals, front: &F, mut apply: impl FnMut(&Request) -> Result<(), Refused>) -> bool {
+    let mut done = false;
+    for request in signals.take_switches() {
+        let result = apply(&request);
+        done |= result.is_ok();
+        front.switched(&Switched { area: request.area, id: request.id, on: request.on, result });
+    }
+    done
+}
+
+/// [`Engine`] がない間。頼みは断り、一覧は「いまは変えられない」にする
+fn idle<F: Front>(signals: &Signals, config: &Config, screen: &mut Screen, front: &F, why: Closed) {
+    let refused = if why == Closed::Records { Refused::Records } else { Refused::NotRunning };
+    answer(signals, front, |_| Err(refused));
+    screen.publish(signals, front, || config.folders().into_iter().map(|(area, _)| AreaFolders { area, folders: Err(why) }).collect());
+}
+
 /// 終了の合図があるまで回す。いまの見直し1回が終わるのを待って、片づけて戻る。
 /// 通信用のスレッドが止まったら、間を延ばしながら作り直す。
 /// 本人が止めている間は、[`Link`] も [`Engine`] も持たない。再開は、開き直しと同じ道で作り直す
@@ -298,6 +472,7 @@ pub fn run<B: Bin, A: Ask, F: Front>(config: &Config, options: &Options, signals
     let mono = move || i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
     let mut delay = options.retry.0;
     let mut paused = is_paused(&options.data);
+    let mut screen = Screen::default();
     while !signals.quitting() {
         if let Some(want) = signals.take_pause()
             && want != paused
@@ -311,7 +486,8 @@ pub fn run<B: Bin, A: Ask, F: Front>(config: &Config, options: &Options, signals
         }
         if paused {
             show(&mut shown, front, Status::Paused);
-            signals.stay();
+            idle(signals, config, &mut screen, front, Closed::Paused);
+            signals.stay(screen.open);
             continue;
         }
         let began = mono();
@@ -322,7 +498,7 @@ pub fn run<B: Bin, A: Ask, F: Front>(config: &Config, options: &Options, signals
             Ok(Some(Ok(link))) => {
                 signals.inner().waker = Some(link.waker());
                 let session = Session { engine: None, link: Rc::new(RefCell::new(link)), busy: Rc::default() };
-                let ended = serve(session, config, options, signals, &bin, &ask, front, &mut shown, &mono);
+                let ended = serve(session, config, options, signals, &bin, &ask, front, &mut shown, &mut screen, &mono);
                 signals.inner().waker = None;
                 match ended {
                     Ended::Quit => None,
@@ -344,9 +520,20 @@ pub fn run<B: Bin, A: Ask, F: Front>(config: &Config, options: &Options, signals
         if mono() - began > options.retry.1 {
             delay = options.retry.0;
         }
-        signals.sleep(delay);
+        let until = mono().saturating_add(delay);
+        loop {
+            idle(signals, config, &mut screen, front, if reason == Reason::Records { Closed::Records } else { Closed::Stopped(reason) });
+            signals.sleep(until - mono(), screen.open);
+            // 画面の開け閉めと頼みでは、作り直しを早めない
+            let inner = signals.inner();
+            if inner.quit || inner.pause.is_some() || mono() >= until {
+                break;
+            }
+        }
         delay = delay.saturating_mul(2).min(options.retry.1);
     }
+    // 終了までに適用できなかった頼み
+    answer(signals, front, |_| Err(Refused::NotRunning));
 }
 
 /// [`serve`] を出る理由
@@ -368,6 +555,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
     ask: &Rc<A>,
     front: &F,
     shown: &mut Option<Status>,
+    screen: &mut Screen,
     mono: &impl Fn() -> i64,
 ) -> Ended {
     let expected = config.folders().len();
@@ -379,13 +567,29 @@ fn serve<B: Bin, A: Ask, F: Front>(
     let mut rest = Rest::default();
     // はじめの回も、確認し終えるまでは「同期済み」にしない
     let mut changed = true;
+    // `Engine` で一覧と切り替えができるか。できなければ、`closed` がその理由
+    let (mut usable, mut closed) = (false, Closed::NotReady);
+    screen.publish(signals, front, || listing::<B, A>(None, config, closed));
     loop {
-        if signals.quitting() {
+        let (quitting, stale) = (signals.quitting(), screen.stale(signals));
+        // `usable` は前の回の値。終了と画面の開け閉めでは、待っている間に登録が外れていないかを確認してから使う
+        if usable && (quitting || stale) && !registered(&session.link) {
+            (usable, closed) = (false, Closed::Stopped(Reason::Unregistered));
+        }
+        if quitting {
+            // 終わる前に、押された切り替えは書く（外すのは、次に開いたときから）
+            if let Some(engine) = session.engine.as_mut().filter(|_| usable) {
+                answer(signals, front, |request| apply(engine, config, options, request));
+            }
             return Ended::Quit;
         }
         // 書けなければ、止めない（見せている様子も、動いているまま）
         if signals.take_pause_when_applied() == Some(true) && set_paused(&options.data, true) {
             return Ended::Paused;
+        }
+        if stale {
+            let engine = session.engine.as_mut().filter(|_| usable);
+            screen.publish(signals, front, || listing(engine, config, closed));
         }
         let now = mono();
         if std::mem::take(&mut changed) {
@@ -403,8 +607,8 @@ fn serve<B: Bin, A: Ask, F: Front>(
         let offline_at = failing.map(|since| since + options.offline_after).filter(|&at| waiting.last.is_none_or(|(end, _)| end < at));
         let at = [waiting.at, quiet_at, confirm_at, offline_at].into_iter().flatten().min();
         let wait = pace::wait(&options.times, now, &Waiting { at, ..waiting });
-        // 止める前に、押された答えを渡す見直しは、待たずにする
-        if wait != Some(0) && !signals.pause_waits() {
+        // 切り替えの頼みと、止める前に押された答えを渡す見直しは、待たずにする
+        if wait != Some(0) && !signals.hurry() {
             let resting = rest.wait(now);
             if resting == Some(0) {
                 release(&mut session);
@@ -445,6 +649,11 @@ fn serve<B: Bin, A: Ask, F: Front>(
         let began = mono();
         session.busy.set(false);
         signals.looking();
+        // 切り替えは、見直しの前に
+        let switched = answer(signals, front, |request| match session.engine.as_mut().filter(|_| !removed) {
+            Some(engine) => apply(engine, config, options, request),
+            None => Err(Refused::NotRunning),
+        });
         let looked = session.engine.as_mut().filter(|_| !removed).map(|engine| {
             let report = engine.look((options.clock)());
             front.looked(&report.notes);
@@ -502,6 +711,14 @@ fn serve<B: Bin, A: Ask, F: Front>(
             Err(TryRecvError::Disconnected) => return Ended::Rebuild(Reason::Restarting),
         }
         show(shown, front, now);
+        // 切り替えたら、あとでもう一度確認する
+        changed |= switched;
+        // 一覧を作るときに `Link` を使うので、借りたままにしない
+        drop(link);
+        usable = session.engine.is_some() && !removed;
+        closed = Closed::Stopped(if removed { Reason::Unregistered } else { Reason::FolderMissing });
+        let engine = session.engine.as_mut().filter(|_| usable);
+        screen.publish(signals, front, || listing(engine, config, closed));
     }
 }
 

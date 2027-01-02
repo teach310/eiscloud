@@ -438,6 +438,7 @@ dependencies = [
 name = "eisdrive-app"
 version = "0.1.0"
 dependencies = [
+ "eiscloud",
  "eiscloud-client",
  "eisdrive",
  "eisdrive-disk",
@@ -445,6 +446,7 @@ dependencies = [
  "eisdrive-menu",
  "eisdrive-store",
  "eisdrive-sync",
+ "rusqlite",
  "tokio",
 ]
 
