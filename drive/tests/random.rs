@@ -390,13 +390,23 @@ impl Run {
         }
         let here: HashSet<u64> = shape.iter().filter(|(_, dir, ..)| !dir).map(|(_, _, t, _)| *t).collect();
         let bins: HashSet<u64> = self.devices.iter().flat_map(|d| d.bin.iter().copied()).collect();
+        // オフで外した中身は、それを見ていない端末の直しが勝つと、履歴にだけ残る（docs/eisdrive.md の「弱点」）。
+        // オフを混ぜるときだけ、外した時点でサーバーのいまの中身で、その件の履歴に残っているものを、残っていると数える
+        let kept: HashSet<u64> = self
+            .devices
+            .iter()
+            .filter(|_| self.toggles)
+            .flat_map(|d| &d.removed)
+            .filter(|(id, t)| self.cloud.versions.get(id).is_some_and(|v| v.contains(&hash(*t))))
+            .map(|(_, t)| *t)
+            .collect();
         for t in known {
             if !here.contains(&t) && !bins.contains(&t) && !self.cloud.history.contains(&hash(t)) {
                 return Err(format!("#{t} がどこにもない"));
             }
             let after = self.after(t);
             let buried = after.iter().any(|t| bins.contains(t) && self.cloud.buried.contains(&hash(*t)));
-            if after.is_disjoint(&here) && after.is_disjoint(&self.dead) && !buried {
+            if after.is_disjoint(&here) && after.is_disjoint(&self.dead) && after.is_disjoint(&kept) && !buried {
                 return Err(format!("#{t} も、それを直したものも、フォルダにない"));
             }
         }

@@ -128,3 +128,41 @@ fn an_edit_is_sent_before_leaving() {
     assert!(shape.iter().any(|s| s.0 == "d/a.txt" && s.2 == 7), "{shape:?}");
     assert!(shape.iter().any(|s| s.0 == "d/new.txt" && s.2 == 8), "{shape:?}");
 }
+
+/// 直して送ったあとオフで外した中身は、それを見ていない端末の直しが勝つと、「両方残す」にならず、履歴にだけ残る
+#[test]
+fn a_removed_edit_that_loses_stays_in_history() {
+    let mut t = Two::new();
+    let d = t.id("d");
+    let a = t.id("d/a.txt");
+    let edit = |t: &mut Two, device: usize, token: u64| {
+        let ino = t.devices[device].fs.find("d/a.txt").unwrap();
+        let file = t.devices[device].fs.files.get_mut(&ino).unwrap();
+        (file.token, file.mtime, file.ctime) = (world::token(token), t.now, t.now);
+    };
+    // 端末1が直して送り、オフで外す。端末0は、その間つながない
+    t.now += 40_000;
+    edit(&mut t, 1, 7);
+    t.devices[1].off.insert(d, Stage::Removing);
+    for _ in 0..6 {
+        t.now += 40_000;
+        t.devices[1].step(&mut t.cloud, t.now, &mut t.rng);
+    }
+    assert_eq!(t.paths(1), ["out.txt"]);
+    assert!(t.devices[1].removed.contains(&(a.clone(), 7)));
+    // 端末0は、直した版を受け取る前に、直す
+    t.now += 40_000;
+    edit(&mut t, 0, 8);
+    // つなぐ前に、直しを送信待ちに入れる（読んでから、書く）
+    while t.devices[0].queue.is_empty() {
+        t.now += 40_000;
+        let (plan, inos, scan) = t.devices[0].think(t.now, &mut t.rng);
+        assert!(!plan.acts.is_empty());
+        t.devices[0].act(&plan, &inos, &scan, &mut t.cloud, t.now, None);
+    }
+    t.settle();
+    let shape = t.devices[0].fs.shape();
+    assert!(shape.iter().any(|s| s.0 == "d/a.txt" && s.2 == 8), "{shape:?}");
+    assert!(shape.iter().all(|s| s.2 != 7), "{shape:?}");
+    assert!(t.cloud.versions[&a].contains(&world::hash(7)));
+}

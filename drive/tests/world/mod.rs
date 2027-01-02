@@ -178,6 +178,8 @@ pub struct Cloud {
     pub approved: HashSet<String>,
     pub done: HashSet<i64>,
     pub history: HashSet<Hash>,
+    /// 件ごとの、いまの版と履歴の中身。本物のサーバーは、置き換えた版も、負けた版も、30日残す（試験の時間は、それより短い）
+    pub versions: BTreeMap<Id, HashSet<Hash>>,
     pub uploads: usize,
     pub uid: i64,
     /// 件ごとに、書いた回数
@@ -198,6 +200,7 @@ impl Cloud {
                 }
                 self.writes += 1;
                 self.history.extend(v.blob.as_ref().map(|b| b.hash));
+                self.versions.entry(id.clone()).or_default().extend(v.blob.as_ref().map(|b| b.hash));
                 let old = self.items.get(id).cloned().flatten();
                 if old.as_ref().is_none_or(|old| old.stamp <= v.stamp) {
                     if let Some(old) = old {
@@ -236,6 +239,8 @@ pub struct Device {
     pub ready: bool,
     /// オフのフォルダ
     pub off: Off,
+    /// オフで外した中身のうち、外した時点で、サーバーのその件のいまの中身だったもの
+    pub removed: Vec<(Id, u64)>,
 }
 
 pub fn settings(os: Os) -> Settings {
@@ -264,6 +269,7 @@ impl Device {
             bin: Vec::new(),
             ready: false,
             off: Off::new(),
+            removed: Vec::new(),
         }
     }
     pub fn server(&self) -> Server {
@@ -541,6 +547,10 @@ impl Device {
                             let token = self.fs.files[&ino].token;
                             // 消した中身は、サーバーにある
                             assert!(cloud.history.contains(&hash(token)), "サーバーにない中身を消した #{token}");
+                            let now_there = cloud.items.get(id).and_then(Option::as_ref).and_then(|v| v.blob.as_ref());
+                            if now_there.is_some_and(|b| b.hash == hash(token)) {
+                                self.removed.push((id.clone(), token));
+                            }
                         }
                         for i in under {
                             self.fs.files.remove(&i);
