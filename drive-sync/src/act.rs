@@ -125,6 +125,7 @@ fn key(paths: &Paths, act: &Act) -> (String, u8) {
         Act::Trash { id, .. } => (id.clone(), 9),
         Act::Know { id, .. } => (id.clone(), 10),
         Act::Forget { id } => (id.clone(), 11),
+        Act::Remove { id, .. } => (id.clone(), 12),
     }
 }
 
@@ -402,7 +403,8 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 self.apply(i, &Change { remove: std::slice::from_ref(id), ..Change::default() })?;
                 Ok(true)
             }
-            Act::Move { .. } => Ok(false),
+            // 消す手順は、まだない。オフのフォルダを渡さないので、出ない
+            Act::Move { .. } | Act::Remove { .. } => Ok(false),
         }
     }
 

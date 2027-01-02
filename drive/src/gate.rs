@@ -219,7 +219,7 @@ pub struct Known {
     pub device: u64,
     pub ino: u64,
     pub mark: (u64, u64),
-    /// 控えに、置いてあるものがある
+    /// 控えに、置いてあるものがある。オフで外れるものは数えない（[`crate::off::remains`]）
     pub rows: bool,
 }
 

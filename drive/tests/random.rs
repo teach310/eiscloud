@@ -6,6 +6,8 @@ mod world;
 
 use eisdrive::gate::Answer;
 use eisdrive::name::Os;
+use eisdrive::node::Kind;
+use eisdrive::off::{Outside, Stage};
 use eisdrive::plan::Plan;
 use eisdrive::state::{Scan, Sort, There};
 use std::collections::{HashMap, HashSet};
@@ -24,6 +26,8 @@ struct Run {
     dead: HashSet<u64>,
     /// 開いたままのアプリが、時刻を変えずに書いているもの（端末、番号）
     mapped: HashSet<(usize, u64)>,
+    /// フォルダのオフとオンを混ぜる
+    toggles: bool,
     log: Vec<String>,
 }
 
@@ -54,6 +58,7 @@ impl Run {
             next: HashMap::new(),
             dead: HashSet::new(),
             mapped: HashSet::new(),
+            toggles: false,
             log: Vec::new(),
         }
     }
@@ -168,6 +173,19 @@ impl Run {
         };
         self.log.push(format!("{d}: {log}"));
     }
+    /// サーバーのフォルダを1つ選んで、オフとオンを切り替える
+    fn toggle(&mut self) {
+        let d = self.rng.below(self.devices.len());
+        let server = self.devices[d].server();
+        let dirs: Vec<_> = server.iter().filter(|(_, t)| t.as_live().is_some_and(|l| l.node.kind == Kind::Dir)).collect();
+        let Some(&(id, _)) = self.rng.pick(&dirs) else { return };
+        let off = &mut self.devices[d].off;
+        let was = off.remove(id).is_some();
+        if !was {
+            off.insert(id.clone(), Stage::Removing);
+        }
+        self.log.push(format!("{d}: {} {}", if was { "オン" } else { "オフ" }, &id[..4]));
+    }
     fn old(&mut self, times: u64) {
         if times == 0 {
             return;
@@ -196,6 +214,7 @@ impl Run {
             return Ok(());
         }
         let server = device.server();
+        let outside = Outside::of(&server, &device.rows, &device.off);
         // 読めないもの、読めないフォルダがある回は見ない。見えないものは消したことにせず、それに絡む移動や直しも待つ。
         // 書いている途中のものがある回も見ない（フォルダの変化の合図と確認の見直しで扱う）
         let fs = &device.fs;
@@ -206,6 +225,8 @@ impl Run {
         for (id, there) in &server {
             let Some(live) = there.as_live() else { continue };
             match device.rows.get(id) {
+                Some(_) if outside.has(id) => return fail(format!("オフのものが残る {}", &id[..4])),
+                None if outside.has(id) => {}
                 None => return fail(format!("置いていない {} {}", &id[..4], live.node.name)),
                 Some(row) if row.blob.as_ref().map(|b| b.hash) != live.blob.as_ref().map(|b| b.hash) => {
                     return fail(format!("中身が古い {}", &id[..4]));
@@ -242,6 +263,9 @@ impl Run {
     }
     fn chaos(&mut self) -> Result<(), String> {
         for _ in 0..self.rng.below(self.steps) + 5 {
+            if self.toggles && self.rng.one_in(8) {
+                self.toggle();
+            }
             let d = self.rng.below(self.devices.len());
             match self.rng.below(10) {
                 0..=4 => self.user(d),
@@ -297,9 +321,8 @@ impl Run {
         }
         out
     }
-    fn check(&mut self) -> Result<(), String> {
-        let mut known: HashSet<u64> =
-            self.cloud.history.iter().map(|h| cloud_token(&eisdrive::state::Blob { file: String::new(), hash: *h, size: 0 })).collect();
+    /// 読めないもの、開いているものをなくす
+    fn calm(&mut self) {
         self.now += 10_000;
         for (d, ino) in std::mem::take(&mut self.mapped) {
             let now = self.now + self.devices[d].skew;
@@ -310,6 +333,41 @@ impl Run {
         for d in &mut self.devices {
             d.fs.busy.clear();
             d.fs.unread.clear();
+        }
+    }
+    /// オフのまま落ち着かせて見てから、全部をオンに戻す
+    fn all_on(&mut self) -> Result<(), String> {
+        self.calm();
+        let held: Vec<u64> =
+            self.devices.iter().flat_map(|d| d.fs.files.values().filter(|f| f.sort == Sort::File).map(|f| f.token)).collect();
+        settle(&mut self.devices, &mut self.cloud, &mut self.now, &mut self.rng, &mut self.log);
+        for d in 0..self.devices.len() {
+            self.now += 40_000;
+            let (plan, inos, scan) = self.devices[d].think(self.now, &mut self.rng);
+            self.quiet(d, &plan, &inos, &scan)?;
+            let device = &self.devices[d];
+            let server = device.server();
+            let outside = Outside::of(&server, &device.rows, &device.off);
+            if let Some(id) = device.rows.keys().find(|id| outside.has(id)) {
+                return Err(format!("{d}: 落ち着いても、オフのものが残る {}", &id[..4]));
+            }
+        }
+        for t in held {
+            let sent = self.cloud.history.contains(&hash(t));
+            if !sent && !self.devices.iter().any(|d| d.fs.files.values().any(|f| f.token == t)) {
+                return Err(format!("オフのあいだに、#{t} がなくなった"));
+            }
+        }
+        for d in &mut self.devices {
+            d.off.clear();
+        }
+        Ok(())
+    }
+    fn check(&mut self) -> Result<(), String> {
+        let mut known: HashSet<u64> =
+            self.cloud.history.iter().map(|h| cloud_token(&eisdrive::state::Blob { file: String::new(), hash: *h, size: 0 })).collect();
+        self.calm();
+        for d in &mut self.devices {
             known.extend(d.fs.files.values().filter(|f| f.sort == Sort::File).map(|f| f.token));
             for op in &d.queue {
                 if let Op::Put(_, v) = op {
@@ -332,13 +390,25 @@ impl Run {
         }
         let here: HashSet<u64> = shape.iter().filter(|(_, dir, ..)| !dir).map(|(_, _, t, _)| *t).collect();
         let bins: HashSet<u64> = self.devices.iter().flat_map(|d| d.bin.iter().copied()).collect();
+        // オフで外した中身は、それを見ていない端末の直しが勝つと、履歴にだけ残る（docs/eisdrive.md の「弱点」）。
+        // オフを混ぜるときだけ、外した中身のうち、件がサーバーで生きていて、その件の履歴にあるものを、残っていると数える
+        // （外すと決めたときに見ていたサーバーの姿と同じ中身だったことは、safe() が見ている）
+        let kept: HashSet<u64> = self
+            .devices
+            .iter()
+            .filter(|_| self.toggles)
+            .flat_map(|d| &d.removed)
+            .filter(|(id, _)| self.cloud.items.get(id).is_some_and(Option::is_some))
+            .filter(|(id, t)| self.cloud.versions.get(id).is_some_and(|v| v.contains(&hash(*t))))
+            .map(|(_, t)| *t)
+            .collect();
         for t in known {
             if !here.contains(&t) && !bins.contains(&t) && !self.cloud.history.contains(&hash(t)) {
                 return Err(format!("#{t} がどこにもない"));
             }
             let after = self.after(t);
             let buried = after.iter().any(|t| bins.contains(t) && self.cloud.buried.contains(&hash(*t)));
-            if after.is_disjoint(&here) && after.is_disjoint(&self.dead) && !buried {
+            if after.is_disjoint(&here) && after.is_disjoint(&self.dead) && after.is_disjoint(&kept) && !buried {
                 return Err(format!("#{t} も、それを直したものも、フォルダにない"));
             }
         }
@@ -350,13 +420,20 @@ fn number(key: &str) -> Option<u64> {
     std::env::var(key).ok()?.parse().ok()
 }
 
-fn one(seed: u64) -> Result<(), String> {
+fn one(seed: u64, toggles: bool) -> Result<(), String> {
     let mut run = Run::new(seed);
+    run.toggles = toggles;
     // 何回も直したことのあるファイルから始める。前の中身の印が、埋まっていることがある
     run.old(number("DRIVE_OLD").unwrap_or([0, 0, 0, 0, 0, 0, 3, 9][seed as usize / 2 % 8]));
     for _ in 0..2 {
-        run.chaos().map_err(|e| format!("種 {seed}: {e}\n{}", run.log.join("\n")))?;
-        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run.check())).unwrap_or_else(|_| Err("panic".into()));
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run.chaos()?;
+            if run.toggles {
+                run.all_on()?;
+            }
+            run.check()
+        }))
+        .unwrap_or_else(|_| Err("panic".into()));
         done.map_err(|e| format!("種 {seed}: {e}\n{}", run.log.join("\n")))?;
     }
     Ok(())
@@ -364,12 +441,22 @@ fn one(seed: u64) -> Result<(), String> {
 
 #[test]
 fn nothing_is_lost_and_all_agree() {
+    many(false);
+}
+
+/// [`nothing_is_lost_and_all_agree`] に、フォルダのオフとオンを混ぜる
+#[test]
+fn off_folders_lose_nothing() {
+    many(true);
+}
+
+fn many(toggles: bool) {
     if let Some(seed) = number("DRIVE_SEED") {
-        return one(seed).unwrap_or_else(|e| panic!("{e}"));
+        return one(seed, toggles).unwrap_or_else(|e| panic!("{e}"));
     }
     let (from, count) = (number("DRIVE_FROM").unwrap_or(0), number("DRIVE_SEEDS").unwrap_or(3000));
     // 並列は2まで
-    let half = |odd: u64| (from..from + count).filter(|s| s % 2 == odd).filter_map(|s| one(s).err()).take(10).collect::<Vec<_>>();
+    let half = |odd: u64| (from..from + count).filter(|s| s % 2 == odd).filter_map(|s| one(s, toggles).err()).take(10).collect::<Vec<_>>();
     let bad = std::thread::scope(|scope| {
         let other = scope.spawn(|| half(1));
         let mut bad = half(0);

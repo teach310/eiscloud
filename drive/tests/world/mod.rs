@@ -5,8 +5,10 @@
 #![allow(dead_code)]
 
 use eisdrive::gate::{Answer, Gate, Limits, Topic};
+use eisdrive::name::ignored;
 use eisdrive::name::{Os, key, normal};
 use eisdrive::node::Kind;
+use eisdrive::off::{Off, Outside, Stage};
 use eisdrive::plan::{Act, Before, Body, Input, Moving, Plan, Settings, plan};
 use eisdrive::state::{Blob, Entry, Row, Rows, Scan, Server, Sort, Stat, There};
 use eisdrive::tree::Place;
@@ -176,6 +178,8 @@ pub struct Cloud {
     pub approved: HashSet<String>,
     pub done: HashSet<i64>,
     pub history: HashSet<Hash>,
+    /// 件ごとの、いまの版と履歴の中身。本物のサーバーは、置き換えた版も、負けた版も、30日残す（試験の時間は、それより短い）
+    pub versions: BTreeMap<Id, HashSet<Hash>>,
     pub uploads: usize,
     pub uid: i64,
     /// 件ごとに、書いた回数
@@ -196,6 +200,7 @@ impl Cloud {
                 }
                 self.writes += 1;
                 self.history.extend(v.blob.as_ref().map(|b| b.hash));
+                self.versions.entry(id.clone()).or_default().extend(v.blob.as_ref().map(|b| b.hash));
                 let old = self.items.get(id).cloned().flatten();
                 if old.as_ref().is_none_or(|old| old.stamp <= v.stamp) {
                     if let Some(old) = old {
@@ -232,6 +237,10 @@ pub struct Device {
     pub skew: i64,
     pub bin: Vec<u64>,
     pub ready: bool,
+    /// オフのフォルダ
+    pub off: Off,
+    /// オフで外した中身。件と中身
+    pub removed: Vec<(Id, u64)>,
 }
 
 pub fn settings(os: Os) -> Settings {
@@ -259,6 +268,8 @@ impl Device {
             skew: 0,
             bin: Vec::new(),
             ready: false,
+            off: Off::new(),
+            removed: Vec::new(),
         }
     }
     pub fn server(&self) -> Server {
@@ -306,11 +317,40 @@ impl Device {
         let (scan, inos) = self.fs.scan();
         let server = self.server();
         let moving = Moving::default();
-        let input =
-            Input { now: now + self.skew, settings: &self.settings, rows: &self.rows, scan: &scan, server: &server, moving: &moving };
+        let input = Input {
+            now: now + self.skew,
+            settings: &self.settings,
+            rows: &self.rows,
+            scan: &scan,
+            server: &server,
+            moving: &moving,
+            off: &self.off,
+        };
         let mut fresh = || format!("{:016x}", rng.next());
         let plan = plan(&input, &mut self.gate, &mut fresh);
+        self.safe(&plan, &server, &scan);
+        for id in &plan.cleared {
+            self.off.insert(id.clone(), Stage::Removed);
+        }
         (plan, inos, scan)
+    }
+    /// オフのために、サーバーから消すことも、サーバーにない中身を外すこともない
+    fn safe(&self, plan: &Plan, server: &Server, scan: &Scan) {
+        let outside = Outside::of(server, &self.rows, &self.off);
+        for act in &plan.acts {
+            match act {
+                Act::Delete { id, .. } => {
+                    assert!(server.get(id).and_then(There::as_live).is_none() || !outside.has(id), "オフのものを消す {id}");
+                }
+                Act::Remove { id, entry, old } => {
+                    let live = server[id].as_live().expect("生きている件だけを外す");
+                    assert!(outside.has(id) && !live.pending && !live.missing, "外せないものを外す {id}");
+                    assert_eq!(live.blob.as_ref().map(|b| b.hash), old.hash, "サーバーにない中身を外す {id}");
+                    assert_eq!(scan[*entry].hash.or(old.hash), old.hash, "読んだ中身と違う {id}");
+                }
+                _ => {}
+            }
+        }
     }
     /// 一覧のとおりにする。`stop` 番目をしたところで落ちる（`Put` は控えを先に、ほかはあとに書くので、間で落ちると、片方だけになる）
     pub fn act(&mut self, plan: &Plan, inos: &[u64], scan: &Scan, cloud: &mut Cloud, now: i64, stop: Option<usize>) {
@@ -498,6 +538,28 @@ impl Device {
                 }
                 Act::Know { id, row } => drop(self.rows.insert(id.clone(), (**row).clone())),
                 Act::Forget { id } => drop(self.rows.remove(id)),
+                Act::Remove { id, entry, old } => {
+                    let ino = inos[*entry];
+                    // 送らない名前のふつうのファイルだけが残るフォルダは、それごと外す
+                    let under = self.fs.under(ino);
+                    let only_ignored =
+                        under.iter().all(|&i| i == ino || self.fs.files[&i].sort == Sort::File && ignored(&self.fs.files[&i].name));
+                    if intact(&mut self.fs, *entry, old) && only_ignored {
+                        // 控えの行が先。ここで落ちると、控えがなく、ものがある
+                        self.rows.remove(id);
+                        if !crash {
+                            if self.fs.files[&ino].sort == Sort::File {
+                                let token = self.fs.files[&ino].token;
+                                // 消した中身は、サーバーにある
+                                assert!(cloud.history.contains(&hash(token)), "サーバーにない中身を消した #{token}");
+                                self.removed.push((id.clone(), token));
+                            }
+                            for i in under {
+                                self.fs.files.remove(&i);
+                            }
+                        }
+                    }
+                }
                 Act::Move { .. } => {}
             }
         }
@@ -672,5 +734,6 @@ pub fn short(act: &Act) -> String {
             row.confirmed
         ),
         Act::Forget { id } => format!("忘れる {}", &id[..4]),
+        Act::Remove { id, .. } => format!("外す {}", &id[..4]),
     }
 }
