@@ -537,7 +537,7 @@ impl Device {
             disk.quiet = 0;
             let place = Place { os: Os::Linux, root: root.as_os_str().len(), path: 4000 };
             let settings = Settings { place, limits: self.limits, offset: 0, most: None, large: 20 << 20, large_wait: 600_000 };
-            engine.add(area, Faulty { disk, control: self.control.clone() }, settings);
+            engine.add(area, Faulty { disk, control: self.control.clone(), shift: 0 }, settings);
         }
         self.link = Some(link);
         self.engine = Some(engine);
