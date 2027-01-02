@@ -219,7 +219,7 @@ fn 閉じたら全部捨てる() {
     panel.folders(own(sample()));
     panel.switched(key("photo"), false, Err(Refused::Gone));
     panel.show();
-    assert_eq!(message(&panel), "フォルダを読み込んでいます");
+    assert_eq!(message(&panel), "フォルダを読み込んでいます。");
     panel.folders(own(sample()));
     assert_eq!(ids(&panel), ["photo", "old"]);
     // 前の画面の頼みの結果は、使わない
@@ -234,10 +234,10 @@ fn 閉じたら全部捨てる() {
 #[test]
 fn 切り替えられないときは一言() {
     let cases = [
-        (Closed::Paused, "一時停止中は変えられません。再開すると選べます"),
-        (Closed::NotReady, "サーバーにつながると選べます"),
-        (Closed::Records, "この Mac の記録を読み書きできないので、選べません"),
-        (Closed::Stopped(Reason::Restarting), "いまは選べません。通信をやり直すのを待っています"),
+        (Closed::Paused, "一時停止中は変えられません。再開すると選べます。"),
+        (Closed::NotReady, "サーバーにつながると選べます。"),
+        (Closed::Records, "この Mac の記録を読み書きできないので、選べません。"),
+        (Closed::Stopped(Reason::Restarting), "いまは選べません。通信をやり直すのを待っています。"),
     ];
     for (why, text) in cases {
         let closed = |group| Area { group, folders: Err(why) };
@@ -252,7 +252,7 @@ fn 切り替えられないときは一言() {
         [
             (Style::Heading, "自分だけ".to_string()),
             (Style::Heading, "家族".to_string()),
-            (Style::Message, "サーバーにつながると選べます".to_string()),
+            (Style::Message, "サーバーにつながると選べます。".to_string()),
         ]
     );
 }
@@ -262,7 +262,7 @@ fn フォルダがないときの一言() {
     let none = |group| Area { group, folders: Ok(Vec::new()) };
     assert!(message(&shown(vec![none(Group::Own), none(Group::Family)])).starts_with("フォルダはまだありません。"));
     let panel = shown(vec![Area { group: Group::Own, folders: Ok(sample()) }, none(Group::Family)]);
-    assert_eq!(texts(&panel).last().unwrap(), &(Style::Message, "フォルダはありません".to_string()));
+    assert_eq!(texts(&panel).last().unwrap(), &(Style::Message, "フォルダはありません。".to_string()));
 }
 
 #[test]
@@ -270,7 +270,7 @@ fn 同期が終わったら_開いても一言() {
     let mut panel = Panel::default();
     panel.stop();
     panel.show();
-    assert_eq!(message(&panel), "いまは選べません。エラーで続けられません");
+    assert_eq!(message(&panel), "いまは選べません。エラーで続けられません。");
     panel.folders(own(sample()));
     assert!(rows(&panel).is_empty());
 }

@@ -11,7 +11,7 @@ use std::fmt;
 
 pub const WINDOW_TITLE: &str = "Eisdrive の設定";
 const TITLE: &str = "この Mac に置くフォルダ";
-const DESCRIPTION: &str = "オフにすると、この Mac から消えて、サーバーにだけ残ります。ほかの端末は変わりません。";
+const DESCRIPTION: &str = "オフにすると、この Mac から消えて、サーバーにだけ残ります。\nほかの端末は変わりません。";
 
 /// 字下げする段の上限。深いフォルダが、画面の外へ出ないように
 const DEEPEST: usize = 10;
@@ -82,15 +82,15 @@ pub enum Closed {
 impl Closed {
     fn text(self) -> String {
         match self {
-            Closed::Paused => "一時停止中は変えられません。再開すると選べます".into(),
-            Closed::Stopped(reason) => format!("いまは選べません。{}", reason.text()),
-            Closed::NotReady => "サーバーにつながると選べます".into(),
-            Closed::Records => "この Mac の記録を読み書きできないので、選べません".into(),
+            Closed::Paused => "一時停止中は変えられません。再開すると選べます。".into(),
+            Closed::Stopped(reason) => format!("いまは選べません。{}。", reason.text()),
+            Closed::NotReady => "サーバーにつながると選べます。".into(),
+            Closed::Records => "この Mac の記録を読み書きできないので、選べません。".into(),
         }
     }
 }
 
-/// まとまり1つの一覧。入っているフォルダが、必ず先に来る
+/// まとまり1つの一覧。中のものは、入っているフォルダのすぐ後ろに続く
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Area {
     pub group: Group,
@@ -305,7 +305,7 @@ impl Open {
             return out;
         }
         let Some(listing) = &self.listing else {
-            out.push(text(Style::Message, "フォルダを読み込んでいます"));
+            out.push(text(Style::Message, "フォルダを読み込んでいます。"));
             return out;
         };
         // どのまとまりも同じ理由なら、一言だけ
@@ -316,14 +316,14 @@ impl Open {
             return out;
         }
         if listing.iter().all(|a| a.folders.as_ref().is_ok_and(Vec::is_empty)) {
-            out.push(text(Style::Message, "フォルダはまだありません。そろえるフォルダの中にフォルダを作ると、ここで選べます"));
+            out.push(text(Style::Message, "フォルダはまだありません。そろえるフォルダの中にフォルダを作ると、ここで選べます。"));
             return out;
         }
         for area in listing {
             out.push(text(Style::Heading, area.group.heading()));
             match &area.folders {
                 Err(why) => out.push(text(Style::Message, &why.text())),
-                Ok(folders) if folders.is_empty() => out.push(text(Style::Message, "フォルダはありません")),
+                Ok(folders) if folders.is_empty() => out.push(text(Style::Message, "フォルダはありません。")),
                 Ok(folders) => self.rows(area.group, folders, &mut out),
             }
         }

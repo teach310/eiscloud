@@ -474,10 +474,14 @@ impl ApplicationHandler<()> for Resident {
         }
     }
 
-    /// 部品を押したことは、知らせが来ないので、イベントのあとに見る。時間では見に行かない
+    /// 部品を押したこと、送ったことは、知らせが来ないので、イベントのあとに見る。時間では見に行かない
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
-        if self.window.as_ref().is_some_and(|w| !w.presses().is_empty()) {
+        let Some(window) = &mut self.window else { return };
+        // 押されたものを先に取り込む。送って遠くなった行は、部品ごと捨てるため
+        if !window.presses().is_empty() || window.resized() {
             self.sync_window();
+        } else {
+            window.follow();
         }
     }
 

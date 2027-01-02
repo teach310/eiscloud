@@ -9,6 +9,7 @@ mod board;
 pub mod icon;
 #[cfg(target_os = "macos")]
 pub mod mac;
+pub mod scroll;
 pub mod settings;
 mod view;
 #[cfg(target_os = "macos")]
