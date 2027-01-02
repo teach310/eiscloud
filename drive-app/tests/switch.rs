@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use eiscloud::accounts::{add_person, issue_code};
+use eiscloud::accounts::{add_person, devices, issue_code, remove_device};
 use eiscloud::db::{Db, Real};
 use eiscloud::files::Files;
 use eisdrive::gate::{Answer, Question};
@@ -96,9 +96,16 @@ struct Shown {
     listings: usize,
     switched: Vec<Switched>,
     looks: usize,
+    gate: Arc<Gate>,
 }
 
 struct Screen(Arc<Mutex<Shown>>);
+/// 一覧を渡すところで、回すスレッドを待たせる。試験が持っている間は、先へ進まない
+#[derive(Default)]
+struct Gate {
+    lock: Mutex<()>,
+    entered: AtomicU64,
+}
 impl Front for Screen {
     fn status(&self, status: Status) {
         self.0.lock().unwrap().status = Some(status);
@@ -107,6 +114,9 @@ impl Front for Screen {
         self.0.lock().unwrap().looks += 1;
     }
     fn folders(&self, listing: &Listing) {
+        let gate = self.0.lock().unwrap().gate.clone();
+        gate.entered.fetch_add(1, Ordering::SeqCst);
+        drop(gate.lock.lock().unwrap());
         let mut shown = self.0.lock().unwrap();
         assert!(shown.listing.as_ref() != Some(listing), "同じ一覧を渡し直した");
         shown.listing = Some(listing.clone());
@@ -182,10 +192,14 @@ struct Pc {
 }
 impl Pc {
     fn new() -> Pc {
+        Pc::with(false)
+    }
+    /// `family` なら、「家族」のまとまりも作る
+    fn with(family: bool) -> Pc {
         let dir = Temp::new();
         let server = Server::new(&dir.0);
         let (folder, data) = (dir.0.join("folders"), dir.0.join("data"));
-        let request = Request { url: &server.url, code: &server.code, name: "device", folder: &folder, data: &data, create_family: false };
+        let request = Request { url: &server.url, code: &server.code, name: "device", folder: &folder, data: &data, create_family: family };
         setup(&request, &connector()).unwrap();
         fs::create_dir(dir.0.join("bin")).unwrap();
         Pc { server, dir, free: Arc::new(AtomicU64::new(1 << 50)) }
@@ -277,6 +291,12 @@ fn 中のフォルダだけオフ_閉じた画面には渡さない() {
     assert!(!pc.path("a/in").exists());
     assert_eq!(pc.read("a/x").as_deref(), Some("xxxx"));
     assert_eq!(app.folder("a").unwrap().switch, Switch::On);
+
+    // 開いているときにもう一度開いても、何もしない（同じ一覧を渡し直すと、[`Screen`] が落ちる）
+    app.signals.show_folders();
+    app.signals.folder_changed();
+    let looks = app.shown.lock().unwrap().looks;
+    wait("見直す", || app.shown.lock().unwrap().looks > looks + 1);
 
     app.signals.hide_folders();
     let before = app.shown.lock().unwrap().listings;
@@ -377,5 +397,82 @@ fn つながらないまま開くと_はじめの同期が終わっていない�
     wait("つながらない", || app.shown.lock().unwrap().status == Some(Status::Stopped(Reason::Offline)));
     assert_eq!(app.closed(), Some(Closed::NotReady));
     assert_eq!(pc.read("a/x").as_deref(), Some("xxxx"));
+    app.quit();
+}
+
+/// 回すスレッドを、見直しのあとの一覧を渡すところで待たせて、その間に端末の登録を外す。`then` は、その間に頼むこと
+fn removed_while_waiting(pc: &Pc, app: &App, then: impl FnOnce()) {
+    let gate = app.shown.lock().unwrap().gate.clone();
+    let held = gate.lock.lock().unwrap();
+    let entered = gate.entered.load(Ordering::SeqCst);
+    app.signals.switch(Area::Mine, app.folder("a").unwrap().id, false);
+    wait("待たせる", || gate.entered.load(Ordering::SeqCst) > entered);
+    let db = Db::open(pc.dir.0.join("server.db").to_str().unwrap()).unwrap();
+    for device in devices(&db, None).unwrap() {
+        assert!(remove_device(&db, &device.id, None).unwrap());
+    }
+    // 通信用のスレッドが気づくまで（100ms ごとに同期する）
+    std::thread::sleep(Duration::from_secs(2));
+    then();
+    drop(held);
+}
+
+#[test]
+fn 登録が外れたあとの終了では_切り替えを書かない() {
+    let pc = Pc::new();
+    let app = pc.synced();
+    let b = app.folder("b").unwrap().id;
+    removed_while_waiting(&pc, &app, || {
+        app.signals.switch(Area::Mine, b.clone(), false);
+        app.signals.quit();
+    });
+    let switched = app.quit();
+    assert_eq!(switched.last().map(|s| (&*s.id, s.result)), Some((&*b, Err(Refused::NotRunning))));
+    let db = rusqlite::Connection::open(pc.dir.0.join("data/state/drive.db")).unwrap();
+    // 待たせる前に頼んだ a の分だけ
+    assert_eq!(db.query_row("SELECT count(*) FROM offs", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[test]
+fn 登録が外れたあとに画面を開き直すと_変えられないと伝える() {
+    let pc = Pc::new();
+    let app = pc.synced();
+    let mut before = 0;
+    removed_while_waiting(&pc, &app, || {
+        before = app.shown.lock().unwrap().listings;
+        app.signals.hide_folders();
+        app.signals.show_folders();
+    });
+    // 待たせていた一覧の次が、開き直した画面の一覧
+    wait("一覧", || app.shown.lock().unwrap().listings > before + 1);
+    assert_eq!(app.closed(), Some(Closed::Stopped(Reason::Unregistered)));
+    app.quit();
+}
+
+#[test]
+fn ほかのまとまりが同期を終えていなければ_取ってくるものがあるフォルダは戻さない() {
+    let pc = Pc::with(true);
+    fs::create_dir(pc.path("empty")).unwrap();
+    let app = pc.synced();
+    wait("空のフォルダ", || app.folder("empty").is_some());
+    for name in ["a", "empty"] {
+        assert_eq!(app.switch(name, false), Ok(()));
+        app.until(name, Switch::Off);
+    }
+    app.quit();
+    // サーバーにないまとまりにすると、「家族」だけがいつまでも、はじめの同期を終えない
+    let file = pc.dir.0.join("data/config");
+    let text = fs::read_to_string(&file).unwrap();
+    let family = text.lines().find(|l| l.starts_with("family ")).unwrap();
+    let last = if family.ends_with('0') { "1" } else { "0" };
+    fs::write(&file, text.replace(family, &format!("{}{last}", &family[..family.len() - 1]))).unwrap();
+
+    let app = pc.open();
+    app.signals.show_folders();
+    app.until("a", Switch::Off);
+    assert_eq!(app.listing().unwrap()[1].folders, Err(Closed::NotReady));
+    assert_eq!(app.switch("a", true), Err(Refused::NotReady));
+    assert_eq!(app.folder("a").unwrap().switch, Switch::Off);
+    assert_eq!(app.switch("empty", true), Ok(()));
     app.quit();
 }

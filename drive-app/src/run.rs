@@ -127,8 +127,17 @@ impl Signals {
         self.0.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn ring(&self, set: impl FnOnce(&mut Inner)) {
+        self.ring_if(|i| {
+            set(i);
+            true
+        });
+    }
+    /// `set` が false（何も変えていない）なら、合図を送らない
+    fn ring_if(&self, set: impl FnOnce(&mut Inner) -> bool) {
         let mut inner = self.inner();
-        set(&mut inner);
+        if !set(&mut inner) {
+            return;
+        }
         if let Some(waker) = &inner.waker {
             // たまっている合図があれば、それで足りる
             let _ = waker.try_send(());
@@ -142,16 +151,20 @@ impl Signals {
     pub fn answered(&self) {
         self.ring(|i| (i.answer, i.unapplied) = (true, true));
     }
-    /// 設定画面を開いた。閉じるまで、[`Front::folders`] にフォルダの一覧を渡す
+    /// 設定画面を開いた。閉じるまで、[`Front::folders`] にフォルダの一覧を渡す。開いていれば、何もしない
     pub fn show_folders(&self) {
-        self.ring(|i| {
+        self.ring_if(|i| {
+            if i.screen.is_some() {
+                return false;
+            }
             i.opened += 1;
             i.screen = Some(i.opened);
+            true
         });
     }
-    /// 設定画面を閉じた。一覧は捨てる
+    /// 設定画面を閉じた。一覧は捨てる。閉じていれば、何もしない
     pub fn hide_folders(&self) {
-        self.ring(|i| i.screen = None);
+        self.ring_if(|i| i.screen.take().is_some());
     }
     /// 本人がフォルダのオン・オフを切り替えた。結果は [`Front::switched`] で返す。押した順に、全部を適用する
     /// （同じフォルダなら、最後のものが残る）
@@ -374,6 +387,11 @@ impl Screen {
     }
 }
 
+/// 登録が外れていないかを、いま読み直す。読めなければ、外れた扱い
+fn registered(link: &RefCell<Link>) -> bool {
+    matches!(link.borrow().outcome(), Ok(outcome) if outcome != Some(Outcome::Unregistered))
+}
+
 /// 一覧。`engine` がなければ、`why` で「いまは変えられない」
 fn listing<B: Bin, A: Ask>(mut engine: Option<&mut Running<B, A>>, config: &Config, why: Closed) -> Listing {
     let mut folders = |area| {
@@ -408,14 +426,20 @@ fn apply<B: Bin, A: Ask>(engine: &mut Running<B, A>, config: &Config, options: &
     }
     if books.off.contains_key(id) {
         let mut others: Vec<Books> = Vec::new();
+        let mut unknown = false;
         for &(other, _) in folders.iter().filter(|(a, _)| *a != area) {
             match engine.books(other) {
                 Ok(books) => others.push(books),
-                Err(OffError::NotReady) => {}
+                Err(OffError::NotReady) => unknown = true,
                 Err(e) => return Err(refused(e)),
             }
         }
-        folders::room(folders::need(&books, id, &others), (options.free)(path).ok())?;
+        let need = folders::need(&books, id, &others);
+        // 取ってくるものがあるのに、ほかのまとまりの分が分からなければ、足りるとは言えない
+        if unknown && need != 0 {
+            return Err(Refused::NotReady);
+        }
+        folders::room(need, (options.free)(path).ok())?;
     }
     engine.turn_on(area, id).map_err(refused)
 }
@@ -547,7 +571,12 @@ fn serve<B: Bin, A: Ask, F: Front>(
     let (mut usable, mut closed) = (false, Closed::NotReady);
     screen.publish(signals, front, || listing::<B, A>(None, config, closed));
     loop {
-        if signals.quitting() {
+        let (quitting, stale) = (signals.quitting(), screen.stale(signals));
+        // `usable` は前の回の値。終了と画面の開け閉めでは、待っている間に登録が外れていないかを確認してから使う
+        if usable && (quitting || stale) && !registered(&session.link) {
+            (usable, closed) = (false, Closed::Stopped(Reason::Unregistered));
+        }
+        if quitting {
             // 終わる前に、押された切り替えは書く（外すのは、次に開いたときから）
             if let Some(engine) = session.engine.as_mut().filter(|_| usable) {
                 answer(signals, front, |request| apply(engine, config, options, request));
@@ -558,7 +587,7 @@ fn serve<B: Bin, A: Ask, F: Front>(
         if signals.take_pause_when_applied() == Some(true) && set_paused(&options.data, true) {
             return Ended::Paused;
         }
-        if screen.stale(signals) {
+        if stale {
             let engine = session.engine.as_mut().filter(|_| usable);
             screen.publish(signals, front, || listing(engine, config, closed));
         }
