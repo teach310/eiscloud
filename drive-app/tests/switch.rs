@@ -66,12 +66,17 @@ impl Server {
         Server { url: format!("http://127.0.0.1:{port}"), code, stop: Some(stop), thread: Some(thread) }
     }
 }
-impl Drop for Server {
-    fn drop(&mut self) {
+impl Server {
+    fn stop(&mut self) {
         self.stop.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -171,7 +176,7 @@ impl App {
 /// 端末1台。`free` は、ディスクの空き（`u64::MAX` なら調べられない）
 struct Pc {
     // 落とす順。サーバーを止めてから、フォルダを消す
-    _server: Server,
+    server: Server,
     dir: Temp,
     free: Arc<AtomicU64>,
 }
@@ -183,7 +188,7 @@ impl Pc {
         let request = Request { url: &server.url, code: &server.code, name: "device", folder: &folder, data: &data, create_family: false };
         setup(&request, &connector()).unwrap();
         fs::create_dir(dir.0.join("bin")).unwrap();
-        Pc { _server: server, dir, free: Arc::new(AtomicU64::new(1 << 50)) }
+        Pc { server, dir, free: Arc::new(AtomicU64::new(1 << 50)) }
     }
     fn path(&self, path: &str) -> PathBuf {
         self.dir.0.join("folders/自分だけ").join(path)
@@ -354,5 +359,23 @@ fn オフの記録が読めなければ_何も消さずに止まる() {
     wait("止まる", || app.shown.lock().unwrap().status == Some(Status::Stopped(Reason::Records)));
     assert_eq!(app.ask(&id, false), Err(Refused::Records));
     assert_eq!(pc.read("b/z").as_deref(), Some("z"));
+    app.quit();
+}
+
+#[test]
+fn つながらないまま開くと_はじめの同期が終わっていないと伝える() {
+    let mut pc = Pc::new();
+    let app = pc.synced();
+    let id = app.folder("a").unwrap().id;
+    app.quit();
+    pc.server.stop();
+
+    let app = pc.open();
+    app.signals.show_folders();
+    wait("伝わる", || app.closed() == Some(Closed::NotReady));
+    assert_eq!(app.ask(&id, false), Err(Refused::NotReady));
+    wait("つながらない", || app.shown.lock().unwrap().status == Some(Status::Stopped(Reason::Offline)));
+    assert_eq!(app.closed(), Some(Closed::NotReady));
+    assert_eq!(pc.read("a/x").as_deref(), Some("xxxx"));
     app.quit();
 }
