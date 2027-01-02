@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod folders;
 mod lock;
 pub mod pace;
 mod pause;
@@ -19,7 +20,8 @@ use eiscloud_client::http::{Http, System};
 use eiscloud_client::outside::{Net, Outside};
 
 pub use eisdrive_menu::{Reason, Status};
-pub use eisdrive_sync::{Note, Why};
+pub use eisdrive_sync::{Area, Note, Why};
+pub use folders::{AreaFolders, Closed, Folder, Listing, Refused, Switch, Switched};
 pub use lock::{Lock, lock};
 pub use pause::is_paused;
 pub use run::{Front, Options, Signals, run};

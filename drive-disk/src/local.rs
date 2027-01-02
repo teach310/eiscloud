@@ -39,6 +39,15 @@ pub fn own(part: Part, name: &str) -> PathBuf {
     [OWN, part, name].iter().collect()
 }
 
+/// `path` のあるディスクの、いまの利用者が使える空き（バイト）。大きさが分からないディスクはエラー
+pub fn free_space(path: &Path) -> io::Result<u64> {
+    let s = rustix::fs::statvfs(path)?;
+    if s.f_blocks == 0 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(s.f_bavail.saturating_mul(s.f_frsize))
+}
+
 #[derive(Debug)]
 pub struct LocalDisk {
     path: PathBuf,
