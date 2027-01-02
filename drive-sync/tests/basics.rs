@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use eisdrive::gate::{Answer, Limits, Topic};
 use eisdrive_disk::write::Journal;
-use eisdrive_store::{Area, Store};
+use eisdrive_store::{Area, Change, Store};
 use eisdrive_sync::{State, Stop, Why};
 use std::collections::BTreeMap;
 use std::fs;
@@ -849,4 +849,116 @@ fn an_answer_is_not_used_for_a_later_change() {
         let asked: Vec<Topic> = world.devices[1].screen.borrow().shown.iter().map(|q| q.topic).collect();
         assert_eq!(asked, [topic]);
     }
+}
+
+/// `写真/a.txt`（"three"）を `c/a.txt` の上へ動かして送った端末1。`写真/a.txt` の削除は、2分待つので、行が残る
+fn moved_over() -> World {
+    let mut world = pair(&[("写真/a.txt", "three"), ("c/a.txt", "one!!!!")]);
+    let one = world.devices[1].folder(M);
+    fs::rename(one.join("写真/a.txt"), one.join("c/a.txt")).unwrap();
+    world.run(1);
+    world
+}
+
+/// 端末1の本人が、`c/a.txt` を `c/d` にして、`c/a.txt` を新しく作る
+fn rename_and_make_again(world: &mut World) {
+    let one = world.devices[1].folder(M);
+    fs::rename(one.join("c/a.txt"), one.join("c/d")).unwrap();
+    fs::write(one.join("c/a.txt"), "brand new").unwrap();
+    world.settle();
+    same(world);
+    assert_eq!(world.devices[1].read(M, "c/d").as_deref(), Some("three"));
+    assert_eq!(world.devices[1].read(M, "c/a.txt").as_deref(), Some("brand new"));
+}
+
+#[test]
+fn a_file_moved_over_another_is_not_taken_for_the_old_item() {
+    let mut world = moved_over();
+    world.devices[0].write(M, "写真/a.txt", "P edited on 0");
+    world.run(0);
+    rename_and_make_again(&mut world);
+    assert_eq!(world.devices[1].read(M, "写真/a.txt").as_deref(), Some("P edited on 0"));
+}
+
+#[test]
+fn a_file_moved_over_another_stays_without_the_other_edit() {
+    let mut world = moved_over();
+    rename_and_make_again(&mut world);
+    assert_eq!(world.devices[1].read(M, "写真/a.txt"), None);
+}
+
+/// 2つのフォルダをまたいで上へ動かしても、同じ（古い行と新しい行が、別のまとまりにある）
+#[test]
+fn a_file_moved_over_one_in_the_other_folder_is_not_taken_for_the_old_item() {
+    let areas = [Area::Mine, Area::Family];
+    let mut world = World::new(2, &areas);
+    world.devices[0].write(M, "a.txt", "three");
+    world.devices[0].write(Area::Family, "b.txt", "one!!!!");
+    world.settle();
+    let (mine, family) = (world.devices[1].folder(M), world.devices[1].folder(Area::Family));
+    fs::rename(mine.join("a.txt"), family.join("b.txt")).unwrap();
+    world.run(1);
+    world.devices[0].write(M, "a.txt", "P edited on 0");
+    world.run(0);
+    fs::rename(family.join("b.txt"), mine.join("d")).unwrap();
+    fs::write(family.join("b.txt"), "brand new").unwrap();
+    world.settle();
+    for d in &world.devices {
+        assert_eq!(d.read(M, "d").as_deref(), Some("three"));
+        assert_eq!(d.read(M, "a.txt").as_deref(), Some("P edited on 0"));
+        assert_eq!(d.read(Area::Family, "b.txt").as_deref(), Some("brand new"));
+    }
+}
+
+/// 記録の、`area` のフォルダのいちばん上にある `name` の行
+fn row_of(world: &mut World, area: Area, name: &str) -> (String, eisdrive::state::Row) {
+    let device = &mut world.devices[0];
+    device.engine = None;
+    let rows = Store::open(&device.base.join("state")).unwrap().space(area).rows().unwrap();
+    device.open();
+    rows.into_iter().find(|(_, r)| r.spot.name == name).unwrap()
+}
+
+/// 番号はディスクごと。別のディスクのフォルダの行が、たまたま同じ番号でも、名前の変更を追いかける
+#[test]
+fn the_same_number_on_another_disk_does_not_break_a_rename() {
+    let mut world = World::new(1, &[Area::Mine, Area::Family]);
+    // 空のうちに、「家族」を別のディスクとして使い始め直す
+    let device = &mut world.devices[0];
+    fs::remove_file(device.folder(Area::Family).join(".eisdrive/id")).unwrap();
+    device.other_disk = Some(Area::Family);
+    device.open();
+    device.engine().adopt(Area::Family).unwrap();
+    world.devices[0].write(M, "a.txt", "mine");
+    world.devices[0].write(Area::Family, "b.txt", "family");
+    world.settle();
+    let (id, mine) = row_of(&mut world, M, "a.txt");
+    let (other, mut family) = row_of(&mut world, Area::Family, "b.txt");
+    (family.spot.stat.ino, family.spot.stat.ctime) = (mine.spot.stat.ino, mine.spot.stat.ctime + 60_000);
+    let device = &mut world.devices[0];
+    device.engine = None;
+    let store = Store::open(&device.base.join("state")).unwrap();
+    let put = [(other, family)];
+    store.space(Area::Family).apply(&Change { put: &put, ..Change::default() }).unwrap();
+    drop(store);
+    device.open();
+    let root = world.devices[0].folder(M);
+    fs::rename(root.join("a.txt"), root.join("c.txt")).unwrap();
+    world.settle();
+    assert_eq!(row_of(&mut world, M, "c.txt").0, id);
+}
+
+/// 写して上書きした場合。番号の主張がないので、中身で古い行に結び付けないこと
+#[test]
+fn a_file_copied_over_another_is_not_taken_for_the_old_item() {
+    let mut world = pair(&[("写真/a.txt", "three"), ("c/a.txt", "one!!!!")]);
+    let one = world.devices[1].folder(M);
+    fs::write(one.join("c/a.txt"), fs::read(one.join("写真/a.txt")).unwrap()).unwrap();
+    world.run(1);
+    fs::remove_file(one.join("写真/a.txt")).unwrap();
+    world.run(1);
+    world.devices[0].write(M, "写真/a.txt", "P edited on 0");
+    world.run(0);
+    rename_and_make_again(&mut world);
+    assert_eq!(world.devices[1].read(M, "写真/a.txt").as_deref(), Some("P edited on 0"));
 }

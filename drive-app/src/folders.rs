@@ -13,8 +13,8 @@ use eisdrive::tree::{LOST, Place, resolve_outside};
 use eisdrive_menu::Reason;
 use eisdrive_sync::{Area, Books};
 
-/// オンに戻すときに、ディスクに残す空き。サーバーが残す空きの既定（`EISCLOUD_FREE_GB` の 5）にそろえる
-pub const RESERVE: u64 = 5_000_000_000;
+/// オンに戻すときに、ディスクに残す空き（1GB）。大きくすると、空きが数GBの Mac で、小さなフォルダも戻せなくなる
+pub const RESERVE: u64 = 1_000_000_000;
 
 /// フォルダの様子
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -138,11 +138,15 @@ fn folder<'a>(server: &'a Server, id: &str) -> Option<&'a Live> {
 /// 切り替えてよいか
 pub fn check(books: &Books, id: &str) -> Result<(), Refused> {
     folder(&books.server, id).ok_or(Refused::Gone)?;
-    let inside = inside(books);
-    if below(&inside, books.off.keys().filter(|root| *root != id).map(String::as_str)).contains(id) {
+    if under_other_off(&inside(books), books, id) {
         return Err(Refused::UpperOff);
     }
     Ok(())
+}
+
+/// ほかのオフのフォルダの下にある
+fn under_other_off(inside: &HashMap<&str, Vec<&str>>, books: &Books, id: &str) -> bool {
+    below(inside, books.off.keys().filter(|root| *root != id).map(String::as_str)).contains(id)
 }
 
 /// 一覧。「戻したもの」は行にせず、中のフォルダをいちばん上に並べる。消えたフォルダは、オフの記録があっても出さない
@@ -185,7 +189,7 @@ pub fn list(books: &Books) -> Vec<Folder> {
     while let Some((dir, name, id)) = left.pop() {
         // 自分もオフなら、ほかのオフの下にあるかで決める（親が輪になっていても、自分のせいにしない）。[`check`] と同じ
         let upper = match books.off.contains_key(id) {
-            true => check(books, id) == Err(Refused::UpperOff),
+            true => under_other_off(&inside, books, id),
             false => below.contains(id),
         };
         let switch = match books.off.get(id) {

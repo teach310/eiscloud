@@ -69,9 +69,44 @@ struct Finder<'a> {
     children: HashMap<Option<&'a Id>, Vec<&'a Id>>,
     found: HashMap<&'a Id, usize>,
     item: Vec<Option<&'a Id>>,
+    /// 番号ごとの、その番号を記録している行
+    claims: HashMap<u64, Vec<&'a Id>>,
+    /// もう片方のまとまりの行が、番号ごとに記録している、いちばん新しい [`when`]
+    beside: HashMap<u64, (i64, i64)>,
+}
+
+/// その番号を、いつ記録したか。ctime が同じ（粗い時刻、取れずに 0）なら、行を見た時刻で比べる
+fn when(row: &Row) -> (i64, i64) {
+    (row.spot.stat.ctime, row.spot.seen)
 }
 
 impl<'a> Finder<'a> {
+    /// この行の番号を、別の行が、あとから自分のものとして記録している。この行のファイルは、もうその番号にない
+    /// （上へ動かされて、別の件になった）。番号でも中身でも結び付けない。消したことになるほうが、
+    /// 別の中身で上書きするより、失わない。
+    /// あとの行が記録した場所にまだあるなら、ハードリンクかもしれないので、そのまま
+    fn outdated(&self, id: &Id) -> bool {
+        let row = &self.rows[id];
+        let (ino, mine) = (row.spot.stat.ino, when(row));
+        ino != 0
+            && (self.beside.get(&ino).is_some_and(|&other| other > mine)
+                || self.claims.get(&ino).into_iter().flatten().any(|&c| when(&self.rows[c]) > mine && !self.stays(c)))
+    }
+    /// まだ結び付いていない項目の番号を、ほかの件が自分のものとして記録している。中身が同じでも、移したものではない
+    /// （写して上書きしたあと、名前を変えたものは、上書きされた件のもの）
+    fn owned(&self, ino: u64) -> bool {
+        ino != 0 && (self.beside.contains_key(&ino) || self.claims.get(&ino).into_iter().flatten().any(|&c| self.found.contains_key(c)))
+    }
+    /// 記録した場所に、記録した番号のままある
+    fn stays(&self, id: &Id) -> bool {
+        let spot = &self.rows[id].spot;
+        self.found.get(id).is_some_and(|&e| {
+            let entry = &self.scan[e];
+            entry.stat.ino == spot.stat.ino
+                && entry.name.as_ref() == Some(&spot.name)
+                && entry.up.and_then(|u| self.item[u]) == spot.parent.as_ref()
+        })
+    }
     fn pair(&mut self, id: &'a Id, entry: usize) {
         self.found.insert(id, entry);
         self.item[entry] = Some(id);
@@ -109,6 +144,12 @@ impl<'a> Finder<'a> {
 }
 
 pub fn find<'a>(rows: &'a Rows, scan: &'a Scan) -> Seen<'a> {
+    find_beside(rows, scan, None)
+}
+
+/// [`find`] と同じ。`other` は、もう片方のまとまりの控え。そちらへ上に動かした行を、見分けるのに使う。
+/// 番号はディスクごとなので、2つのフォルダが同じディスクにあるときだけ渡す
+pub fn find_beside<'a>(rows: &'a Rows, scan: &'a Scan, other: Option<&Rows>) -> Seen<'a> {
     let mut inside: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
     for (i, e) in scan.iter().enumerate() {
         inside.entry(e.up).or_default().push(i);
@@ -117,7 +158,17 @@ pub fn find<'a>(rows: &'a Rows, scan: &'a Scan) -> Seen<'a> {
     for (id, row) in rows {
         children.entry(row.spot.parent.as_ref()).or_default().push(id);
     }
-    let mut f = Finder { rows, scan, inside, children, found: HashMap::new(), item: vec![None; scan.len()] };
+    let mut claims: HashMap<u64, Vec<&Id>> = HashMap::new();
+    for (id, row) in rows {
+        claims.entry(row.spot.stat.ino).or_default().push(id);
+    }
+    let mut beside: HashMap<u64, (i64, i64)> = HashMap::new();
+    for row in other.into_iter().flat_map(Rows::values) {
+        let newest = beside.entry(row.spot.stat.ino).or_insert(when(row));
+        *newest = when(row).max(*newest);
+    }
+    let item = vec![None; scan.len()];
+    let mut f = Finder { rows, scan, inside, children, found: HashMap::new(), item, claims, beside };
     f.by_name(None, None);
 
     let mut read = HashSet::new();
@@ -131,7 +182,7 @@ pub fn find<'a>(rows: &'a Rows, scan: &'a Scan) -> Seen<'a> {
         for (e, entry) in scan.iter().enumerate() {
             for &id in numbers.get(&entry.stat.ino).filter(|_| entry.stat.ino != 0).into_iter().flatten() {
                 let row = &rows[id];
-                if f.item[e].is_some() || f.found.contains_key(id) || !fits(row, entry) {
+                if f.item[e].is_some() || f.found.contains_key(id) || !fits(row, entry) || f.outdated(id) {
                     continue;
                 }
                 let (old, new) = (row.spot.stat, entry.stat);
@@ -159,13 +210,13 @@ pub fn find<'a>(rows: &'a Rows, scan: &'a Scan) -> Seen<'a> {
         let mut contents: HashMap<Hash, (Vec<&Id>, Vec<usize>)> = HashMap::new();
         let mut sizes: HashMap<u64, Vec<&Id>> = HashMap::new();
         for id in f.left() {
-            if let Some(blob) = &rows[id].blob {
+            if let Some(blob) = rows[id].blob.as_ref().filter(|_| !f.outdated(id)) {
                 contents.entry(blob.hash).or_default().0.push(id);
                 sizes.entry(blob.size).or_default().push(id);
             }
         }
         for (e, entry) in scan.iter().enumerate() {
-            if entry.sort != Sort::File || f.item[e].is_some() || entry.name.as_deref().is_none_or(ignored) {
+            if entry.sort != Sort::File || f.item[e].is_some() || entry.name.as_deref().is_none_or(ignored) || f.owned(entry.stat.ino) {
                 continue;
             }
             match entry.hash {
