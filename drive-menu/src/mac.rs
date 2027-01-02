@@ -1,5 +1,7 @@
-//! Mac のメニューバー。画面を変えるのは、主スレッドだけ。ほかのスレッドは [`Handle`] で様子と質問を渡す。
+//! Mac のメニューバーと設定画面。画面を変えるのは、主スレッドだけ。ほかのスレッドは [`Handle`] で様子、質問、一覧を渡す。
 
+use crate::settings::{Area, Key, Panel, Refused, Request};
+use crate::window::Window;
 use crate::{Action, Board, Picture, Row, Status, View, icon, same_items};
 use eisdrive::gate::{Answer, Question};
 use eisdrive::ports::Ask;
@@ -13,6 +15,7 @@ use tray_icon::{Icon, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key as Typed, ModifiersState, NamedKey};
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 use winit::window::WindowId;
 
@@ -41,11 +44,22 @@ struct Shared {
     paused: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
     /// なければ、項目を出さない
     login: OnceLock<Box<dyn LoginItem>>,
+    /// 設定画面の中身
+    panel: Mutex<Panel>,
+    /// 「設定…」が押された
+    settings: AtomicBool,
+    /// 設定画面を開いた（true）、閉じたときに呼ぶ
+    shown: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
+    /// 本人がフォルダを切り替えたときに呼ぶ
+    switched: OnceLock<Box<dyn Fn(Request) + Send + Sync>>,
 }
 
 impl Shared {
     fn board(&self) -> MutexGuard<'_, Board> {
         self.board.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn panel(&self) -> MutexGuard<'_, Panel> {
+        self.panel.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn wake(&self) {
         if !self.queued.swap(true, SeqCst) {
@@ -85,6 +99,36 @@ impl Handle {
         let _ = self.0.login.set(Box::new(item));
         self.0.wake();
     }
+    /// 設定画面を開いた（true）、閉じた（false）ときに呼ぶものを決める。1回だけ効く。
+    /// 主スレッドから呼ぶので、すぐ返ること。一覧は [`Handle::folders`] で渡す
+    pub fn on_settings(&self, call: impl Fn(bool) + Send + Sync + 'static) {
+        let _ = self.0.shown.set(Box::new(call));
+    }
+    /// 本人がフォルダを切り替えるたびに呼ぶものを決める。1回だけ効く。主スレッドから呼ぶので、すぐ返ること。
+    /// 結果は [`Handle::switched`] で返す
+    pub fn on_switch(&self, call: impl Fn(Request) + Send + Sync + 'static) {
+        let _ = self.0.switched.set(Box::new(call));
+    }
+    /// フォルダの一覧を渡す。設定画面を閉じていれば、捨てる
+    pub fn folders(&self, listing: Vec<Area>) {
+        self.0.panel().folders(listing);
+        self.0.wake();
+    }
+    /// 切り替えの結果を渡す
+    pub fn switched(&self, key: Key, on: bool, result: Result<(), Refused>) {
+        self.0.panel().switched(key, on, result);
+        self.0.wake();
+    }
+    /// 同期が終わって、一覧も結果も届かなくなった
+    pub fn stop_settings(&self) {
+        self.0.panel().stop();
+        self.0.wake();
+    }
+    /// 「設定…」を押したのと同じ
+    pub fn open_settings(&self) {
+        self.0.settings.store(true, SeqCst);
+        self.0.wake();
+    }
     /// 試験用。メニューを開く。閉じるまで、画面は替わらない
     pub fn open_menu(&self) {
         self.0.open.store(true, SeqCst);
@@ -114,6 +158,8 @@ impl App {
         let events = EventLoop::<()>::with_user_event()
             .with_activation_policy(ActivationPolicy::Accessory)
             .with_activate_ignoring_other_apps(false)
+            // 設定画面を開いている間に、⌘Q で片づけずに終わらないようにする
+            .with_default_menu(false)
             .build()?;
         let shared = Arc::new(Shared {
             board: Mutex::default(),
@@ -125,6 +171,10 @@ impl App {
             answered: OnceLock::new(),
             paused: OnceLock::new(),
             login: OnceLock::new(),
+            panel: Mutex::default(),
+            settings: AtomicBool::new(false),
+            shown: OnceLock::new(),
+            switched: OnceLock::new(),
         });
         Ok(App { events, shared, folder })
     }
@@ -147,6 +197,7 @@ impl App {
                 }
             }
             Some(Action::OpenFolder) => open(&folder),
+            Some(Action::Settings) => Handle(shared.clone()).open_settings(),
             Some(Action::ToggleLogin) => {
                 if let Some(login) = shared.login.get() {
                     login.toggle();
@@ -171,7 +222,8 @@ impl App {
                 shared.wake();
             }
         }));
-        let mut resident = Resident { shared: self.shared, folder: self.folder, screen: None, failed: None };
+        let mut resident =
+            Resident { shared: self.shared, folder: self.folder, screen: None, window: None, modifiers: Default::default(), failed: None };
         self.events.run_app(&mut resident)?;
         resident.failed.map_or(Ok(()), Err)
     }
@@ -211,6 +263,9 @@ struct Resident {
     shared: Arc<Shared>,
     folder: PathBuf,
     screen: Option<Screen>,
+    /// 開いている設定画面
+    window: Option<Window>,
+    modifiers: ModifiersState,
     failed: Option<Failure>,
 }
 
@@ -336,6 +391,50 @@ impl Resident {
         }
         Ok(())
     }
+
+    /// 「設定…」が押されていれば、開くか、前に出す
+    fn open_window(&mut self, events: &ActiveEventLoop) {
+        if !self.shared.settings.swap(false, SeqCst) {
+            return;
+        }
+        if let Some(window) = &self.window {
+            window.front();
+            return;
+        }
+        self.shared.panel().show();
+        // 作れなくても、メニューと同期は続ける
+        self.window = Window::open(events);
+        if self.window.is_none() {
+            self.shared.panel().hide();
+        } else if let Some(shown) = self.shared.shown.get() {
+            shown(true);
+        }
+    }
+
+    fn close_window(&mut self) {
+        // 閉じる前に押されたものを、捨てずに頼む
+        self.sync_window();
+        if self.window.take().is_none() {
+            return;
+        }
+        self.shared.panel().hide();
+        if let Some(shown) = self.shared.shown.get() {
+            shown(false);
+        }
+    }
+
+    /// 押されたものを取り込んでから、画面を写し直す。順を逆にすると、押した向きを上書きする
+    fn sync_window(&mut self) {
+        let Some(window) = &mut self.window else { return };
+        let (requests, lines) = {
+            let mut panel = self.shared.panel();
+            (panel.take(window.presses()), panel.lines())
+        };
+        window.render(lines);
+        if let Some(switched) = self.shared.switched.get() {
+            requests.into_iter().for_each(switched);
+        }
+    }
 }
 
 impl ApplicationHandler<()> for Resident {
@@ -348,7 +447,38 @@ impl ApplicationHandler<()> for Resident {
 
     fn resumed(&mut self, _: &ActiveEventLoop) {}
 
-    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.window.as_ref().is_none_or(|w| w.id() != id) {
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => self.close_window(),
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state.is_pressed() => {
+                let close = match &event.logical_key {
+                    Typed::Named(NamedKey::Escape) => true,
+                    Typed::Character(c) => self.modifiers.super_key() && c.eq_ignore_ascii_case("w"),
+                    _ => false,
+                };
+                if close {
+                    self.close_window();
+                }
+            }
+            WindowEvent::Resized(_) => self.sync_window(),
+            _ => {}
+        }
+    }
+
+    /// 部品を押したこと、送ったことは、知らせが来ないので、イベントのあとに見る。時間では見に行かない
+    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        let Some(window) = &mut self.window else { return };
+        // 押されたものを先に取り込む。送って遠くなった行は、部品ごと捨てるため
+        if !window.presses().is_empty() || window.resized() {
+            self.sync_window();
+        } else {
+            window.follow();
+        }
+    }
 
     fn user_event(&mut self, events: &ActiveEventLoop, (): ()) {
         // 先に下ろす。ここから後に替わった分は、もう一度起こされる
@@ -362,6 +492,8 @@ impl ApplicationHandler<()> for Resident {
             events.exit();
             return;
         }
+        self.open_window(events);
+        self.sync_window();
         if self.shared.open.swap(false, SeqCst)
             && let Some(screen) = &mut self.screen
         {

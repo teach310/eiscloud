@@ -48,12 +48,13 @@ fn asked(q: &Question) -> View {
 #[test]
 fn 様子ごとの行と絵と説明() {
     let v = plain(Status::Synced);
-    assert_eq!(texts(&v.rows), ["同期済み", "-", "フォルダを開く", "一時停止", "Eisdrive を終了"]);
+    assert_eq!(texts(&v.rows), ["同期済み", "-", "フォルダを開く", "設定…", "一時停止", "Eisdrive を終了"]);
     assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Synced, "Eisdrive：同期済み"));
     assert!(!parts(&v.rows[0]).1, "様子の行は押せない");
     assert_eq!(parts(&v.rows[2]).2, Some(Action::OpenFolder));
-    assert_eq!(parts(&v.rows[3]).2, Some(Action::Pause));
-    assert_eq!(parts(&v.rows[4]).2, Some(Action::Quit));
+    assert_eq!(parts(&v.rows[3]), ("設定…", true, Some(Action::Settings), &[][..]));
+    assert_eq!(parts(&v.rows[4]).2, Some(Action::Pause));
+    assert_eq!(parts(&v.rows[5]).2, Some(Action::Quit));
 
     let v = plain(Status::Sending { left: 3 });
     assert_eq!((v.picture, parts(&v.rows[0]).0), (Picture::Sending, "同期中（残り 3 件）"));
@@ -80,7 +81,7 @@ fn フォルダの様子は止まる理由になる() {
 fn 開けないフォルダの行は押せない() {
     let v = view(Status::Synced, &[], &BTreeSet::new(), false);
     assert!(!parts(&v.rows[2]).1);
-    assert!(parts(&v.rows[3]).1 && parts(&v.rows[4]).1);
+    assert!(parts(&v.rows[4]).1 && parts(&v.rows[5]).1);
 }
 
 #[test]
@@ -179,7 +180,7 @@ fn 質問は番号の順に1つ1行() {
     let mut board = Board::default();
     board.show(&[&a, &b]);
     let v = board.view(true);
-    assert_eq!(v.rows.len(), 7);
+    assert_eq!(v.rows.len(), 8);
     assert!(parts(&v.rows[1]).0.contains("12 件なくなりました"));
     assert!(parts(&v.rows[2]).0.contains("60 件の中身"));
 }
@@ -261,6 +262,7 @@ fn 項目の番号から動きに戻せる() {
         Action::Answer(0, Answer::Allow),
         Action::Answer(u64::MAX, Answer::Restore),
         Action::OpenFolder,
+        Action::Settings,
         Action::Pause,
         Action::Resume,
         Action::Quit,
@@ -291,8 +293,8 @@ fn 五つの絵は大きさが正しく互いに違う() {
 fn ログイン時に開くは_終了の前に足す() {
     for on in [false, true] {
         let v = plain(Status::Synced).with_login(on);
-        assert_eq!(texts(&v.rows), ["同期済み", "-", "フォルダを開く", "一時停止", "ログイン時に開く", "Eisdrive を終了"]);
-        assert_eq!(v.rows[4], Row::Check { text: "ログイン時に開く".into(), checked: on, action: Action::ToggleLogin });
+        assert_eq!(texts(&v.rows), ["同期済み", "-", "フォルダを開く", "設定…", "一時停止", "ログイン時に開く", "Eisdrive を終了"]);
+        assert_eq!(v.rows[5], Row::Check { text: "ログイン時に開く".into(), checked: on, action: Action::ToggleLogin });
     }
     assert_eq!(Action::parse(&Action::ToggleLogin.id()), Some(Action::ToggleLogin));
 }
@@ -319,15 +321,15 @@ fn 一時停止中は_質問を出さず_再開を出す() {
     for (questions, sent) in [(vec![], vec![]), (vec![q.clone()], vec![]), (vec![q], vec![1])] {
         for folder in [true, false] {
             let v = view(Status::Paused, &questions, &sent.iter().copied().collect(), folder);
-            assert_eq!(texts(&v.rows), ["一時停止中", "-", "フォルダを開く", "再開", "Eisdrive を終了"]);
+            assert_eq!(texts(&v.rows), ["一時停止中", "-", "フォルダを開く", "設定…", "再開", "Eisdrive を終了"]);
             assert_eq!((v.picture, v.tooltip.as_str()), (Picture::Paused, "Eisdrive：一時停止中"));
             assert_eq!(parts(&v.rows[2]).1, folder);
-            assert_eq!(parts(&v.rows[3]), ("再開", true, Some(Action::Resume), &[][..]));
-            assert!(parts(&v.rows[4]).1);
+            assert_eq!(parts(&v.rows[4]), ("再開", true, Some(Action::Resume), &[][..]));
+            assert!(parts(&v.rows[5]).1);
         }
     }
     let v = view(Status::Paused, &[], &BTreeSet::new(), true).with_login(true);
-    assert_eq!(texts(&v.rows), ["一時停止中", "-", "フォルダを開く", "再開", "ログイン時に開く", "Eisdrive を終了"]);
+    assert_eq!(texts(&v.rows), ["一時停止中", "-", "フォルダを開く", "設定…", "再開", "ログイン時に開く", "Eisdrive を終了"]);
 }
 
 #[test]
@@ -342,7 +344,7 @@ fn 再開すると_答えていない質問がまた出て押せる() {
     let mut board = Board::default();
     board.show(&[&q]);
     board.set_status(Status::Paused);
-    assert_eq!(board.view(true).rows.len(), 5);
+    assert_eq!(board.view(true).rows.len(), 6);
     board.set_status(Status::Checking);
     let v = board.view(true);
     assert_eq!((v.picture, parts(&v.rows[1]).1), (Picture::Asking, true));

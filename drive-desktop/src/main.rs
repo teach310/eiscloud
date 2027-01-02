@@ -7,7 +7,9 @@
 
 #![forbid(unsafe_code)]
 
-// plist を扱う所は OS に依らないので、試験は CI（Linux）でも回す
+// 型を写すだけの所と、plist を扱う所は OS に依らないので、試験は CI（Linux）でも回す
+#[cfg(any(target_os = "macos", test))]
+mod folders;
 #[cfg(any(target_os = "macos", test))]
 mod login;
 #[cfg(target_os = "macos")]

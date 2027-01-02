@@ -57,7 +57,7 @@ impl Reason {
             Health::Empty => Some(Reason::FolderEmpty),
         }
     }
-    fn text(self) -> &'static str {
+    pub(crate) fn text(self) -> &'static str {
         match self {
             Reason::Offline => "つながりません",
             Reason::Unregistered => "このパソコンの登録が外れています",
@@ -95,6 +95,8 @@ pub enum Action {
     /// 質問の番号を付ける。出し直して番号が替わったあとに押されても、新しい質問の答えにはならない
     Answer(u64, Answer),
     OpenFolder,
+    /// 設定画面を開く
+    Settings,
     /// 「ログイン時に開く」を切り替える
     ToggleLogin,
     Pause,
@@ -109,6 +111,7 @@ impl Action {
             Action::Answer(no, Answer::Allow) => format!("allow:{no}"),
             Action::Answer(no, Answer::Restore) => format!("restore:{no}"),
             Action::OpenFolder => "open".into(),
+            Action::Settings => "settings".into(),
             Action::ToggleLogin => "login".into(),
             Action::Pause => "pause".into(),
             Action::Resume => "resume".into(),
@@ -120,6 +123,7 @@ impl Action {
             Some(("allow", no)) => no.parse().ok().map(|no| Action::Answer(no, Answer::Allow)),
             Some(("restore", no)) => no.parse().ok().map(|no| Action::Answer(no, Answer::Restore)),
             None if id == "open" => Some(Action::OpenFolder),
+            None if id == "settings" => Some(Action::Settings),
             None if id == "login" => Some(Action::ToggleLogin),
             None if id == "pause" => Some(Action::Pause),
             None if id == "resume" => Some(Action::Resume),
@@ -217,6 +221,7 @@ pub fn view(status: Status, questions: &[Question], sent: &BTreeSet<u64>, folder
     rows.extend(questions.iter().map(|q| question(q, sent.contains(&q.no))));
     rows.push(Row::Separator);
     rows.push(button("フォルダを開く", folder, Action::OpenFolder));
+    rows.push(button("設定…", true, Action::Settings));
     let (text, action) = if paused { ("再開", Action::Resume) } else { ("一時停止", Action::Pause) };
     rows.push(button(text, true, action));
     rows.push(button("Eisdrive を終了", true, Action::Quit));
@@ -260,9 +265,13 @@ const EXAMPLES: usize = 10;
 /// 道を出す長さ（文字の数）
 const LONGEST: usize = 48;
 
+/// 行の形を崩す文字。改行などの制御文字と、並びを逆にする文字
+pub(crate) fn odd(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// 長ければ途中を省く。ファイル名の終わりが読めるように、後ろを多く残す。改行や、並びを逆にする文字は出さない
 fn shorten(path: &str) -> String {
-    let odd = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     let chars: Vec<char> = path.chars().map(|c| if odd(c) { '\u{fffd}' } else { c }).collect();
     if chars.len() <= LONGEST {
         return chars.into_iter().collect();
@@ -286,7 +295,7 @@ fn grouped(n: u64) -> String {
 }
 
 /// Finder と同じく、1000 で区切る
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     if bytes < 1000 {
         return format!("{bytes} バイト");
     }
