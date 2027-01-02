@@ -16,7 +16,7 @@ pub enum Part {
     Old,
 }
 
-/// そろえるフォルダ。`.eisdrive/` の外のものを消す口は、ない。上書きする口は、印の [`Disk::put_mark`] だけ。
+/// そろえるフォルダ。`.eisdrive/` の外のものを消す口は、空のフォルダを消す [`Disk::remove_empty_dir`] だけ。上書きする口は、印の [`Disk::put_mark`] だけ。
 /// 道は、そろえるフォルダからの相対だけ。`..`、絶対の道、途中がリンクや別のディスクの道は、断る
 pub trait Disk {
     fn root(&self) -> io::Result<Root>;
@@ -65,6 +65,10 @@ pub trait Disk {
     /// 場所を増やさない写し。`to` は `.eisdrive/` の置き場。できない OS かディスクなら None。先に開いてから写す。
     /// 道の名前で写すと、置き換えの最中に「ない」と返ることがある。「ない」を、本人が消したとは読まない
     fn clone_file(&self, from: &Path, to: &Path) -> io::Result<Option<Stat>>;
+    /// 本人のもの1つを、`.eisdrive/old/` の置き場へ移す（オフのフォルダを外すとき）。行き先に何かあれば、移さずに失敗する
+    fn set_aside(&self, path: &Path, old: &Path) -> io::Result<()>;
+    /// 本人のフォルダを1つ、空のときだけ消す。空でなければ失敗する。中のものを消す口ではない
+    fn remove_empty_dir(&self, path: &Path) -> io::Result<()>;
 }
 
 /// ゴミ箱。失敗でも、元がもうないことがある。使う側は、失敗のあとに元の道を見直す。渡すのは [`Disk::full`] の道

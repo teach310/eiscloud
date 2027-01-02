@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use eisdrive_disk::write::{Did, KEEP_OLD, Outcome, Writer};
+use eisdrive_disk::write::{Did, KEEP_OLD, Outcome, Removal, Writer};
 use std::cell::RefCell;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -66,6 +66,38 @@ fn trash(world: &World, w: &mut Faulted, told: &mut Told, path: &str) -> io::Res
     take(w, told, out).map(drop)
 }
 
+/// 控えの行を消す代わりの1手
+fn forget<'a>(w: &Faulted<'_, 'a>) -> impl FnOnce() -> io::Result<()> + use<'a> {
+    let (world, control) = (w.disk.world, w.disk.control);
+    move || step(world, control, "forget", || Ok(()))
+}
+fn set_aside(world: &World, w: &mut Faulted, told: &mut Told) -> io::Result<()> {
+    let before = world.before("d/a.txt");
+    let forget = forget(w);
+    let out = w.set_aside("n", Path::new("d/a.txt"), before, forget)?;
+    take(w, told, out).map(drop)
+}
+fn set_aside_and_sweep(world: &World, w: &mut Faulted, told: &mut Told) -> io::Result<()> {
+    let before = world.before("d/a.txt");
+    let forget = forget(w);
+    let out = w.set_aside("n", Path::new("d/a.txt"), before, forget)?;
+    if let Some(Did { old: Some(old), changed: false, .. }) = take(w, told, out)? {
+        w.sweep(&old, hash("a0"), 0, KEEP_OLD)?;
+    }
+    Ok(())
+}
+/// 送らない名前のファイルだけが残ったフォルダを外す
+fn remove_folder(world: &World, w: &mut Faulted, told: &mut Told) -> io::Result<()> {
+    world.put("f/.DS_Store", "junk");
+    let ino = world.before("f").stat.ino;
+    let forget = forget(w);
+    if let Removal::Kept(kept, _) = w.remove_folder("n", Path::new("f"), ino, forget)? {
+        told.kept.push(kept.old);
+        w.finish(kept.no)?;
+    }
+    Ok(())
+}
+
 fn group(world: &World, w: &mut Faulted, told: &mut Told, list: &[(&str, &str)]) -> io::Result<()> {
     let mut moves = world.moves(list);
     run_moves(w, told, &mut moves)
@@ -102,6 +134,9 @@ fn text(world: &World, path: &str) -> Option<String> {
 
 fn placed(world: &World) -> bool {
     world.files("folder").iter().any(|(path, text)| !path.starts_with(".eisdrive/") && text == SERVER)
+}
+fn aside(world: &World) -> bool {
+    !world.folder.join("d/a.txt").exists()
 }
 fn binned(world: &World) -> bool {
     !world.files("bin").is_empty()
@@ -216,6 +251,10 @@ const CASES: &[Case] = &[
         happened: |_| false,
         movers: &[],
     },
+    Case { name: "外す", targets: &["d/a.txt"], run: set_aside, happened: aside, movers: &[] },
+    Case { name: "外して片づける", targets: &["d/a.txt"], run: set_aside_and_sweep, happened: aside, movers: &[] },
+    // 送らない名前のファイル自体には割り込まない（本人が直しても、フォルダと一緒に消す）
+    Case { name: "フォルダを外す", targets: &["f", "f/new.txt"], run: remove_folder, happened: |_| false, movers: &[] },
     Case { name: "記録が2件以上", targets: &["d/keep.txt"], run: several, happened: placed, movers: &["d/keep.txt"] },
 ];
 
@@ -330,7 +369,7 @@ fn run(failures: &mut Failures, case: &Case, faults: &Faults) -> (Vec<&'static s
         }
         expected.remove("");
         expected.remove("→");
-        if case.name == "替えて片づける" {
+        if case.name == "替えて片づける" || case.name == "外して片づける" {
             expected.remove("a0");
         }
         let now = world.contents();
@@ -566,7 +605,7 @@ fn every_case_works() {
         (case.run)(&world, &mut writer, &mut told).unwrap();
         assert!(told.kept.is_empty(), "{}", case.name);
         assert!(told.done.iter().all(|d| !d.changed && d.other.is_none_or(|o| !o.changed)), "{}", case.name);
-        assert_eq!(told.done.is_empty(), case.name == "印を書く", "{}", case.name);
+        assert_eq!(told.done.is_empty(), ["印を書く", "フォルダを外す"].contains(&case.name), "{}", case.name);
         assert!((case.happened)(&world) || case.movers.is_empty() && !case.name.starts_with("old/"), "{}", case.name);
     }
 }

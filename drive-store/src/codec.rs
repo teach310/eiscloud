@@ -200,6 +200,17 @@ pub(crate) fn step(step: &Step) -> Result<Vec<u8>> {
                 o.before(before);
             }
         }
+        Step::SetAside { path, before, name } => {
+            o.u8(9);
+            o.path(path)?;
+            o.before(before);
+            o.str(name);
+        }
+        Step::Junk { path, name } => {
+            o.u8(10);
+            o.path(path)?;
+            o.str(name);
+        }
     }
     Ok(o.0)
 }
@@ -224,6 +235,8 @@ pub(crate) fn read_step(bytes: &[u8]) -> Result<Step> {
             }
             Step::Trash { path, all }
         }
+        9 => Step::SetAside { path: i.path()?, before: i.before()?, name: i.string()? },
+        10 => Step::Junk { path: i.path()?, name: i.string()? },
         _ => return Err(Error::Corrupt),
     };
     i.end()?;

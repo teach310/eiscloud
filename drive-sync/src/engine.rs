@@ -5,13 +5,16 @@ use std::io;
 use std::path::Path;
 
 use eisdrive::gate::{self, Gate, Health, Question};
+use eisdrive::node::Kind;
+use eisdrive::off::{self, Off, Stage};
 use eisdrive::plan::{self, Act, Input, Moving, Plan, Settings};
 use eisdrive::ports::{Ask, Bin, Disk};
 use eisdrive::seen::find;
-use eisdrive::state::{Rows, Scan, Server, Sort, Stat};
+use eisdrive::state::{Rows, Scan, Server, Sort, Stat, There};
+use eisdrive::tree::LOST;
 use eisdrive::{Hash, Id};
 use eisdrive_disk::local::OWN;
-use eisdrive_disk::write::{Marked, Writer};
+use eisdrive_disk::write::{Journal, Marked, Writer};
 use eisdrive_store::{Area, Change, Store};
 
 use crate::Remote;
@@ -114,6 +117,39 @@ impl From<io::Error> for AdoptError {
 impl From<eisdrive_store::Error> for AdoptError {
     fn from(e: eisdrive_store::Error) -> Self {
         AdoptError::Records(e)
+    }
+}
+
+/// [`Engine::turn_off`]、[`Engine::turn_on`]、[`Engine::off`] の失敗
+#[derive(Debug)]
+pub enum OffError {
+    /// サーバーの姿で生きているフォルダではないか、オフにできないもの
+    NotFolder,
+    /// サーバーとの同期が、まだ終わっていない
+    NotReady,
+    Io(io::Error),
+    Records(eisdrive_store::Error),
+}
+
+impl std::fmt::Display for OffError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OffError::NotFolder => f.write_str("オフにできないもの"),
+            OffError::NotReady => f.write_str("サーバーとの同期が終わっていない"),
+            OffError::Io(e) => write!(f, "{}", e.kind()),
+            OffError::Records(e) => write!(f, "{e}"),
+        }
+    }
+}
+impl std::error::Error for OffError {}
+impl From<io::Error> for OffError {
+    fn from(e: io::Error) -> Self {
+        OffError::Io(e)
+    }
+}
+impl From<eisdrive_store::Error> for OffError {
+    fn from(e: eisdrive_store::Error) -> Self {
+        OffError::Records(e)
     }
 }
 
@@ -240,6 +276,32 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
         }
     }
 
+    /// フォルダ `id` をオフにする。手元から外すのは、次の見直しから。
+    /// サーバーの姿で生きているフォルダだけ。いちばん上（まとまり全体）と「戻したもの」は断る
+    pub fn turn_off(&mut self, area: Area, id: &str) -> Result<(), OffError> {
+        let server = self.remote.state(area)?.ok_or(OffError::NotReady)?;
+        let folder = server.get(id).and_then(There::as_live).is_some_and(|l| l.node.kind == Kind::Dir);
+        if !folder || id == LOST {
+            return Err(OffError::NotFolder);
+        }
+        let space = self.store.space(area);
+        // もうオフなら、段階を戻さない
+        if !space.off()?.contains_key(id) {
+            space.apply(&Change { off: &[(id.into(), Some(Stage::Removing))], ..Change::default() })?;
+        }
+        Ok(())
+    }
+
+    /// フォルダをオンに戻す。消えている件でもできる
+    pub fn turn_on(&mut self, area: Area, id: &str) -> Result<(), OffError> {
+        Ok(self.store.space(area).apply(&Change { off: &[(id.into(), None)], ..Change::default() })?)
+    }
+
+    /// いまオフのフォルダ
+    pub fn off(&self, area: Area) -> Result<Off, OffError> {
+        Ok(self.store.space(area).off()?)
+    }
+
     /// 手元の記録がためた控えを捨てる。中身は変わらない
     pub fn release_memory(&self) {
         self.store.release_memory();
@@ -333,6 +395,7 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
             let space = self.store.space(area);
             let mut gate = space.gate().map_err(|_| Stop::Records)?;
             self.store.number(&mut gate).map_err(|_| Stop::Records)?;
+            let off = space.off().map_err(|_| Stop::Records)?;
             let input = Input {
                 now,
                 settings: &self.folders[i].settings,
@@ -340,7 +403,7 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 scan: &view.scan,
                 server: &server,
                 moving: other,
-                off: &Default::default(),
+                off: &off,
             };
             let random = &mut self.random;
             let mut plan = plan::plan_seen(&input, seen, &mut gate, &mut || hex(random()));
@@ -355,12 +418,16 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
         for i in 0..count {
             let (Some(view), Some((plan, server))) = (&views[i], &plans[i]) else { continue };
             self.notes(i, view, plan, server, report);
-            report.waiting |= plan.waiting;
+            // この回の仕事が全部済んだかは、このフォルダの分だけで見る
+            let waited = std::mem::take(&mut report.waiting);
             let done = self.carry_out(i, now, view, plan, server, report).and_then(|()| self.tidy_old(i, now, report));
+            let all = !report.waiting;
+            report.waiting |= waited | plan.waiting;
             // 途中で止めると記録が残る。次の見直しは、続きをしてから
             if done.is_err() {
                 self.folders[i].recovered = false;
             }
+            let done = done.and_then(|()| if all { self.cleared(i, plan) } else { Ok(()) });
             match done {
                 Ok(()) => {}
                 Err(Halt::Folder(stop)) => states[i] = State::Stopped(stop),
@@ -373,11 +440,38 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
         Ok(())
     }
 
-    pub(crate) fn health(&self, i: usize) -> Result<Health, Halt> {
+    /// 外し終わったオフのフォルダを進める。失敗や、残った記録があれば、次の見直しに任せる
+    fn cleared(&mut self, i: usize, plan: &Plan) -> Result<(), Halt> {
         let folder = &self.folders[i];
-        let known = self.store.space(folder.area).known()?.ok_or(Halt::Folder(Stop::NotAdopted))?;
+        if plan.cleared.is_empty() || !folder.recovered {
+            return Ok(());
+        }
+        let space = self.store.space(folder.area);
+        if !space.journal().open().map_err(halt)?.is_empty() {
+            return Ok(());
+        }
+        let off: Vec<_> = plan.cleared.iter().map(|id| (id.clone(), Some(Stage::Removed))).collect();
+        Ok(space.apply(&Change { off: &off, ..Change::default() })?)
+    }
+
+    /// フォルダが空でも、控えに残るのがオフで外れるものだけなら、おかしくない。
+    /// それは、サーバーの姿がないと分からないので、なければ止めたままにする
+    pub(crate) fn health(&mut self, i: usize) -> Result<Health, Halt> {
+        let folder = &self.folders[i];
+        let space = self.store.space(folder.area);
+        let known = space.known()?.ok_or(Halt::Folder(Stop::NotAdopted))?;
         let root = folder.disk.root().map_err(|e| Halt::Folder(Stop::Failed(e.kind())))?;
-        Ok(gate::health(root, known))
+        let health = gate::health(root, known);
+        if health == Health::Empty {
+            let off = space.off()?;
+            if !off.is_empty()
+                && let Some(server) = self.remote.state(folder.area).map_err(|e| Halt::Round(Stop::Failed(e.kind())))?
+                && !off::remains(&server, &space.rows()?, &off)
+            {
+                return Ok(Health::Good);
+            }
+        }
+        Ok(health)
     }
 
     /// 控えを進める前に、印を1つ先にする

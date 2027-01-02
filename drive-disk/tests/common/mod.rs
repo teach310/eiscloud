@@ -9,7 +9,7 @@ use eisdrive::plan::Before;
 use eisdrive::ports::{Bin, Disk, Part};
 use eisdrive::state::{Scan, Sort, Stat};
 use eisdrive_disk::local::LocalDisk;
-use eisdrive_disk::write::{Did, Journal, Moves, Next, Old, Outcome, Record, Shift, Step, Writer};
+use eisdrive_disk::write::{Did, Journal, Moves, Next, Old, Outcome, Record, Shift, Staged, Step, Writer};
 use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -304,6 +304,8 @@ impl Disk for Faulty<'_> {
         swap(new: &Path, to: &Path) -> Stat;
         rename(from: &Path, to: &Path) -> Stat;
         clone_file(from: &Path, to: &Path) -> Option<Stat>;
+        set_aside(path: &Path, old: &Path) -> ();
+        remove_empty_dir(path: &Path) -> ();
     }
     fn place(&self, new: &Path, to: &Path) -> io::Result<Stat> {
         step(self.world, self.control, "place", || self.after(to, self.disk.place(new, to)?))
@@ -335,8 +337,11 @@ impl Journal for Mem<'_> {
             let mut book = self.book.borrow_mut();
             book.last += 1;
             let no = book.last;
-            if let Step::Replace { file, .. } = &record.step {
-                *self.world.spare.borrow_mut() = Some(file.name.clone());
+            match &record.step {
+                Step::Replace { file: Staged { name, .. }, .. } | Step::SetAside { name, .. } => {
+                    *self.world.spare.borrow_mut() = Some(name.clone());
+                }
+                _ => {}
             }
             book.records.insert(no, record.clone());
             Ok(no)

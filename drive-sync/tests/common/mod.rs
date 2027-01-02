@@ -7,7 +7,7 @@
 pub mod book;
 
 use eisdrive::gate::{Answer, Limits, Question, Root};
-use eisdrive::name::{Os, normal};
+use eisdrive::name::{Os, ignored, normal};
 use eisdrive::ports::{Ask, Bin, Disk, Part};
 use eisdrive::state::{Blob, Scan, Server, Sort, Stat, There};
 use eisdrive::tree::Place;
@@ -79,6 +79,8 @@ pub struct Cloud {
     done: HashSet<i64>,
     /// 一度でも書かれた版の中身
     pub history: HashSet<Hash>,
+    /// 件ごとの、書かれた版の中身
+    pub versions: BTreeMap<Id, HashSet<Hash>>,
     uid: i64,
     covered: HashMap<i64, Vec<Hash>>,
     pub buried: HashSet<Hash>,
@@ -94,6 +96,7 @@ impl Cloud {
                     return;
                 }
                 self.history.extend(v.blob.as_ref().map(|b| b.hash));
+                self.versions.entry(id.clone()).or_default().extend(v.blob.as_ref().map(|b| b.hash));
                 let old = self.items.get(id).cloned().flatten();
                 if old.as_ref().is_none_or(|old| old.stamp <= v.stamp) {
                     if let Some(old) = old {
@@ -150,7 +153,7 @@ impl Net {
         });
         queued.unwrap_or_else(|| self.view.get(id).cloned().flatten())
     }
-    fn server(&self) -> Server {
+    pub fn server(&self) -> Server {
         let mut all: BTreeMap<&Id, (Option<&Version>, bool)> = self.view.iter().map(|(id, v)| (id, (v.as_ref(), false))).collect();
         let mut tombs = self.tombs.clone();
         for op in &self.queue {
@@ -195,6 +198,10 @@ pub struct Control {
     pub fail_some: Option<(&'static str, u32)>,
     /// `fail_some` の名前が、呼ばれた回数
     pub named: u32,
+    /// いちばん後に版を聞かれた件。外す直前に必ず聞くので、次の `set_aside` はこの件
+    pub asked: Option<(usize, Id)>,
+    /// `old/` へ外したファイルの、まとまり、件、中身
+    pub aside: HashSet<(usize, Id, Hash)>,
 }
 
 pub type Shared = Rc<RefCell<Control>>;
@@ -282,6 +289,24 @@ impl Disk for Faulty {
         swap(new: &Path, to: &Path) -> Stat, Some(to);
         rename(from: &Path, to: &Path) -> Stat, Some(from);
         clone_file(from: &Path, to: &Path) -> Option<Stat>, Some(from);
+        remove_empty_dir(path: &Path) -> (), Some(path);
+    }
+    fn set_aside(&self, path: &Path, old: &Path) -> io::Result<()> {
+        step(&self.control, "set_aside", Some(path), true, || {
+            // 送らない名前のファイルを消すときの移動と、リンクやフォルダは、外した中身に数えない
+            let junk = path.file_name().and_then(|n| n.to_str()).is_some_and(ignored);
+            let full = self.disk.full(path).ok();
+            let file = full.filter(|f| !junk && fs::symlink_metadata(f).is_ok_and(|m| m.is_file()));
+            let content = file.and_then(|f| fs::read(f).ok());
+            self.disk.set_aside(path, old)?;
+            let mut control = self.control.borrow_mut();
+            if let Some(content) = content
+                && let Some((area, id)) = control.asked.take()
+            {
+                control.aside.insert((area, id, hash(&content)));
+            }
+            Ok(())
+        })
     }
     fn create(&self, new: &Path, from: &mut dyn Read, mtime: i64, exec: bool) -> io::Result<(Hash, Stat)> {
         step(&self.control, "create", None, true, || self.disk.create(new, from, mtime, exec))
@@ -344,6 +369,7 @@ impl Remote for Port {
         })
     }
     fn version(&mut self, area: Area, id: &str) -> io::Result<Option<String>> {
+        self.control.borrow_mut().asked = Some((index(area), id.into()));
         step(&self.control, "version", None, false, || Ok(self.nets.borrow()[index(area)].current(id).map(|v| v.uid.to_string())))
     }
     fn spool(&mut self, _: Area) -> io::Result<PathBuf> {

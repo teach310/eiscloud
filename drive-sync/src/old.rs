@@ -51,6 +51,14 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                     }
                 }
                 (Step::Replace { to, .. }, Next::Restored(Some(found)) | Next::Redecide(Some(found))) => keep(found, true, to),
+                (Step::SetAside { path, .. }, Next::Done(did)) => {
+                    if let Some(found) = did.old {
+                        keep(found, did.changed, path);
+                    }
+                }
+                (Step::SetAside { path, .. } | Step::Junk { path, .. }, Next::Restored(Some(found)) | Next::Redecide(Some(found))) => {
+                    keep(found, true, path)
+                }
                 (Step::Trash { .. }, Next::Done(_)) => trashed.extend(id),
                 (Step::Move { from, to, .. }, Next::Done(_)) if parent(from) == parent(to) => {
                     let name = to.file_name().and_then(|n| n.to_str());
@@ -120,6 +128,7 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 let was = all.iter().find(|(p, _)| p == path).map(|(_, b)| b.stat.ino);
                 was.is_some() && ino(path)? == was
             }
+            Step::SetAside { name, .. } | Step::Junk { name, .. } => ino(&own(Part::Old, name))?.is_none(),
             Step::Mode { .. } | Step::MakeDir { .. } => true,
         })
     }

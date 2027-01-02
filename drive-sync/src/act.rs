@@ -15,7 +15,7 @@ use eisdrive::ports::{Ask, Bin, Disk};
 use eisdrive::state::{Blob, Row, Scan, Server, Sort, Spot, Stat, There};
 use eisdrive::{Hash, Id};
 use eisdrive_disk::local::digest;
-use eisdrive_disk::write::{Did, Moves, Outcome, Shift, Staged, Writer};
+use eisdrive_disk::write::{Did, Moves, Outcome, Removal, Shift, Staged, Writer};
 use eisdrive_store::{Change, Left, Records};
 
 use crate::engine::{Engine, Fail, Halt, Note, Report, Retry, Stop, View, Why, halt};
@@ -216,12 +216,12 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
         let up = |id: &Id| server.get(id).and_then(There::as_live).and_then(|l| l.node.parent.clone());
         // 書けなかった件は、控えの行を忘れない
         let mut unsent: HashSet<&Id> = HashSet::new();
-        // 中のものを消せなかったフォルダは、上まで消さない（中から先に消す順に並んでいる）
+        // 中のものを消せなかった（外せなかった）フォルダは、上まで消さない（中から先に消す順に並んでいる）
         let mut stays: HashSet<Id> = HashSet::new();
         for act in plan.acts.iter().filter(|a| !matches!(a, Act::Move { .. })) {
             match act {
                 Act::Forget { id } if unsent.contains(id) => continue,
-                Act::Delete { id, .. } if stays.contains(id) => {
+                Act::Delete { id, .. } | Act::Remove { id, .. } if stays.contains(id) => {
                     stays.extend(up(id));
                     continue;
                 }
@@ -232,7 +232,7 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 report.waiting = true;
                 match act {
                     Act::Put { id, .. } => drop(unsent.insert(id)),
-                    Act::Delete { id, .. } => stays.extend(up(id)),
+                    Act::Delete { id, .. } | Act::Remove { id, .. } => stays.extend(up(id)),
                     _ => {}
                 }
                 continue;
@@ -245,11 +245,12 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 | Act::Aside { entry, .. }
                 | Act::Trash { entry, .. } => paths.of(*entry).ok(),
                 Act::Put { id, .. } => paths.entry.get(id).and_then(|&e| paths.of(e).ok()),
+                Act::Remove { entry, .. } => paths.of(*entry).ok(),
                 _ => None,
             };
             match self.one(i, now, view, server, act, &mut paths) {
                 Ok(done) => {
-                    if let Act::Delete { id, .. } = act
+                    if let Act::Delete { id, .. } | Act::Remove { id, .. } = act
                         && !done
                     {
                         stays.extend(up(id));
@@ -263,7 +264,7 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 Err(Fail::One(kind)) => {
                     match act {
                         Act::Put { id, .. } => drop(unsent.insert(id)),
-                        Act::Delete { id, .. } => stays.extend(up(id)),
+                        Act::Delete { id, .. } | Act::Remove { id, .. } => stays.extend(up(id)),
                         _ => {}
                     }
                     // 途中まで進んだ記録が残っていれば、次の見直しの前に片づける
@@ -403,13 +404,69 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
                 self.apply(i, &Change { remove: std::slice::from_ref(id), ..Change::default() })?;
                 Ok(true)
             }
-            // 消す手順は、まだない。オフのフォルダを渡さないので、出ない
-            Act::Move { .. } | Act::Remove { .. } => Ok(false),
+            Act::Remove { id, entry, old } => {
+                // 決めたときの版のままでなければ、外さない
+                let ver = server.get(id).and_then(There::as_live).map(|l| &l.ver);
+                if ver.is_none() || self.remote.version(area, id)?.as_ref() != ver {
+                    return Ok(false);
+                }
+                self.still_there(i)?;
+                let path = paths.of(*entry)?;
+                match view.scan[*entry].sort {
+                    Sort::Dir => self.remove_folder(i, now, id, &path, old.stat.ino),
+                    _ => self.set_aside(i, now, id, &path, old),
+                }
+            }
+            // 名前の変更は、`moves` でまとめてする
+            Act::Move { .. } => Ok(false),
+        }
+    }
+
+    /// オフのファイルを外す。控えの行を消してから、`old/` へ移す（片づけは `tidy_old`）
+    fn set_aside(&mut self, i: usize, now: i64, id: &Id, path: &Path, before: &Before) -> Result<bool, Fail> {
+        let space = self.store.space(self.folders[i].area);
+        let forget = || space.apply(&Change { remove: std::slice::from_ref(id), ..Change::default() }).map_err(io::Error::other);
+        let was = path.to_string_lossy().into_owned();
+        match self.with_writer(i, |w| w.set_aside(id, path, *before, forget))? {
+            Outcome::Done(did) => {
+                let old: Vec<Left> = did
+                    .old
+                    .into_iter()
+                    .map(|old| Left { restore: did.changed || old.hash.is_none(), old, id: Some(id.clone()), at: now, was: was.clone() })
+                    .collect();
+                self.apply(i, &Change { old: &old, done: &[did.no], ..Change::default() })?;
+                Ok(true)
+            }
+            Outcome::Differs(Some(kept)) => {
+                let old = [Left { old: kept.old, id: Some(id.clone()), at: now, was, restore: true }];
+                self.apply(i, &Change { old: &old, done: &[kept.no], ..Change::default() })?;
+                Ok(false)
+            }
+            Outcome::Differs(None) => {
+                self.reread(i, path, before)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// オフの、中身を外し終えたフォルダを消す
+    fn remove_folder(&mut self, i: usize, now: i64, id: &Id, path: &Path, ino: u64) -> Result<bool, Fail> {
+        let space = self.store.space(self.folders[i].area);
+        let forget = || space.apply(&Change { remove: std::slice::from_ref(id), ..Change::default() }).map_err(io::Error::other);
+        match self.with_writer(i, |w| w.remove_folder(id, path, ino, forget))? {
+            Removal::Removed => Ok(true),
+            Removal::Differs => Ok(false),
+            Removal::Kept(kept, inside) => {
+                let was = inside.to_string_lossy().into_owned();
+                let old = [Left { old: kept.old, id: None, at: now, was, restore: true }];
+                self.apply(i, &Change { old: &old, done: &[kept.no], ..Change::default() })?;
+                Ok(false)
+            }
         }
     }
 
     /// 消す直前に、もう一度フォルダを見る
-    fn still_there(&self, i: usize) -> Result<(), Fail> {
+    fn still_there(&mut self, i: usize) -> Result<(), Fail> {
         match self.health(i).map_err(Fail::Halt)? {
             Health::Good => Ok(()),
             Health::Rewound => Err(Fail::Halt(Halt::Folder(Stop::OtherTerminal))),

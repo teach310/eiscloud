@@ -588,6 +588,22 @@ impl Disk for LocalDisk {
         self.there(to)
     }
 
+    fn set_aside(&self, path: &Path, old: &Path) -> io::Result<()> {
+        must(path, Side::User)?;
+        must(old, Side::Own)?;
+        if !old.starts_with(Path::new(OWN).join("old")) {
+            return Err(refused("外したものは、old/ にだけ移す"));
+        }
+        self.relink(path, old, RenameFlags::NOREPLACE)
+    }
+
+    fn remove_empty_dir(&self, path: &Path) -> io::Result<()> {
+        must(path, Side::User)?;
+        let (dir, name) = self.parent(path)?;
+        unlinkat(&dir, name, AtFlags::REMOVEDIR)?;
+        Ok(fsync(&dir)?)
+    }
+
     fn clone_file(&self, from: &Path, to: &Path) -> io::Result<Option<Stat>> {
         must(to, Side::Own)?;
         let (source, _) = self.regular(from)?;

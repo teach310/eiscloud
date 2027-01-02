@@ -12,10 +12,11 @@ use common::Temp;
 use eisdrive::Hash;
 use eisdrive::gate::{Answer, Gate, Limits, Question, Subject, Topic};
 use eisdrive::node::{Kind, Node};
+use eisdrive::off::{Off, Stage};
 use eisdrive::plan::Before;
 use eisdrive::state::{Blob, Row, Spot, Stat};
 use eisdrive_disk::write::{Journal, Old, Record, Staged, Step};
-use eisdrive_store::{Area, Change, Error, Left, Store, VERSION};
+use eisdrive_store::{Area, Change, Error, Folder, Left, Store, VERSION};
 use rusqlite::Connection;
 use rusqlite::config::DbConfig;
 
@@ -117,7 +118,7 @@ impl Rng {
     }
     /// `n` 番目は、この形にする
     fn step(&mut self, n: u64) -> Step {
-        match n % 8 {
+        match n % 10 {
             0 => Step::Place { file: self.staged(), to: self.path() },
             1 => Step::Replace { file: self.staged(), to: self.path(), before: self.before() },
             2 => Step::Move { from: self.path(), to: self.path(), before: self.before() },
@@ -125,7 +126,9 @@ impl Rng {
             4 => Step::Mode { to: self.path(), exec: self.flag(), before: self.before() },
             5 => Step::Restore { name: self.text(), ino: self.u64(), hash: self.maybe(Rng::hash), to: self.path() },
             6 => Step::MakeDir { to: self.path() },
-            _ => Step::Trash { path: self.path(), all: (0..self.below(4)).map(|_| (self.path(), self.before())).collect() },
+            7 => Step::Trash { path: self.path(), all: (0..self.below(4)).map(|_| (self.path(), self.before())).collect() },
+            8 => Step::SetAside { path: self.path(), before: self.before(), name: self.text() },
+            _ => Step::Junk { path: self.path(), name: self.text() },
         }
     }
     fn id(&mut self) -> String {
@@ -326,12 +329,14 @@ fn a_failed_change_leaves_nothing() {
         gate: Some(&gate_with_question(2)),
         forget_old: &["o".into()],
         old: &[rng.left("p", 2)],
+        off: &[("a".into(), Some(Stage::Removed))],
         done: &[no],
     };
     assert!(matches!(space.apply(&change), Err(Error::Db(_))));
     assert_eq!(space.rows().unwrap(), rows.into_iter().collect());
     assert_eq!(space.gate().unwrap(), gate);
     assert_eq!(space.olds().unwrap(), olds);
+    assert!(space.off().unwrap().is_empty());
     assert_eq!(space.journal().open().unwrap().len(), 1);
     raw(&temp).execute_batch("DROP TRIGGER stop").unwrap();
     space.apply(&change).unwrap();
@@ -674,4 +679,63 @@ fn measure_twenty_thousand_rows() {
     let start = Instant::now();
     let _store = open(&temp);
     println!("開き直す: {:?}、大きさ {} バイト", start.elapsed(), fs::metadata(temp.join("drive.db")).unwrap().len());
+}
+
+#[test]
+fn off_folders_are_kept_for_each_folder() {
+    let temp = Temp::new();
+    let store = open(&temp);
+    let (mine, family) = (store.space(Area::Mine), store.space(Area::Family));
+    mine.adopt(1, 2, 3).unwrap();
+    let put = [("a".to_string(), Some(Stage::Removed)), ("b".to_string(), Some(Stage::Removing))];
+    mine.apply(&Change { off: &put, ..Change::default() }).unwrap();
+    family.apply(&Change { off: &[("a".into(), Some(Stage::Removing))], ..Change::default() }).unwrap();
+    drop(store);
+    let store = open(&temp);
+    let (mine, family) = (store.space(Area::Mine), store.space(Area::Family));
+    let all = Off::from([("a".into(), Stage::Removed), ("b".into(), Stage::Removing)]);
+    assert_eq!(mine.off().unwrap(), all);
+    // 控えを空にしても残る
+    mine.clear().unwrap();
+    assert_eq!(mine.off().unwrap(), all);
+    // フォルダを使い始めると、途中に戻る
+    mine.adopt(4, 5, 6).unwrap();
+    assert!(mine.off().unwrap().values().all(|s| *s == Stage::Removing));
+    assert_eq!(mine.off().unwrap().len(), 2);
+    mine.apply(&Change { off: &[("a".into(), None)], ..Change::default() }).unwrap();
+    assert_eq!(mine.off().unwrap(), Off::from([("b".into(), Stage::Removing)]));
+    assert_eq!(family.off().unwrap(), Off::from([("a".into(), Stage::Removing)]));
+}
+
+/// 版1の記録は、いまある行を変えずに上げる
+#[test]
+fn a_version_1_store_is_upgraded() {
+    let temp = Temp::new();
+    let old = raw(&temp);
+    old.execute_batch(include_str!("../src/schema.sql")).unwrap();
+    old.execute_batch(
+        "PRAGMA user_version = 1;
+         UPDATE spaces SET device = 1, ino = 2, terminal = 3, count = 4 WHERE space = 0;
+         INSERT INTO owed (space, mark) VALUES (0, 'm')",
+    )
+    .unwrap();
+    drop(old);
+    let store = open(&temp);
+    let mine = store.space(Area::Mine);
+    assert_eq!(mine.folder().unwrap(), Some(Folder { device: 1, ino: 2, terminal: 3, count: 4 }));
+    assert!(mine.gate().unwrap().owed.contains("m"));
+    assert!(mine.off().unwrap().is_empty());
+    mine.apply(&Change { off: &[("a".into(), Some(Stage::Removed))], ..Change::default() }).unwrap();
+    drop(store);
+    assert_eq!(open(&temp).space(Area::Mine).off().unwrap().len(), 1);
+}
+
+#[test]
+fn an_unknown_stage_is_an_error() {
+    let temp = Temp::new();
+    let store = open(&temp);
+    let space = store.space(Area::Mine);
+    space.apply(&Change { off: &[("a".into(), Some(Stage::Removed))], ..Change::default() }).unwrap();
+    raw(&temp).execute_batch("UPDATE offs SET stage = 2").unwrap();
+    assert_eq!(space.off().err(), Some(Error::Corrupt));
 }

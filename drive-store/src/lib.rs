@@ -17,6 +17,7 @@ use std::path::Path;
 
 use eisdrive::Id;
 use eisdrive::gate::{Gate, Known};
+use eisdrive::off::{Off, Stage};
 use eisdrive::state::{Row, Rows};
 use eisdrive_disk::write::{Journal, Old, Record};
 use rusqlite::config::DbConfig;
@@ -25,8 +26,9 @@ use rusqlite::{Connection, TransactionBehavior, params};
 pub use error::{Error, Result};
 
 /// 記録の形の番号。形（`schema.sql`、`codec.rs`）を変えたら上げて、前の形から移す
-pub const VERSION: i64 = 1;
-const SCHEMA: &str = include_str!("schema.sql");
+pub const VERSION: i64 = 2;
+/// n 番目は、版 n の記録を版 n+1 にする文。新しく作るときは、順に全部
+const SCHEMA: [&str; VERSION as usize] = [include_str!("schema.sql"), include_str!("off.sql")];
 const DB: &str = "drive.db";
 const LOCK: &str = "drive.lock";
 
@@ -79,6 +81,8 @@ pub struct Change<'a> {
     pub forget_old: &'a [String],
     /// `old/` の一覧に足すか、替える
     pub old: &'a [Left],
+    /// オフの記録。段階があれば足すか替える。None なら外す（オンに戻す）
+    pub off: &'a [(Id, Option<Stage>)],
     /// 済んだ記録の番号（[`Journal::done`] と同じ）
     pub done: &'a [u64],
 }
@@ -136,7 +140,7 @@ impl Store {
             return Err(Error::Corrupt);
         }
         if version > 0 {
-            check(&db)?;
+            check(&db, version)?;
         }
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         db.execute_batch("PRAGMA journal_mode = WAL")?;
@@ -146,8 +150,9 @@ impl Store {
              PRAGMA journal_size_limit = 4194304;",
         )?;
         let store = Store { db, _lock: lock, hook: None };
-        if version == 0 {
-            store.tx(|db| Ok(db.execute_batch(&format!("{SCHEMA} PRAGMA user_version = {VERSION};"))?))?;
+        if version < VERSION {
+            // 1回で。途中で落ちたら、前の版のまま残る
+            store.tx(|db| upgrade(db, version))?;
         }
         Ok(store)
     }
@@ -221,7 +226,8 @@ impl<'a> Space<'a> {
         }
     }
 
-    /// そろえるフォルダの番号を残す。端末の番号は、はじめてのときだけ `random` にして、あとは変えない
+    /// そろえるフォルダの番号を残す。端末の番号は、はじめてのときだけ `random` にして、あとは変えない。
+    /// オフは残して、段階を「外している途中」に戻す（新しいフォルダには、外れるものがまだあるかもしれない）
     pub fn adopt(&self, device: u64, ino: u64, random: u64) -> Result<Folder> {
         self.store.writing();
         self.store.tx(|db| {
@@ -229,6 +235,7 @@ impl<'a> Space<'a> {
                 "UPDATE spaces SET device = ?2, ino = ?3, terminal = ifnull(terminal, ?4) WHERE space = ?1",
                 params![self.space, device as i64, ino as i64, random as i64],
             )?;
+            db.execute("UPDATE offs SET stage = ?2 WHERE space = ?1", [self.space, rows::stage_code(Stage::Removing)])?;
             Ok(())
         })?;
         self.folder()?.ok_or(Error::Corrupt)
@@ -266,6 +273,11 @@ impl<'a> Space<'a> {
         rows::olds(&self.store.db, self.space)
     }
 
+    /// オフのフォルダと、その段階。読めなければエラー（「オフなし」にはしない）
+    pub fn off(&self) -> Result<Off> {
+        rows::off(&self.store.db, self.space)
+    }
+
     /// まとめて書く。途中で失敗したら、1つも残らない
     pub fn apply(&self, change: &Change<'_>) -> Result<()> {
         self.store.writing();
@@ -285,6 +297,9 @@ impl<'a> Space<'a> {
             for left in change.old {
                 rows::put_old(db, self.space, left)?;
             }
+            for (id, stage) in change.off {
+                rows::put_off(db, self.space, id, *stage)?;
+            }
             for &no in change.done {
                 done(db, self.space, no)?;
             }
@@ -293,7 +308,7 @@ impl<'a> Space<'a> {
     }
 
     /// 控えを空にする（フォルダか控えが古い時点に戻ったとき）。質問と答えも消す。
-    /// 「これからすること」、`old/` の一覧、質問の番号、まだ伝えていない答え、端末の番号は残す
+    /// 「これからすること」、`old/` の一覧、オフの記録、質問の番号、まだ伝えていない答え、端末の番号は残す
     pub fn clear(&self) -> Result<()> {
         self.store.writing();
         self.store.tx(|db| {
@@ -358,14 +373,25 @@ impl Journal for Records<'_> {
     }
 }
 
-/// 前に作った記録が、決まりの形のままか。何も書かない
-fn check(db: &Connection) -> Result<()> {
+/// 版 `from` の記録を、いまの版にする。まとめて1回で書くところで呼ぶ
+fn upgrade(db: &Connection, from: i64) -> Result<()> {
+    for sql in &SCHEMA[from as usize..] {
+        db.execute_batch(sql)?;
+    }
+    db.execute_batch(&format!("PRAGMA user_version = {VERSION}"))?;
+    Ok(())
+}
+
+/// 前に作った記録が、その版の決まりの形のままか。何も書かない
+fn check(db: &Connection, version: i64) -> Result<()> {
     if db.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? != "ok" {
         return Err(Error::Corrupt);
     }
     // テーブルの過不足、キーの違い、余分なトリガは、作った文を比べれば分かる
     let fresh = Connection::open_in_memory()?;
-    fresh.execute_batch(SCHEMA)?;
+    for sql in &SCHEMA[..version as usize] {
+        fresh.execute_batch(sql)?;
+    }
     if schema(db)? != schema(&fresh)? {
         return Err(Error::Corrupt);
     }
@@ -455,5 +481,22 @@ mod tests {
         assert!(space.journal().done(no).is_err());
         assert_eq!(space.folder().unwrap(), None);
         assert_eq!(space.journal().open().unwrap(), [(no, record)]);
+    }
+
+    /// 上げる途中でできなくなったら、前の版のまま
+    #[test]
+    fn a_half_done_upgrade_leaves_the_old_version() {
+        let temp = common::Temp::new();
+        let db = Connection::open(temp.join(DB)).unwrap();
+        db.execute_batch(&format!("{} PRAGMA user_version = 1", SCHEMA[0])).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        upgrade(&db, 1).unwrap();
+        // 書き終わる前に落ちた形
+        drop(db);
+        let db = Connection::open(temp.join(DB)).unwrap();
+        check(&db, 1).unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        drop(db);
+        assert!(Store::open(temp.path()).unwrap().space(Area::Mine).off().unwrap().is_empty());
     }
 }
