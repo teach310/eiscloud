@@ -2,6 +2,7 @@
 
 use eisdrive::Hash;
 use eisdrive::node::{Kind, Node};
+use eisdrive::off::{Off, Stage};
 use eisdrive::state::{Blob, Row, Rows, Spot, Stat};
 use eisdrive_disk::write::Old;
 use rusqlite::{Connection, params};
@@ -20,6 +21,40 @@ fn flag(v: i64) -> Result<bool> {
         1 => Ok(true),
         _ => Err(Error::Corrupt),
     }
+}
+
+pub(crate) fn stage_code(stage: Stage) -> i64 {
+    match stage {
+        Stage::Removing => 0,
+        Stage::Removed => 1,
+    }
+}
+
+pub(crate) fn put_off(db: &Connection, space: i64, id: &str, stage: Option<Stage>) -> Result<()> {
+    match stage {
+        Some(stage) => db.prepare_cached("INSERT OR REPLACE INTO offs (space, id, stage) VALUES (?, ?, ?)")?.execute(params![
+            space,
+            id,
+            stage_code(stage)
+        ])?,
+        None => db.prepare_cached("DELETE FROM offs WHERE space = ? AND id = ?")?.execute(params![space, id])?,
+    };
+    Ok(())
+}
+
+pub(crate) fn off(db: &Connection, space: i64) -> Result<Off> {
+    let mut stmt = db.prepare_cached("SELECT id, stage FROM offs WHERE space = ?")?;
+    let mut found = stmt.query([space])?;
+    let mut out = Off::new();
+    while let Some(r) = found.next()? {
+        let stage = match r.get::<_, i64>(1)? {
+            0 => Stage::Removing,
+            1 => Stage::Removed,
+            _ => return Err(Error::Corrupt),
+        };
+        out.insert(r.get(0)?, stage);
+    }
+    Ok(out)
 }
 
 pub(crate) fn put(db: &Connection, space: i64, id: &str, row: &Row) -> Result<()> {
