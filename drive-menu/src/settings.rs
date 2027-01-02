@@ -141,6 +141,14 @@ pub enum Style {
     Message,
 }
 
+/// 画面で本人がしたこと
+pub enum Press {
+    /// スイッチを、この向きにした
+    Switch(Key, bool),
+    /// ▸ を、開く（true）か閉じる向きにした
+    Expand(Key, bool),
+}
+
 /// フォルダの行
 #[derive(Clone, PartialEq, Eq)]
 pub struct Row {
@@ -161,6 +169,14 @@ pub struct Row {
     pub hint: Option<&'static str>,
     /// 切り替えられなかった理由
     pub error: Option<String>,
+}
+
+impl Row {
+    /// ▸ の読み上げの名前。▸ がなければ None。スイッチの読み上げの名前は、`name` のまま
+    pub fn disclosure_label(&self) -> Option<String> {
+        let act = if self.open? { "閉じる" } else { "開く" };
+        Some(format!("{}の中を{act}", self.name))
+    }
 }
 
 impl fmt::Debug for Row {
@@ -383,6 +399,20 @@ impl Panel {
                 open.errors.insert(key, why);
             }
         }
+    }
+
+    /// まとめて取り込んだ、本人がしたこと。頼むものを返す。押した順は分からないので、スイッチを ▸ より先にする
+    /// （親を先に閉じると、子の行が見えなくなって、子の押し方を断る）
+    pub fn take(&mut self, presses: Vec<Press>) -> Vec<Request> {
+        let (switches, expands): (Vec<_>, Vec<_>) = presses.into_iter().partition(|p| matches!(p, Press::Switch(..)));
+        let mut requests = Vec::new();
+        for press in switches.into_iter().chain(expands) {
+            match press {
+                Press::Switch(key, on) => requests.extend(self.press(&key, on)),
+                Press::Expand(key, open) => self.expand(&key, open),
+            }
+        }
+        requests
     }
 
     /// 本人がスイッチを `on` の向きにした。頼むものがあれば返す

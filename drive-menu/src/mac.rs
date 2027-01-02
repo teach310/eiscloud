@@ -1,7 +1,7 @@
 //! Mac のメニューバーと設定画面。画面を変えるのは、主スレッドだけ。ほかのスレッドは [`Handle`] で様子、質問、一覧を渡す。
 
 use crate::settings::{Area, Key, Panel, Refused, Request};
-use crate::window::{Press, Window};
+use crate::window::Window;
 use crate::{Action, Board, Picture, Row, Status, View, icon, same_items};
 use eisdrive::gate::{Answer, Question};
 use eisdrive::ports::Ask;
@@ -412,6 +412,8 @@ impl Resident {
     }
 
     fn close_window(&mut self) {
+        // 閉じる前に押されたものを、捨てずに頼む
+        self.sync_window();
         if self.window.take().is_none() {
             return;
         }
@@ -424,16 +426,9 @@ impl Resident {
     /// 押されたものを取り込んでから、画面を写し直す。順を逆にすると、押した向きを上書きする
     fn sync_window(&mut self) {
         let Some(window) = &mut self.window else { return };
-        let mut requests = Vec::new();
-        let lines = {
+        let (requests, lines) = {
             let mut panel = self.shared.panel();
-            for press in window.presses() {
-                match press {
-                    Press::Switch(key, on) => requests.extend(panel.press(&key, on)),
-                    Press::Expand(key, open) => panel.expand(&key, open),
-                }
-            }
-            panel.lines()
+            (panel.take(window.presses()), panel.lines())
         };
         window.render(lines);
         if let Some(switched) = self.shared.switched.get() {

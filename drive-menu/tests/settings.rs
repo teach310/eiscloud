@@ -1,5 +1,5 @@
 use eisdrive_menu::Reason;
-use eisdrive_menu::settings::{Area, Closed, Folder, Group, Key, Line, Panel, Refused, Request, Row, State, Style};
+use eisdrive_menu::settings::{Area, Closed, Folder, Group, Key, Line, Panel, Press, Refused, Request, Row, State, Style};
 
 fn folder(id: &str, parent: Option<&str>, state: State, size: u64) -> Folder {
     Folder { id: id.into(), parent: parent.map(Into::into), name: format!("名前 {id}"), state, size }
@@ -206,6 +206,25 @@ fn 押せないものは頼まない() {
     assert_eq!(panel.press(&Key { group: Group::Family, id: "photo".into() }, false), None);
     panel.expand(&key("old"), true);
     assert_eq!(panel.press(&key("y2020"), true), None);
+}
+
+#[test]
+fn まとめて取り込むときは_スイッチを先にする() {
+    let mut panel = shown(own(sample()));
+    panel.expand(&key("photo"), true);
+    // 親を閉じるのが先に並んでいても、子の押し方は消えない
+    let requests = panel.take(vec![Press::Expand(key("photo"), false), Press::Switch(key("trip"), true)]);
+    assert_eq!(requests, [Request { key: key("trip"), on: true }]);
+    assert_eq!(ids(&panel), ["photo", "old"]);
+}
+
+#[test]
+fn 読み上げの名前は_開け閉めで替わる() {
+    let mut panel = shown(own(sample()));
+    assert_eq!(row(&panel, "photo").disclosure_label().as_deref(), Some("名前 photoの中を開く"));
+    panel.expand(&key("photo"), true);
+    assert_eq!(row(&panel, "photo").disclosure_label().as_deref(), Some("名前 photoの中を閉じる"));
+    assert_eq!(row(&panel, "trip").disclosure_label(), None);
 }
 
 #[test]

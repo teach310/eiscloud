@@ -6,12 +6,12 @@
 //! こちらが最後に入れた値の違いで知る（[`Window::presses`]）。
 
 use crate::scroll::{Seen, near, offset, origin};
-use crate::settings::{Key, Line, Row, SUB_HEIGHT, Style, WINDOW_TITLE};
+use crate::settings::{Key, Line, Press, Row, SUB_HEIGHT, Style, WINDOW_TITLE};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSAutoresizingMaskOptions, NSBezelStyle, NSButton, NSButtonType, NSColor, NSFont, NSLineBreakMode, NSScrollView,
-    NSSwitch, NSTextField, NSView, NSWindow,
+    NSAccessibility, NSApplication, NSAutoresizingMaskOptions, NSBezelStyle, NSButton, NSButtonType, NSColor, NSFont, NSLineBreakMode,
+    NSScrollView, NSSwitch, NSTextField, NSView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::collections::BTreeMap;
@@ -25,19 +25,13 @@ const INDENT: f64 = 18.0;
 const DISCLOSURE: f64 = 20.0;
 const SWITCH: NSSize = NSSize { width: 40.0, height: 22.0 };
 
-/// 本人がしたこと
-pub(crate) enum Press {
-    /// スイッチを、この向きにした
-    Switch(Key, bool),
-    /// ▸ を、開く（true）か閉じる向きにした
-    Expand(Key, bool),
-}
-
 /// 行の部品のうち、文字が替わっても作り直さないもの。捨てると、窓から外れる
 struct Controls {
     switch: Retained<NSSwitch>,
     /// 最後に入れた向き
     on: bool,
+    /// 読み上げの名前にしたフォルダ名
+    name: String,
     disclosure: Option<(Retained<NSButton>, bool)>,
 }
 
@@ -169,7 +163,7 @@ fn controls(mtm: MainThreadMarker, document: &NSView, found: &mut Option<Control
         let switch = NSSwitch::initWithFrame(NSSwitch::alloc(mtm), rect(0.0, 0.0, SWITCH.width, SWITCH.height));
         switch.setState(state(row.on));
         document.addSubview(&switch);
-        Controls { switch, on: row.on, disclosure: None }
+        Controls { switch, on: row.on, name: String::new(), disclosure: None }
     });
     // 受け付けなかった押し方は、中身が同じでも、部品の向きだけが違っている
     if controls.switch.state() != state(row.on) {
@@ -177,6 +171,11 @@ fn controls(mtm: MainThreadMarker, document: &NSView, found: &mut Option<Control
     }
     controls.on = row.on;
     controls.switch.setEnabled(row.enabled);
+    let renamed = controls.name != row.name;
+    if renamed {
+        controls.switch.setAccessibilityLabel(Some(&NSString::from_str(&row.name)));
+        controls.name.clone_from(&row.name);
+    }
     // 中のフォルダは、あとから増えたり、なくなったりする
     let Some(open) = row.open else {
         if let Some((button, _)) = controls.disclosure.take() {
@@ -184,6 +183,7 @@ fn controls(mtm: MainThreadMarker, document: &NSView, found: &mut Option<Control
         }
         return;
     };
+    let fresh = controls.disclosure.is_none();
     let (button, shown) = controls.disclosure.get_or_insert_with(|| {
         let button = NSButton::new(mtm);
         button.setButtonType(NSButtonType::PushOnPushOff);
@@ -195,6 +195,11 @@ fn controls(mtm: MainThreadMarker, document: &NSView, found: &mut Option<Control
     });
     if button.state() != state(open) {
         button.setState(state(open));
+    }
+    if (fresh || renamed || *shown != open)
+        && let Some(label) = row.disclosure_label()
+    {
+        button.setAccessibilityLabel(Some(&NSString::from_str(&label)));
     }
     *shown = open;
 }
@@ -275,12 +280,13 @@ impl Window {
 
     /// `lines` を写す。押されたものを取り込んでから呼ぶ
     pub(crate) fn render(&mut self, lines: Vec<Line>) {
-        let changed = self.resized() || lines != self.shown;
+        let resized = self.resized();
         let mut seen = self.look();
         self.shown = lines;
-        if changed {
-            let total: f64 = self.shown.iter().map(|l| f64::from(l.height())).sum::<f64>() + MARGIN * 2.0;
-            let height = total.max(seen.height);
+        let total: f64 = self.shown.iter().map(|l| f64::from(l.height())).sum::<f64>() + MARGIN * 2.0;
+        let height = total.max(seen.height);
+        // 大きさも高さも同じなら、位置を置き直さない（送っている途中の動きを止めないため）
+        if resized || height != self.document.frame().size.height {
             self.document.setFrame(rect(0.0, 0.0, seen.width, height));
             let y = origin(height, seen.height, seen.top);
             let clip = self.scroll.contentView();
@@ -302,14 +308,17 @@ impl Window {
         let mut old = std::mem::take(&mut self.built);
         let mut texts = 0;
         for (index, line) in self.shown.iter().enumerate() {
+            if wanted.peek().is_none() {
+                break;
+            }
+            if matches!(line, Line::Text { .. }) {
+                texts += 1;
+            }
+            let Some((_, top)) = wanted.next_if(|&(i, _)| i == index) else { continue };
             let slot = match line {
-                Line::Text { .. } => {
-                    texts += 1;
-                    Slot::Text(texts)
-                }
+                Line::Text { .. } => Slot::Text(texts),
                 Line::Folder(row) => Slot::Row(row.key.clone()),
             };
-            let Some((_, top)) = wanted.next_if(|&(i, _)| i == index) else { continue };
             let mut built =
                 old.remove(&slot).unwrap_or_else(|| Built { line: line.clone(), labels: labels(mtm, document, line), controls: None });
             if built.line != *line {
