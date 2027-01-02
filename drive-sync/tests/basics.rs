@@ -850,3 +850,62 @@ fn an_answer_is_not_used_for_a_later_change() {
         assert_eq!(asked, [topic]);
     }
 }
+
+/// `写真/a.txt`（"three"）を `c/a.txt` の上へ動かして送った端末1。`写真/a.txt` の削除は、2分待つので、行が残る
+fn moved_over() -> World {
+    let mut world = pair(&[("写真/a.txt", "three"), ("c/a.txt", "one!!!!")]);
+    let one = world.devices[1].folder(M);
+    fs::rename(one.join("写真/a.txt"), one.join("c/a.txt")).unwrap();
+    world.run(1);
+    world
+}
+
+/// 端末1の本人が、`c/a.txt` を `c/d` にして、`c/a.txt` を新しく作る
+fn rename_and_make_again(world: &mut World) {
+    let one = world.devices[1].folder(M);
+    fs::rename(one.join("c/a.txt"), one.join("c/d")).unwrap();
+    fs::write(one.join("c/a.txt"), "brand new").unwrap();
+    world.settle();
+    same(world);
+    assert_eq!(world.devices[1].read(M, "c/d").as_deref(), Some("three"));
+    assert_eq!(world.devices[1].read(M, "c/a.txt").as_deref(), Some("brand new"));
+}
+
+#[test]
+fn a_file_moved_over_another_is_not_taken_for_the_old_item() {
+    let mut world = moved_over();
+    world.devices[0].write(M, "写真/a.txt", "P edited on 0");
+    world.run(0);
+    rename_and_make_again(&mut world);
+    assert_eq!(world.devices[1].read(M, "写真/a.txt").as_deref(), Some("P edited on 0"));
+}
+
+#[test]
+fn a_file_moved_over_another_stays_without_the_other_edit() {
+    let mut world = moved_over();
+    rename_and_make_again(&mut world);
+    assert_eq!(world.devices[1].read(M, "写真/a.txt"), None);
+}
+
+/// 2つのフォルダをまたいで上へ動かしても、同じ（古い行と新しい行が、別のまとまりにある）
+#[test]
+fn a_file_moved_over_one_in_the_other_folder_is_not_taken_for_the_old_item() {
+    let areas = [Area::Mine, Area::Family];
+    let mut world = World::new(2, &areas);
+    world.devices[0].write(M, "a.txt", "three");
+    world.devices[0].write(Area::Family, "b.txt", "one!!!!");
+    world.settle();
+    let (mine, family) = (world.devices[1].folder(M), world.devices[1].folder(Area::Family));
+    fs::rename(mine.join("a.txt"), family.join("b.txt")).unwrap();
+    world.run(1);
+    world.devices[0].write(M, "a.txt", "P edited on 0");
+    world.run(0);
+    fs::rename(family.join("b.txt"), mine.join("d")).unwrap();
+    fs::write(family.join("b.txt"), "brand new").unwrap();
+    world.settle();
+    for d in &world.devices {
+        assert_eq!(d.read(M, "d").as_deref(), Some("three"));
+        assert_eq!(d.read(M, "a.txt").as_deref(), Some("P edited on 0"));
+        assert_eq!(d.read(Area::Family, "b.txt").as_deref(), Some("brand new"));
+    }
+}

@@ -9,7 +9,7 @@ use eisdrive::node::Kind;
 use eisdrive::off::{self, Off, Stage};
 use eisdrive::plan::{self, Act, Input, Moving, Plan, Settings};
 use eisdrive::ports::{Ask, Bin, Disk};
-use eisdrive::seen::find;
+use eisdrive::seen::find_beside;
 use eisdrive::state::{Rows, Scan, Server, Sort, Stat, There};
 use eisdrive::tree::LOST;
 use eisdrive::{Hash, Id};
@@ -360,7 +360,21 @@ impl<D: Disk, B: Bin, R: Remote, A: Ask> Engine<D, B, R, A> {
             });
         }
         // 見分けは、まとまりごとに1回だけ。`Moving` と計画の両方で使う
-        let mut seens: Vec<_> = views.iter().map(|v| v.as_ref().map(|v| find(&v.rows, &v.scan))).collect();
+        // もう片方の控えは、そちらへ上に動かしたものを見分けるのに使う。止まっているフォルダの分は、記録から読む
+        let mut stopped: Vec<Option<Rows>> = Vec::new();
+        for (i, view) in views.iter().enumerate() {
+            let rows = || self.store.space(self.folders[i].area).rows().map_err(|_| Stop::Records);
+            stopped.push(if view.is_none() { Some(rows()?) } else { None });
+        }
+        let rows_of = |j: usize| views[j].as_ref().map(|v| &v.rows).or(stopped[j].as_ref());
+        let mut seens: Vec<_> = views
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let other = (0..count).find(|&j| j != i).and_then(rows_of);
+                v.as_ref().map(|v| find_beside(&v.rows, &v.scan, other))
+            })
+            .collect();
         // `Moving` は、もう片方の計画が使う。まとまりが1つなら作らない
         let moving: Vec<Option<Moving>> = views
             .iter()
