@@ -5,6 +5,7 @@ mod world;
 use eisdrive::Id;
 use eisdrive::name::Os;
 use eisdrive::off::Stage;
+use eisdrive::plan::Act;
 use eisdrive::state::Sort;
 use std::collections::BTreeMap;
 use world::{Cloud, Device, Rng, settle};
@@ -165,4 +166,32 @@ fn a_removed_edit_that_loses_stays_in_history() {
     assert!(shape.iter().any(|s| s.0 == "d/a.txt" && s.2 == 8), "{shape:?}");
     assert!(shape.iter().all(|s| s.2 != 7), "{shape:?}");
     assert!(t.cloud.versions[&a].contains(&world::hash(7)));
+}
+
+/// 外している途中（控えの行を消して、ファイルを消す前）で落ちて、すぐオンに戻す
+#[test]
+fn a_crash_while_removing_then_on_again_deletes_nothing() {
+    let mut t = Two::new();
+    let (all, alive) = (t.paths(0), t.alive());
+    let d = t.id("d");
+    let ino = t.devices[1].fs.find("d/a.txt").unwrap();
+    t.devices[1].off.insert(d, Stage::Removing);
+    loop {
+        t.now += 40_000;
+        t.devices[1].sync(&mut t.cloud, None);
+        let (plan, inos, scan) = t.devices[1].think(t.now, &mut t.rng);
+        let at = plan.acts.iter().position(|a| matches!(a, Act::Remove { entry, .. } if inos[*entry] == ino));
+        t.devices[1].act(&plan, &inos, &scan, &mut t.cloud, t.now, at);
+        if at.is_some() {
+            break;
+        }
+    }
+    assert!(t.paths(1).contains(&"d/a.txt".to_string()));
+    assert!(t.devices[1].rows.values().all(|r| r.spot.stat.ino != ino));
+    t.devices[1].off.clear();
+    t.settle();
+    assert!(t.cloud.tombs.is_empty());
+    assert_eq!(t.alive(), alive);
+    assert_eq!(t.paths(0), all);
+    assert_eq!(t.paths(1), all);
 }

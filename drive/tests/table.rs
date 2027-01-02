@@ -1992,9 +1992,14 @@ fn what_moved_into_an_off_folder_leaves_from_where_it_is() {
 
 #[test]
 fn a_folder_stays_while_something_is_inside() {
-    for (name, sort, removed) in
-        [("new.txt", Sort::File, false), ("link", Sort::Link, false), ("pipe", Sort::Other, false), (".DS_Store", Sort::File, true)]
-    {
+    for (name, sort, removed) in [
+        ("new.txt", Sort::File, false),
+        ("link", Sort::Link, false),
+        ("pipe", Sort::Other, false),
+        (".DS_Store", Sort::File, true),
+        (".DS_Store", Sort::Link, false),
+        (".DS_Store", Sort::Dir, false),
+    ] {
         let mut s = off_one();
         s.entry(Some(0), name, sort, 5);
         let plan = s.plan();
@@ -2002,6 +2007,12 @@ fn a_folder_stays_while_something_is_inside() {
         assert_eq!(dir, removed, "{name} {plan:?}");
         assert!(removed || plan.waiting, "{name}");
     }
+    // 送らない名前のフォルダの中に、ファイルがある
+    let mut s = off_one();
+    let t = s.entry(Some(0), ".DS_Store", Sort::Dir, 5);
+    s.entry(Some(t), "mine.txt", Sort::File, 6);
+    let plan = s.plan();
+    assert!(plan.waiting && !plan.acts.iter().any(|a| matches!(a, Act::Remove { id, .. } if id == "d")), "{plan:?}");
     // 中の1件が外せないうちは、フォルダも残す
     let mut s = off_one();
     s.scan[1].calm = false;
@@ -2101,4 +2112,49 @@ fn deleting_the_parent_of_an_off_folder_keeps_the_hidden_part() {
     assert!(plan.acts.iter().any(|a| matches!(a, Act::Delete { id, .. } if id == "y")), "{plan:?}");
     assert!(plan.acts.iter().any(|a| matches!(a, Act::Forget { id } if id == "p")), "{plan:?}");
     assert!(plan.acts.iter().all(|a| !matches!(a, Act::Delete { id, .. } if id != "y")), "{plan:?}");
+}
+
+/// オフの d、その中の e、その中の x
+fn off_two() -> Set {
+    let mut s = Set::new();
+    let d = s.synced("d", Kind::Dir, None, "d", 0);
+    let e = s.synced("e", Kind::Dir, Some(d), "e", 0);
+    s.synced("x", Kind::File, Some(e), "a.txt", 11);
+    s.off.insert("d".into(), Stage::Removing);
+    s
+}
+fn removes(plan: &Plan, of: &str) -> bool {
+    plan.acts.iter().any(|a| matches!(a, Act::Remove { id, .. } if id == of))
+}
+
+#[test]
+fn a_deleted_folder_in_between_does_not_end_the_off_folder() {
+    let mut s = off_two();
+    s.server.insert("e".into(), There::gone("g", Some("7")));
+    let plan = s.plan();
+    assert!(removes(&plan, "x"), "{plan:?}");
+    assert!(plan.acts.iter().all(|a| !matches!(a, Act::Put { .. })), "{plan:?}");
+    // 消されたフォルダが手元に残れば、いつもの決まりでゴミ箱へ
+    s.rows.remove("x");
+    s.scan.pop();
+    let plan = s.plan();
+    assert!(plan.acts.iter().any(|a| matches!(a, Act::Trash { id, .. } if id == "e")), "{plan:?}");
+}
+
+#[test]
+fn an_unreadable_item_in_an_off_folder_is_waited_for() {
+    let mut s = off_one();
+    s.server.insert("x".into(), There::Strange);
+    let plan = s.plan();
+    assert!(plan.waiting && !removes(&plan, "x") && !removes(&plan, "d"), "{plan:?}");
+}
+
+#[test]
+fn nothing_leaves_while_a_folder_above_is_being_moved() {
+    // e を、本人が外へ動かした
+    let mut s = off_two();
+    s.scan[1].up = None;
+    let plan = s.plan();
+    assert!(plan.acts.iter().any(|a| matches!(a, Act::Put { id, .. } if id == "e")), "{plan:?}");
+    assert!(plan.waiting && !removes(&plan, "x"), "{plan:?}");
 }

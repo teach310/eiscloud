@@ -69,9 +69,11 @@ pub enum Act {
     Know { id: Id, row: Box<Row> },
     /// 控えの行を消す。フォルダには触らない
     Forget { id: Id },
-    /// オフのフォルダのもの（サーバーに同じ中身があるもの）を、この端末から外す。ゴミ箱に移さずに消して、控えの行も消す。
-    /// `entry` の場所に、`old` のとおりのものがあるときだけ（比べ方は `Replace` と同じ）。
-    /// フォルダは、空のときだけ。中のものの `Remove` が、先に並ぶ
+    /// オフのフォルダのもの（サーバーに同じ中身があるもの）を、この端末から外す。ゴミ箱には移さない。
+    /// `entry` の場所に、`old` のとおりのものがあるときだけ（比べ方は `Replace` と同じ）。消す直前に、もう一度確認する。
+    /// **控えの行を先に消してから、消す。** 間で落ちても「控えがなく、ある」になるだけで、本人が消したようには見えない。
+    /// フォルダは、空か、残るものが送らない名前のふつうのファイルだけのとき（そのファイルごと消す）。
+    /// 送らない名前でもフォルダやリンクがあれば、残す。中のものの `Remove` が、先に並ぶ
     Remove { id: Id, entry: usize, old: Before },
 }
 
@@ -603,6 +605,8 @@ impl<'a> Maker<'a, '_> {
             // 見えないものは、外さずに待つ
             self.waiting |= outside && matches!(here, Here::Hidden | Here::At { look: Look::Wait, .. });
             match (self.i.server.get(id), here) {
+                // 分からない間は外せない。手元に残るうちは、そろっていない
+                (Some(There::Strange | There::Consent(..)), Here::At { .. }) => self.waiting |= outside,
                 (Some(There::Strange | There::Consent(..)), _) | (_, Here::Hidden) => {}
                 (_, Here::At { look: Look::Wait, .. }) => {}
                 (None, Here::At { entry, .. }) if !row.confirmed => self.put_again(id, row, entry),
@@ -1479,20 +1483,37 @@ impl<'a> Maker<'a, '_> {
                 && (scanned.unread
                     || self.inside.get(&Some(entry)).into_iter().flatten().any(|&e| match &self.item[e] {
                         Some(child) => !going.contains(child),
-                        // OS やアプリが作るものは、残っていてよいかを、フォルダに書く所が決める
+                        // 残っていてよいのは、送らない名前のふつうのファイルだけ。フォルダやリンクには、本人のものがあるかもしれない
                         None => {
                             let inner = &self.i.scan[e];
-                            !(matches!(inner.sort, Sort::File | Sort::Dir) && inner.name.as_deref().is_some_and(ignored))
+                            !(inner.sort == Sort::File && inner.name.as_deref().is_some_and(ignored))
                         }
                     })
                     || held.get(&id).into_iter().flatten().any(|&c| !going.contains(c) && self.here(c) != Here::Absent));
-            if full || self.held_open(entry) {
+            if full || self.held_open(entry) || self.in_unsent_move(entry) {
                 self.waiting = true;
                 continue;
             }
             self.acts.push(Act::Remove { id: id.clone(), entry, old: self.before(entry) });
             going.insert(id);
         }
+    }
+    /// 手元で上にあるフォルダの、場所の変更が、まだ届いていない
+    fn in_unsent_move(&self, entry: usize) -> bool {
+        let mut up = self.i.scan[entry].up;
+        while let Some(e) = up {
+            if let Some(id) = &self.item[e]
+                && let (Some(row), Some(live)) = (self.i.rows.get(id), self.live(id))
+                && (live.pending
+                    || matches!(self.here(id), Here::At { moved: true, .. })
+                        && !Self::ahead(row, live).1
+                        && self.moved_to(row, e).is_none_or(|to| (&to.0, &to.1) != (&row.node.parent, &row.node.name)))
+            {
+                return true;
+            }
+            up = self.i.scan[e].up;
+        }
+        false
     }
     fn cleared(&self) -> BTreeSet<Id> {
         let rows = self.i.rows.keys().map(String::as_str);

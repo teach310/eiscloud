@@ -391,12 +391,14 @@ impl Run {
         let here: HashSet<u64> = shape.iter().filter(|(_, dir, ..)| !dir).map(|(_, _, t, _)| *t).collect();
         let bins: HashSet<u64> = self.devices.iter().flat_map(|d| d.bin.iter().copied()).collect();
         // オフで外した中身は、それを見ていない端末の直しが勝つと、履歴にだけ残る（docs/eisdrive.md の「弱点」）。
-        // オフを混ぜるときだけ、外した時点でサーバーのいまの中身で、その件の履歴に残っているものを、残っていると数える
+        // オフを混ぜるときだけ、外した中身のうち、件がサーバーで生きていて、その件の履歴にあるものを、残っていると数える
+        // （外すと決めたときに見ていたサーバーの姿と同じ中身だったことは、safe() が見ている）
         let kept: HashSet<u64> = self
             .devices
             .iter()
             .filter(|_| self.toggles)
             .flat_map(|d| &d.removed)
+            .filter(|(id, _)| self.cloud.items.get(id).is_some_and(Option::is_some))
             .filter(|(id, t)| self.cloud.versions.get(id).is_some_and(|v| v.contains(&hash(*t))))
             .map(|(_, t)| *t)
             .collect();

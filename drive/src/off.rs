@@ -28,7 +28,7 @@ pub struct Outside<'a> {
 }
 
 impl<'a> Outside<'a> {
-    /// 親は、サーバーの姿でたどる。サーバーから分からない件（ない、読めない）は、控えの親でたどる（消すより、残すほうに倒れる）
+    /// 親は、サーバーの姿でたどる。サーバーで生きていない件（ない、読めない、消えた、答えの件）は、控えの親でたどる（消すより、残すほうに倒れる）
     pub fn of(server: &'a Server, rows: &'a Rows, off: &'a Off) -> Outside<'a> {
         let mut out = Outside::default();
         if off.is_empty() {
@@ -49,7 +49,7 @@ impl<'a> Outside<'a> {
             }
         }
         for (id, row) in rows {
-            if let (None | Some(There::Strange), Some(parent)) = (server.get(id), &row.node.parent) {
+            if let (None, Some(parent)) = (server.get(id).and_then(There::as_live), &row.node.parent) {
                 inside.entry(parent).or_default().push(id);
             }
         }

@@ -81,6 +81,8 @@ pub fn resolve_outside<'a>(server: &'a Server, known: impl Fn(&Id) -> bool, plac
                 Some(There::Live(d)) if d.node.kind == Kind::Dir => Up::In(Some(p)),
                 Some(There::Strange) => Up::Wait,
                 _ if id == LOST => Up::In(None),
+                // 消えたフォルダは、外れる件のためには戻さない
+                Some(There::Gone(_)) if known(p) && outside(id) => Up::Wait,
                 Some(There::Gone(_)) | None if known(p) => {
                     tree.revive.insert(p.clone());
                     Up::Wait

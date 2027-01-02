@@ -239,7 +239,7 @@ pub struct Device {
     pub ready: bool,
     /// オフのフォルダ
     pub off: Off,
-    /// オフで外した中身のうち、外した時点で、サーバーのその件のいまの中身だったもの
+    /// オフで外した中身。件と中身
     pub removed: Vec<(Id, u64)>,
 }
 
@@ -540,23 +540,23 @@ impl Device {
                 Act::Forget { id } => drop(self.rows.remove(id)),
                 Act::Remove { id, entry, old } => {
                     let ino = inos[*entry];
-                    // OS が作るものだけが残るフォルダは、それごと外す
+                    // 送らない名前のふつうのファイルだけが残るフォルダは、それごと外す
                     let under = self.fs.under(ino);
-                    if intact(&mut self.fs, *entry, old) && under.iter().all(|&i| i == ino || ignored(&self.fs.files[&i].name)) {
-                        if self.fs.files[&ino].sort == Sort::File {
-                            let token = self.fs.files[&ino].token;
-                            // 消した中身は、サーバーにある
-                            assert!(cloud.history.contains(&hash(token)), "サーバーにない中身を消した #{token}");
-                            let now_there = cloud.items.get(id).and_then(Option::as_ref).and_then(|v| v.blob.as_ref());
-                            if now_there.is_some_and(|b| b.hash == hash(token)) {
+                    let only_ignored =
+                        under.iter().all(|&i| i == ino || self.fs.files[&i].sort == Sort::File && ignored(&self.fs.files[&i].name));
+                    if intact(&mut self.fs, *entry, old) && only_ignored {
+                        // 控えの行が先。ここで落ちると、控えがなく、ものがある
+                        self.rows.remove(id);
+                        if !crash {
+                            if self.fs.files[&ino].sort == Sort::File {
+                                let token = self.fs.files[&ino].token;
+                                // 消した中身は、サーバーにある
+                                assert!(cloud.history.contains(&hash(token)), "サーバーにない中身を消した #{token}");
                                 self.removed.push((id.clone(), token));
                             }
-                        }
-                        for i in under {
-                            self.fs.files.remove(&i);
-                        }
-                        if !crash {
-                            self.rows.remove(id);
+                            for i in under {
+                                self.fs.files.remove(&i);
+                            }
                         }
                     }
                 }
